@@ -215,7 +215,81 @@ class LaserAfSpotTracker(
             }
         }
 
-        companion object {
+        /** Reusable scratch arrays for zero-allocation 60 Hz [detectObjectBreak] calls. */
+    class DetectScratch {
+        internal var xs = DoubleArray(0)
+        internal var ys = DoubleArray(0)
+        internal var zs = DoubleArray(0)
+        internal var us = FloatArray(0)
+        internal var vs = FloatArray(0)
+        internal var wxs = DoubleArray(0)
+        internal var wys = DoubleArray(0)
+        internal var wzs = DoubleArray(0)
+        internal var edgeFracs = DoubleArray(0)
+        internal var scratch = DoubleArray(0)
+        internal var hRaw = DoubleArray(0)
+        internal var idxA = IntArray(0)
+        internal var idxB = IntArray(0)
+        internal var runStarts = IntArray(0)
+        internal var runEnds = IntArray(0)
+        internal var runMedZ = DoubleArray(0)
+        internal var runMeanEf = DoubleArray(0)
+        internal var protIdx = IntArray(0)
+        internal var protByPt = DoubleArray(0)
+        internal var concaveIdx = IntArray(0)
+        internal var concaveByPt = DoubleArray(0)
+        internal var behindIdx = IntArray(0)
+        internal var cStarts = IntArray(0)
+        internal var cEnds = IntArray(0)
+        internal var cMeanEf = DoubleArray(0)
+        internal var cMedZ = DoubleArray(0)
+        internal var cMaxProt = DoubleArray(0)
+        internal var winIdx = IntArray(0)
+        internal var order = IntArray(0)
+        internal val stackLo = IntArray(64)
+        internal val stackHi = IntArray(64)
+
+        internal fun ensure(minCap: Int, needWorld: Boolean) {
+            if (xs.size < minCap) {
+                val cap = max(minCap, 2048)
+                xs = DoubleArray(cap)
+                ys = DoubleArray(cap)
+                zs = DoubleArray(cap)
+                us = FloatArray(cap)
+                vs = FloatArray(cap)
+                edgeFracs = DoubleArray(cap)
+                scratch = DoubleArray(cap)
+                hRaw = DoubleArray(cap)
+                idxA = IntArray(cap)
+                idxB = IntArray(cap)
+                runStarts = IntArray(cap)
+                runEnds = IntArray(cap)
+                runMedZ = DoubleArray(cap)
+                runMeanEf = DoubleArray(cap)
+                protIdx = IntArray(cap)
+                protByPt = DoubleArray(cap)
+                concaveIdx = IntArray(cap)
+                concaveByPt = DoubleArray(cap)
+                behindIdx = IntArray(cap)
+                cStarts = IntArray(cap)
+                cEnds = IntArray(cap)
+                cMeanEf = DoubleArray(cap)
+                cMedZ = DoubleArray(cap)
+                cMaxProt = DoubleArray(cap)
+                winIdx = IntArray(cap)
+                order = IntArray(cap)
+            }
+            if (needWorld && wxs.size < minCap) {
+                val cap = max(minCap, 2048)
+                wxs = DoubleArray(cap)
+                wys = DoubleArray(cap)
+                wzs = DoubleArray(cap)
+            }
+        }
+    }
+
+    companion object {
+        private val threadScratch = ThreadLocal.withInitial { DetectScratch() }
             private const val MAX_BUFFER_PTS = 600
             private const val MIN_FIT_PTS = 150
             private const val FIT_MILESTONE_STEP = 150
@@ -705,7 +779,81 @@ class LaserAfSpotTracker(
         return smoothedD.toFloat()
     }
 
+    /** Reusable scratch arrays for zero-allocation 60 Hz [detectObjectBreak] calls. */
+    class DetectScratch {
+        internal var xs = DoubleArray(0)
+        internal var ys = DoubleArray(0)
+        internal var zs = DoubleArray(0)
+        internal var us = FloatArray(0)
+        internal var vs = FloatArray(0)
+        internal var wxs = DoubleArray(0)
+        internal var wys = DoubleArray(0)
+        internal var wzs = DoubleArray(0)
+        internal var edgeFracs = DoubleArray(0)
+        internal var scratch = DoubleArray(0)
+        internal var hRaw = DoubleArray(0)
+        internal var idxA = IntArray(0)
+        internal var idxB = IntArray(0)
+        internal var runStarts = IntArray(0)
+        internal var runEnds = IntArray(0)
+        internal var runMedZ = DoubleArray(0)
+        internal var runMeanEf = DoubleArray(0)
+        internal var protIdx = IntArray(0)
+        internal var protByPt = DoubleArray(0)
+        internal var concaveIdx = IntArray(0)
+        internal var concaveByPt = DoubleArray(0)
+        internal var behindIdx = IntArray(0)
+        internal var cStarts = IntArray(0)
+        internal var cEnds = IntArray(0)
+        internal var cMeanEf = DoubleArray(0)
+        internal var cMedZ = DoubleArray(0)
+        internal var cMaxProt = DoubleArray(0)
+        internal var winIdx = IntArray(0)
+        internal var order = IntArray(0)
+        internal val stackLo = IntArray(64)
+        internal val stackHi = IntArray(64)
+
+        internal fun ensure(minCap: Int, needWorld: Boolean) {
+            if (xs.size < minCap) {
+                val cap = max(minCap, 2048)
+                xs = DoubleArray(cap)
+                ys = DoubleArray(cap)
+                zs = DoubleArray(cap)
+                us = FloatArray(cap)
+                vs = FloatArray(cap)
+                edgeFracs = DoubleArray(cap)
+                scratch = DoubleArray(cap)
+                hRaw = DoubleArray(cap)
+                idxA = IntArray(cap)
+                idxB = IntArray(cap)
+                runStarts = IntArray(cap)
+                runEnds = IntArray(cap)
+                runMedZ = DoubleArray(cap)
+                runMeanEf = DoubleArray(cap)
+                protIdx = IntArray(cap)
+                protByPt = DoubleArray(cap)
+                concaveIdx = IntArray(cap)
+                concaveByPt = DoubleArray(cap)
+                behindIdx = IntArray(cap)
+                cStarts = IntArray(cap)
+                cEnds = IntArray(cap)
+                cMeanEf = DoubleArray(cap)
+                cMedZ = DoubleArray(cap)
+                cMaxProt = DoubleArray(cap)
+                winIdx = IntArray(cap)
+                order = IntArray(cap)
+            }
+            if (needWorld && wxs.size < minCap) {
+                val cap = max(minCap, 2048)
+                wxs = DoubleArray(cap)
+                wys = DoubleArray(cap)
+                wzs = DoubleArray(cap)
+            }
+        }
+    }
+
     companion object {
+        private val threadScratch = ThreadLocal.withInitial { DetectScratch() }
         /** Elapsed time without a valid 3D laser reading before warning the user that Laser AF lost tracking. */
         const val LASER_LOST_WARN_MS = 1500L
         /** Diopter drop threshold for a big distant jump (e.g. 25 cm / 4.0 D -> 33+ cm / <= 3.1 D). */
@@ -809,20 +957,23 @@ class LaserAfSpotTracker(
             preScanTable: PreScanTableSurface? = null,
             onlinePlane: OnlineWorldPlaneLearner.Plane3D? = null,
             allowFlatFallbackWhenBoxEmpty: Boolean = false,
+            scratchBuf: DetectScratch? = null,
         ): SpotReading? {
             if (pointCount < 4 || laserCamMm.size < pointCount * 3) return null
             if (!fx.isFinite() || !fy.isFinite() || fx <= 10.0 || fy <= 10.0) return null
             if (frameW <= 0 || frameH <= 0) return null
 
+            val sb = scratchBuf ?: threadScratch.get()!!
+            sb.ensure(pointCount, needWorld = worldPose != null)
             val maxZMm = maxDepthM.coerceIn(0.25f, 2.50f) * 1000.0
-            val xs = DoubleArray(pointCount)
-            val ys = DoubleArray(pointCount)
-            val zs = DoubleArray(pointCount)
-            val us = FloatArray(pointCount)
-            val vs = FloatArray(pointCount)
-            val wxs = if (worldPose != null) DoubleArray(pointCount) else null
-            val wys = if (worldPose != null) DoubleArray(pointCount) else null
-            val wzs = if (worldPose != null) DoubleArray(pointCount) else null
+            val xs = sb.xs
+            val ys = sb.ys
+            val zs = sb.zs
+            val us = sb.us
+            val vs = sb.vs
+            val wxs = if (worldPose != null) sb.wxs else null
+            val wys = if (worldPose != null) sb.wys else null
+            val wzs = if (worldPose != null) sb.wzs else null
             val wpR = worldPose?.r
             val wpT = worldPose?.t
             var n = 0
@@ -860,7 +1011,7 @@ class LaserAfSpotTracker(
             // Normalized offset along the laser's own axis from the middle of the frame (0 = dead middle, 1 = frame edge).
             val axisCenter = if (verticalStripe) frameH * 0.5 else frameW * 0.5
             val invHalfAxis = 1.0 / max(1.0, axisCenter)
-            val edgeFracs = DoubleArray(n)
+            val edgeFracs = sb.edgeFracs
             var sumAllEdgeFrac = 0.0
             for (i in 0 until n) {
                 val coord = if (verticalStripe) vs[i].toDouble() else us[i].toDouble()
@@ -869,11 +1020,11 @@ class LaserAfSpotTracker(
                 sumAllEdgeFrac += ef
             }
             val meanAllEdgeFrac = sumAllEdgeFrac / n
-            val scratch = DoubleArray(n)
+            val scratch = sb.scratch
 
             // ── Path A: Movable / Boxed Mode (3D Scan Box + Per-Frame Re-Anchored Pre-Scan Table) ──
             if (wxs != null && wys != null && wzs != null && scanBox != null && preScanTable != null) {
-                val hRaw = DoubleArray(n)
+                val hRaw = sb.hRaw
                 var tblCandN = 0
                 for (k in 0 until n) {
                     val h = preScanTable.planeHeightMeters(wxs[k], wys[k], wzs[k])
@@ -893,9 +1044,9 @@ class LaserAfSpotTracker(
                 val hxLim = scanBox.halfX + BOX_AF_PAD_XY_M
                 val hyLim = scanBox.halfY + BOX_AF_PAD_XY_M
                 val hzLim = scanBox.halfZ + BOX_AF_PAD_Z_M
-                val fgIdx = IntArray(n)
+                val fgIdx = sb.idxA
                 var fgN = 0
-                val inBoxIdx = if (allowFlatFallbackWhenBoxEmpty) IntArray(n) else null
+                val inBoxIdx = if (allowFlatFallbackWhenBoxEmpty) sb.idxB else null
                 var inBoxN = 0
                 for (k in 0 until n) {
                     if (edgeFracs[k] > FG_CLUSTER_EDGE_MAX) continue
@@ -915,7 +1066,7 @@ class LaserAfSpotTracker(
                     val reading = selectBestForegroundCluster(
                         candIdx = fgIdx, candN = fgN, minClusterSize = 6,
                         ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs,
-                        wxs = wxs, wys = wys, wzs = wzs, scratch = scratch,
+                        wxs = wxs, wys = wys, wzs = wzs, sb = sb,
                         preferredDiopters = preferredDiopters,
                         nearK = 1.0, continuityTolD = 0.75, continuityBonus = 1.45,
                         zPercentile = 0.40, maxDiopters = maxDiopters, sourceTag = "BOX+TBL",
@@ -927,7 +1078,7 @@ class LaserAfSpotTracker(
                 if (allowFlatFallbackWhenBoxEmpty && inBoxIdx != null && inBoxN >= 6) {
                     return buildMiddleWeightedReading(
                         indices = inBoxIdx, count = inBoxN,
-                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                         mode = DetectionMode.FLAT_LINE, maxDiopters = maxDiopters, maxProtrusionMm = 0f,
                         wxs = wxs, wys = wys, wzs = wzs, sourceTag = "BOX_FLAT",
                     )
@@ -937,7 +1088,7 @@ class LaserAfSpotTracker(
 
             // ── Path B: Immovable / Box-Free Mode with Learned Online Background Plane ──
             if (wxs != null && wys != null && wzs != null && scanBox == null && onlinePlane != null) {
-                val hRaw = DoubleArray(n)
+                val hRaw = sb.hRaw
                 var plCandN = 0
                 for (k in 0 until n) {
                     val h = onlinePlane.signedDistMeters(wxs[k], wys[k], wzs[k])
@@ -951,7 +1102,7 @@ class LaserAfSpotTracker(
                     scratch[plCandN / 2]
                 } else 0.0
 
-                val offIdx = IntArray(n)
+                val offIdx = sb.idxA
                 var offN = 0
                 for (k in 0 until n) {
                     if (edgeFracs[k] <= FG_CLUSTER_EDGE_MAX && abs(hRaw[k] - hOff) >= FOREGROUND_HEIGHT_MIN_M) {
@@ -962,7 +1113,7 @@ class LaserAfSpotTracker(
                     val reading = selectBestForegroundCluster(
                         candIdx = offIdx, candN = offN, minClusterSize = 5,
                         ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs,
-                        wxs = wxs, wys = wys, wzs = wzs, scratch = scratch,
+                        wxs = wxs, wys = wys, wzs = wzs, sb = sb,
                         preferredDiopters = preferredDiopters,
                         nearK = 1.1, continuityTolD = 0.85, continuityBonus = 1.35,
                         zPercentile = 0.35, maxDiopters = maxDiopters, sourceTag = "PLANE",
@@ -974,7 +1125,8 @@ class LaserAfSpotTracker(
             // Narrow stub (< 20 mm or < 8 pts): treat extreme-edge stubs as FLAT_LINE so they get
             // held by the 550 ms flat jump delay instead of snapping AF to the edge of the frame.
             if (sSpan < MIN_PAIR_SPAN_MM || n < 8) {
-                val allIdx = IntArray(n) { it }
+                val allIdx = sb.idxA
+                for (k in 0 until n) allIdx[k] = k
                 val stubMode = if (meanAllEdgeFrac > MAX_SHORT_STUB_EDGE_FRAC) {
                     DetectionMode.FLAT_LINE
                 } else {
@@ -982,7 +1134,7 @@ class LaserAfSpotTracker(
                 }
                 return buildMiddleWeightedReading(
                     indices = allIdx, count = n,
-                    ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                    ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                     mode = stubMode, maxDiopters = maxDiopters, maxProtrusionMm = 0f,
                     wxs = wxs, wys = wys, wzs = wzs, sourceTag = "STUB",
                 )
@@ -1020,7 +1172,8 @@ class LaserAfSpotTracker(
             }
 
             if (bestCount < 4) {
-                val allIdx = IntArray(n) { it }
+                val allIdx = sb.idxA
+                for (k in 0 until n) allIdx[k] = k
                 val fbMode = if (meanAllEdgeFrac > MAX_SHORT_STUB_EDGE_FRAC) {
                     DetectionMode.FLAT_LINE
                 } else {
@@ -1028,7 +1181,7 @@ class LaserAfSpotTracker(
                 }
                 return buildMiddleWeightedReading(
                     indices = allIdx, count = n,
-                    ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                    ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                     mode = fbMode, maxDiopters = maxDiopters, maxProtrusionMm = 0f,
                     wxs = wxs, wys = wys, wzs = wzs, sourceTag = "FALLBACK",
                 )
@@ -1062,7 +1215,7 @@ class LaserAfSpotTracker(
 
             // 2. Contiguous line-core extraction: split raw inliers into contiguous (s, z) runs so
             //    a steeply sloped object line never absorbs stray crossing points on a distant wall.
-            val rawInlIdx = IntArray(n)
+            val rawInlIdx = sb.idxA
             var rawInlN = 0
             for (k in 0 until n) {
                 val zPred = lineM * ss[k] + lineB
@@ -1071,22 +1224,23 @@ class LaserAfSpotTracker(
                 }
             }
             if (rawInlN < 4) {
-                val allIdx = IntArray(n) { it }
+                val allIdx = sb.idxA
+                for (k in 0 until n) allIdx[k] = k
                 return buildMiddleWeightedReading(
                     indices = allIdx, count = n,
-                    ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                    ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                     mode = DetectionMode.FLAT_LINE, maxDiopters = maxDiopters, maxProtrusionMm = 0f,
                     wxs = wxs, wys = wys, wzs = wzs, sourceTag = "FLAT",
                 )
             }
 
-            sortIndicesBy(rawInlIdx, 0, rawInlN, ss)
+            sortIndicesBy(rawInlIdx, 0, rawInlN, ss, sb.stackLo, sb.stackHi)
 
             // Partition sorted inliers into contiguous runs (gap <= 45 mm in s AND <= 45 mm in z).
-            val runStarts = IntArray(rawInlN)
-            val runEnds = IntArray(rawInlN)
-            val runMedZ = DoubleArray(rawInlN)
-            val runMeanEf = DoubleArray(rawInlN)
+            val runStarts = sb.runStarts
+            val runEnds = sb.runEnds
+            val runMedZ = sb.runMedZ
+            val runMeanEf = sb.runMeanEf
             var runCount = 0
             var rStart = 0
             for (i in 1..rawInlN) {
@@ -1125,7 +1279,7 @@ class LaserAfSpotTracker(
             // Keep mainRun plus genuine split continuations of the same background plane (e.g., a
             // wall or tilted desk split cleanly by an object in the middle), while rejecting far
             // accidental wall crossings on a sloped foreground object.
-            val coreInlIdx = IntArray(rawInlN)
+            val coreInlIdx = sb.idxB
             var coreInlN = 0
             for (r in 0 until runCount) {
                 val len = runEnds[r] - runStarts[r]
@@ -1183,13 +1337,13 @@ class LaserAfSpotTracker(
             val lineMadMm = scratch[coreInlN / 2]
 
             // 3. Clamped protrusion + bracketed concave recess vs depth order: NEVER extrapolate a sloped line!
-            val protIdx = IntArray(n)
-            val protByPt = DoubleArray(n)
+            val protIdx = sb.protIdx
+            val protByPt = sb.protByPt
             var protN = 0
-            val concaveIdx = IntArray(n)
-            val concaveByPt = DoubleArray(n)
+            val concaveIdx = sb.concaveIdx
+            val concaveByPt = sb.concaveByPt
             var concaveN = 0
-            val behindIdx = IntArray(n)
+            val behindIdx = sb.behindIdx
             var behindCount = 0
             val canBracketConcave = (lineSMax - lineSMin) > CONCAVE_BRACKET_PAD_MM * 2.5
             for (k in 0 until n) {
@@ -1230,12 +1384,12 @@ class LaserAfSpotTracker(
             // 4. Case A: Contiguous protruding clusters with hard extreme-edge rejection +
             //    middle-of-laser gravity balanced against genuine closeness advantage.
             if (protN >= MIN_PROTRUDING_PTS) {
-                sortIndicesBy(protIdx, 0, protN, ss)
-                val cStarts = IntArray(protN)
-                val cEnds = IntArray(protN)
-                val cMeanEf = DoubleArray(protN)
-                val cMedZ = DoubleArray(protN)
-                val cMaxProt = DoubleArray(protN)
+                sortIndicesBy(protIdx, 0, protN, ss, sb.stackLo, sb.stackHi)
+                val cStarts = sb.cStarts
+                val cEnds = sb.cEnds
+                val cMeanEf = sb.cMeanEf
+                val cMedZ = sb.cMedZ
+                val cMaxProt = sb.cMaxProt
                 var validClusters = 0
                 var maxValidClusterD = 0.0
 
@@ -1300,10 +1454,11 @@ class LaserAfSpotTracker(
                     if (bestC >= 0) {
                         val bStart = cStarts[bestC]
                         val bLen = cEnds[bestC] - bStart
-                        val winIdx = IntArray(bLen) { protIdx[bStart + it] }
+                        val winIdx = sb.winIdx
+                        System.arraycopy(protIdx, bStart, winIdx, 0, bLen)
                         val reading = buildMiddleWeightedReading(
                             indices = winIdx, count = bLen,
-                            ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                            ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                             mode = DetectionMode.OBJECT_BREAK,
                             maxDiopters = maxDiopters,
                             maxProtrusionMm = cMaxProt[bestC].toFloat(),
@@ -1320,7 +1475,7 @@ class LaserAfSpotTracker(
                 if (coreMeanEdgeFrac <= MAX_CLUSTER_EDGE_FRAC) {
                     return buildMiddleWeightedReading(
                         indices = coreInlIdx, count = coreInlN,
-                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                         mode = DetectionMode.OBJECT_BREAK,
                         maxDiopters = maxDiopters,
                         maxProtrusionMm = 0f,
@@ -1330,7 +1485,7 @@ class LaserAfSpotTracker(
                 // Edge-only foreground rail in front of an interior wall: focus on the interior wall.
                 return buildMiddleWeightedReading(
                     indices = behindIdx, count = behindCount,
-                    ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                    ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                     mode = DetectionMode.FLAT_LINE,
                     maxDiopters = maxDiopters,
                     maxProtrusionMm = 0f,
@@ -1340,7 +1495,7 @@ class LaserAfSpotTracker(
 
             // 5b. Case B2: Bracketed concave recess/groove carved inside a flat surface (wall on both sides).
             if (concaveN >= 5) {
-                sortIndicesBy(concaveIdx, 0, concaveN, ss)
+                sortIndicesBy(concaveIdx, 0, concaveN, ss, sb.stackLo, sb.stackHi)
                 var bestStart = -1
                 var bestEnd = -1
                 var bestRecess = 0.0
@@ -1381,10 +1536,11 @@ class LaserAfSpotTracker(
                 }
                 if (bestStart >= 0) {
                     val bLen = bestEnd - bestStart
-                    val winIdx = IntArray(bLen) { concaveIdx[bestStart + it] }
+                    val winIdx = sb.winIdx
+                    System.arraycopy(concaveIdx, bestStart, winIdx, 0, bLen)
                     val reading = buildMiddleWeightedReading(
                         indices = winIdx, count = bLen,
-                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                         mode = DetectionMode.OBJECT_BREAK,
                         maxDiopters = maxDiopters,
                         maxProtrusionMm = bestRecess.toFloat(),
@@ -1402,7 +1558,7 @@ class LaserAfSpotTracker(
                 flatIdx = coreInlIdx
                 flatCount = coreInlN
             } else {
-                val interior = IntArray(n)
+                val interior = sb.idxA
                 var interiorN = 0
                 for (k in 0 until n) {
                     if (edgeFracs[k] <= MAX_CLUSTER_EDGE_FRAC) interior[interiorN++] = k
@@ -1411,13 +1567,14 @@ class LaserAfSpotTracker(
                     flatIdx = interior
                     flatCount = interiorN
                 } else {
-                    flatIdx = IntArray(n) { it }
+                    for (k in 0 until n) interior[k] = k
+                    flatIdx = interior
                     flatCount = n
                 }
             }
             return buildMiddleWeightedReading(
                 indices = flatIdx, count = flatCount,
-                ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, sb = sb,
                 mode = DetectionMode.FLAT_LINE,
                 maxDiopters = maxDiopters,
                 maxProtrusionMm = 0f,
@@ -1442,7 +1599,7 @@ class LaserAfSpotTracker(
             wxs: DoubleArray,
             wys: DoubleArray,
             wzs: DoubleArray,
-            scratch: DoubleArray,
+            sb: DetectScratch,
             preferredDiopters: Double,
             nearK: Double,
             continuityTolD: Double,
@@ -1452,11 +1609,12 @@ class LaserAfSpotTracker(
             sourceTag: String,
         ): SpotReading? {
             if (candN < minClusterSize) return null
-            sortIndicesBy(candIdx, 0, candN, ss)
-            val cStarts = IntArray(candN)
-            val cEnds = IntArray(candN)
-            val cMeanEf = DoubleArray(candN)
-            val cMedZ = DoubleArray(candN)
+            val scratch = sb.scratch
+            sortIndicesBy(candIdx, 0, candN, ss, sb.stackLo, sb.stackHi)
+            val cStarts = sb.cStarts
+            val cEnds = sb.cEnds
+            val cMeanEf = sb.cMeanEf
+            val cMedZ = sb.cMedZ
             var validClusters = 0
             var maxClusterD = 0.0
 
@@ -1514,9 +1672,11 @@ class LaserAfSpotTracker(
             val pIdx = ((bLen - 1) * zPercentile).toInt().coerceIn(0, bLen - 1)
             val zFrontMm = scratch[pIdx]
 
-            val winIdx = IntArray(bLen) { candIdx[bStart + it] }
-            val order = winIdx.copyOf()
-            sortIndicesBy(order, 0, bLen, edgeFracs)
+            val winIdx = sb.winIdx
+            val order = sb.order
+            System.arraycopy(candIdx, bStart, winIdx, 0, bLen)
+            System.arraycopy(winIdx, 0, order, 0, bLen)
+            sortIndicesBy(order, 0, bLen, edgeFracs, sb.stackLo, sb.stackHi)
             val pickCount = max(3, min(16, bLen / 3)).coerceAtMost(bLen)
             var sumU = 0f; var sumV = 0f
             for (k in 0 until pickCount) {
@@ -1569,7 +1729,7 @@ class LaserAfSpotTracker(
             us: FloatArray,
             vs: FloatArray,
             edgeFracs: DoubleArray,
-            scratch: DoubleArray,
+            sb: DetectScratch,
             mode: DetectionMode,
             maxDiopters: Float,
             maxProtrusionMm: Float,
@@ -1579,8 +1739,10 @@ class LaserAfSpotTracker(
             sourceTag: String = "",
         ): SpotReading? {
             if (count < 3) return null
-            val order = indices.copyOf(count)
-            sortIndicesBy(order, 0, count, edgeFracs)
+            val scratch = sb.scratch
+            val order = sb.order
+            System.arraycopy(indices, 0, order, 0, count)
+            sortIndicesBy(order, 0, count, edgeFracs, sb.stackLo, sb.stackHi)
             val pickCount = max(3, min(16, count / 3)).coerceAtMost(count)
             var sumU = 0f
             var sumV = 0f
@@ -1643,10 +1805,15 @@ class LaserAfSpotTracker(
         }
 
         /** Allocation-free iterative quicksort with insertion-sort cutoff for sorting index slices by [keys]. */
-        private fun sortIndicesBy(order: IntArray, start: Int, endExclusive: Int, keys: DoubleArray) {
+        private fun sortIndicesBy(
+            order: IntArray,
+            start: Int,
+            endExclusive: Int,
+            keys: DoubleArray,
+            stackLo: IntArray,
+            stackHi: IntArray,
+        ) {
             if (endExclusive - start <= 1) return
-            val stackLo = IntArray(64)
-            val stackHi = IntArray(64)
             var top = 0
             stackLo[0] = start
             stackHi[0] = endExclusive - 1

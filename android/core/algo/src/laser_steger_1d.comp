@@ -25,6 +25,7 @@ struct GpuStegerKernel {
     float g2[36];
 };
 
+layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
 layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint16_t resp_u16[]; };
 layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 7) readonly buffer PeaksBuf { uint peaks_u32[]; };
@@ -94,7 +95,12 @@ uint load_resp_px(int x, int y) {
         return 0u;
     }
     uint ry = uint(y - int(st_y0));
-    return uint(resp_u16[ry * (st_resp_stride_u32 << 1) + uint(x)]);
+    uvec2 sp = roi_spans[ry];
+    uint ux = uint(x);
+    if (ux < sp.x || ux >= min(sp.y, st_w)) {
+        return 0u;
+    }
+    return uint(resp_u16[ry * (st_resp_stride_u32 << 1) + ux]);
 }
 
 float sample_resp_bilinear(float fx, float fy) {
@@ -156,9 +162,15 @@ bool eval_1d_at(
         int step_x = (nx >= 0.0) ? 1 : -1;
         if (cy_rel >= 0 && cy_rel < int(st_rows)) {
             uint row_base = uint(cy_rel) * resp_stride_u16;
+            uvec2 sp = roi_spans[uint(cy_rel)];
+            uint sp_x0 = sp.x;
+            uint sp_x1 = min(sp.y, st_w);
             for (int i = 0; i < klen_i; ++i) {
                 int sx_i = cx + (i - rad_i) * step_x;
-                precise float v = float(uint(resp_u16[row_base + uint(sx_i)])) * (1.0 / 256.0);
+                uint ux = uint(sx_i);
+                precise float v = (ux >= sp_x0 && ux < sp_x1)
+                    ? (float(uint(resp_u16[row_base + ux])) * (1.0 / 256.0))
+                    : 0.0;
                 precise float term1 = v * st_kernels[ki].g1[i];
                 precise float term2 = v * st_kernels[ki].g2[i];
                 r1 = r1 + term1;
@@ -168,11 +180,16 @@ bool eval_1d_at(
     } else if (nx == 0.0) {
         // Axis-aligned vertical fast path (~90% of horizontal stripe peaks): 1 direct u16 load/tap.
         int step_y = (ny >= 0.0) ? 1 : -1;
+        uint ucx = uint(cx);
         for (int i = 0; i < klen_i; ++i) {
             int sy_rel = cy_rel + (i - rad_i) * step_y;
-            precise float v = (sy_rel >= 0 && sy_rel < int(st_rows))
-                ? (float(uint(resp_u16[uint(sy_rel) * resp_stride_u16 + uint(cx)])) * (1.0 / 256.0))
-                : 0.0;
+            precise float v = 0.0;
+            if (sy_rel >= 0 && sy_rel < int(st_rows)) {
+                uvec2 sp = roi_spans[uint(sy_rel)];
+                if (ucx >= sp.x && ucx < min(sp.y, st_w)) {
+                    v = float(uint(resp_u16[uint(sy_rel) * resp_stride_u16 + ucx])) * (1.0 / 256.0);
+                }
+            }
             precise float term1 = v * st_kernels[ki].g1[i];
             precise float term2 = v * st_kernels[ki].g2[i];
             r1 = r1 + term1;

@@ -162,6 +162,7 @@ internal fun MainActivity.setFusionPreviewVisible(visible: Boolean, reset: Boole
         lastIdleTrailPos = null
     }
     if (visible) {
+        lastFusionLayoutKey = ""
         b.overlay.hideMinimap = true
         b.fusionPreviewCard.visibility = View.VISIBLE
         b.fusionPreviewView.visibility = View.VISIBLE
@@ -187,6 +188,7 @@ internal fun MainActivity.setFusionPreviewVisible(visible: Boolean, reset: Boole
         }
         applyFusionPreviewLayout()
     } else {
+        lastFusionLayoutKey = ""
         processor.fusionPreviewListener = null
         fusionPreviewExpanded = false
         b.fusionPreviewView.visibility = View.GONE
@@ -246,22 +248,30 @@ internal fun MainActivity.toggleFusionPreviewExpanded() {
 }
 
 internal fun MainActivity.applyFusionPreviewLayout() {
-    val lp = b.fusionPreviewCard.layoutParams as android.widget.FrameLayout.LayoutParams
-    val badgeLp = b.fusionPreviewBadge.layoutParams as android.widget.FrameLayout.LayoutParams
-    val expandLp = b.fusionPreviewExpandBtn.layoutParams as android.widget.FrameLayout.LayoutParams
     val dp = resources.displayMetrics.density
     val topHeaderH = b.topStatsAndStatusStack.height.takeIf { it > 0 }
         ?: if (!proHud) (70 * dp).roundToInt() else (28 * dp).roundToInt()
     val mode = resolvedFusionPreviewMode()
+    val pfW = b.previewFrame.width
+    val pfH = b.previewFrame.height
+    val pfLeftNow = if (pfW > 0 && pfH > 0) b.cameraSplitContainer.left + b.previewFrame.left else 0
+    val pfTopNow = if (pfW > 0 && pfH > 0) b.cameraSplitContainer.top + b.previewFrame.top else 0
+    val stageW = b.previewStage.width
+    val hasPhoto = photoDir != null
+    val layoutKey = "${mode.ordinal}|$pfW|$pfH|$pfLeftNow|$pfTopNow|$topHeaderH|$stageW|$hasPhoto"
+    if (layoutKey == lastFusionLayoutKey) return
+    lastFusionLayoutKey = layoutKey
+
+    val lp = b.fusionPreviewCard.layoutParams as android.widget.FrameLayout.LayoutParams
+    val badgeLp = b.fusionPreviewBadge.layoutParams as android.widget.FrameLayout.LayoutParams
+    val expandLp = b.fusionPreviewExpandBtn.layoutParams as android.widget.FrameLayout.LayoutParams
     when (mode) {
         FusionPreviewView.ViewMode.AR_OVERLAY -> {
-            val pfW = b.previewFrame.width
-            val pfH = b.previewFrame.height
             val pfLeft: Int
             val pfTop: Int
             if (pfW > 0 && pfH > 0) {
-                pfLeft = b.cameraSplitContainer.left + b.previewFrame.left
-                pfTop = b.cameraSplitContainer.top + b.previewFrame.top
+                pfLeft = pfLeftNow
+                pfTop = pfTopNow
                 lp.width = pfW
                 lp.height = pfH
                 lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
@@ -273,6 +283,7 @@ internal fun MainActivity.applyFusionPreviewLayout() {
                 lp.height = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
                 lp.gravity = android.view.Gravity.FILL
                 lp.setMargins(0, 0, 0, 0)
+                lastFusionLayoutKey = ""
                 b.previewFrame.post {
                     if (b.fusionPreviewCard.visibility == View.VISIBLE &&
                         resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY
@@ -289,7 +300,7 @@ internal fun MainActivity.applyFusionPreviewLayout() {
             expandLp.setMargins(sidePad, safeTop, sidePad, sidePad)
             b.fusionPreviewBadge.layoutParams = badgeLp
             b.fusionPreviewExpandBtn.layoutParams = expandLp
-            b.fusionPreviewBadge.visibility = if (photoDir != null) View.VISIBLE else View.GONE
+            b.fusionPreviewBadge.visibility = if (hasPhoto) View.VISIBLE else View.GONE
             b.fusionPreviewExpandBtn.text = "3D ⤢"
             b.overlay.avoidBottomRightPx = 0
         }
@@ -312,7 +323,6 @@ internal fun MainActivity.applyFusionPreviewLayout() {
             b.overlay.avoidBottomRightPx = 0
         }
         FusionPreviewView.ViewMode.MINI_ORBIT -> {
-            val stageW = b.previewStage.width
             val maxCard = (156 * dp).roundToInt()
             val minCard = (112 * dp).roundToInt()
             val sz = if (stageW > 0) {

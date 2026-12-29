@@ -4,12 +4,16 @@
 // Shared 1:1 between Android JNI (writes ba_snapshot.bin on scan finish) and pc-worker
 // (loads ba_snapshot.bin on the CUDA GPU box to run exact C++ Global BA + Laser P2Pl).
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "offline_global_raco_ba.h"
@@ -18,7 +22,263 @@ namespace supervins {
 namespace ba_snapshot_io {
 
 inline constexpr char kMagic[8] = {'E', 'S', 'B', 'A', '0', '0', '0', '1'};
-inline constexpr uint32_t kVersion = 1;
+inline constexpr uint32_t kVersion = 2;
+inline constexpr uint8_t kLumaCodecRaw = 0;
+inline constexpr uint8_t kLumaCodecMedRice = 1;
+
+namespace detail {
+
+inline int medPredict(int a, int b, int c) {
+  const int lo = (a < b) ? a : b;
+  const int hi = (a < b) ? b : a;
+  if (c >= hi) return lo;
+  if (c <= lo) return hi;
+  return a + b - c;
+}
+
+inline int gradContext(int a, int b, int c) {
+  const int g = std::abs(a - c) + std::abs(b - c);
+  if (g <= 2) return 0;
+  if (g <= 8) return 1;
+  if (g <= 24) return 2;
+  return 3;
+}
+
+struct MedBitWriter {
+  std::vector<uint8_t>& dst;
+  uint64_t acc = 0;
+  int bits = 0;
+
+  inline void putBits(uint32_t val, int n) {
+    acc = (acc << n) | static_cast<uint64_t>(val);
+    bits += n;
+    if (bits >= 32) {
+      bits -= 32;
+      const uint32_t w = static_cast<uint32_t>(acc >> bits);
+      const size_t pos = dst.size();
+      dst.resize(pos + 4u);
+      dst[pos + 0u] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+      dst[pos + 1u] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+      dst[pos + 2u] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+      dst[pos + 3u] = static_cast<uint8_t>(w & 0xFFu);
+      acc &= (bits > 0) ? ((uint64_t{1} << bits) - 1u) : 0u;
+    }
+  }
+
+  inline void flush() {
+    while (bits >= 8) {
+      bits -= 8;
+      dst.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+    }
+    if (bits > 0) {
+      dst.push_back(static_cast<uint8_t>((acc << (8 - bits)) & 0xFFu));
+      bits = 0;
+    }
+    acc = 0;
+  }
+};
+
+struct MedBitReader {
+  const uint8_t* ptr = nullptr;
+  const uint8_t* end = nullptr;
+  uint64_t buf = 0;
+  int avail = 0;
+  bool underflow = false;
+
+  MedBitReader(const uint8_t* p, size_t n) : ptr(p), end(p + n) { refill(); }
+
+  inline void refill() {
+    while (avail <= 56 && ptr < end) {
+      buf |= static_cast<uint64_t>(*ptr++) << (56 - avail);
+      avail += 8;
+    }
+  }
+
+  inline uint32_t getBits(int n) {
+    if (n == 0) return 0u;
+    if (avail < n) {
+      refill();
+      if (avail < n) {
+        underflow = true;
+        return 0u;
+      }
+    }
+    const uint32_t v = static_cast<uint32_t>(buf >> (64 - n));
+    buf <<= n;
+    avail -= n;
+    return v;
+  }
+
+  inline int readUnaryCapped(int limit) {
+    if (avail < limit + 1) refill();
+    int lz = 0;
+    if (buf != 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+      lz = __builtin_clzll(buf);
+#else
+      uint64_t t = buf;
+      while ((t & (uint64_t{1} << 63)) == 0u) {
+        t <<= 1;
+        ++lz;
+      }
+#endif
+    } else {
+      lz = avail;
+    }
+    if (lz >= limit) {
+      if (avail < limit) {
+        underflow = true;
+        return limit;
+      }
+      buf <<= limit;
+      avail -= limit;
+      return limit;
+    }
+    const int consume = lz + 1;
+    if (avail < consume) {
+      underflow = true;
+      return limit;
+    }
+    buf <<= consume;
+    avail -= consume;
+    return lz;
+  }
+};
+
+}  // namespace detail
+
+/// Zero-dependency bit-exact LOCO-I / MED + 4-context adaptive Golomb-Rice grayscale encoder.
+/// Returns true iff compressed output is strictly smaller than raw `w * h` bytes.
+inline bool encodeLumaMedRice(const uint8_t* src, int w, int h, std::vector<uint8_t>& out) {
+  out.clear();
+  if (!src || w <= 0 || h <= 0) return false;
+  const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+  if (total < 64u || total > 32u * 1024u * 1024u) return false;
+
+  out.reserve(total / 2u + 64u);
+  detail::MedBitWriter bw{out};
+  int A[4] = {4, 4, 4, 4};
+  int N[4] = {1, 1, 1, 1};
+  constexpr int kEscLimit = 16;
+
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* row = src + static_cast<size_t>(y) * static_cast<size_t>(w);
+    const uint8_t* prev = (y > 0) ? (row - w) : nullptr;
+    for (int x = 0; x < w; ++x) {
+      int pred = 128;
+      int ctx = 1;
+      if (y == 0) {
+        if (x > 0) pred = static_cast<int>(row[x - 1]);
+      } else if (x == 0) {
+        pred = static_cast<int>(prev[0]);
+      } else {
+        const int a = static_cast<int>(row[x - 1]);
+        const int b = static_cast<int>(prev[x]);
+        const int c = static_cast<int>(prev[x - 1]);
+        pred = detail::medPredict(a, b, c);
+        ctx = detail::gradContext(a, b, c);
+      }
+
+      int err = static_cast<int>(row[x]) - pred;
+      if (err < -128) err += 256;
+      else if (err >= 128) err -= 256;
+      const uint32_t u = (err >= 0) ? static_cast<uint32_t>(err << 1)
+                                    : static_cast<uint32_t>((-err << 1) - 1);
+
+      int k = 0;
+      const int n_ctx = N[ctx];
+      const int a_ctx = A[ctx];
+      while (k < 7 && (n_ctx << k) < a_ctx) ++k;
+
+      const uint32_t q = u >> k;
+      if (q < static_cast<uint32_t>(kEscLimit)) {
+        const uint32_t r = u & ((1u << k) - 1u);
+        bw.putBits((1u << k) | r, static_cast<int>(q) + 1 + k);
+      } else {
+        bw.putBits(u, kEscLimit + 8);
+      }
+
+      A[ctx] += (err < 0) ? -err : err;
+      if (++N[ctx] >= 64) {
+        A[ctx] >>= 1;
+        N[ctx] >>= 1;
+      }
+    }
+    if (out.size() + 8u >= total) {
+      out.clear();
+      return false;
+    }
+  }
+  bw.flush();
+  if (out.size() >= total) {
+    out.clear();
+    return false;
+  }
+  return true;
+}
+
+/// Bit-exact decoder matching `encodeLumaMedRice`.
+inline bool decodeLumaMedRice(
+    const uint8_t* src, size_t src_len, int w, int h, std::vector<uint8_t>& out) {
+  out.clear();
+  if (!src || src_len == 0u || w <= 0 || h <= 0) return false;
+  const uint64_t total64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+  if (total64 == 0u || total64 > 32u * 1024u * 1024u) return false;
+
+  out.resize(static_cast<size_t>(total64));
+  detail::MedBitReader br(src, src_len);
+  int A[4] = {4, 4, 4, 4};
+  int N[4] = {1, 1, 1, 1};
+  constexpr int kEscLimit = 16;
+
+  for (int y = 0; y < h; ++y) {
+    uint8_t* row = out.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+    const uint8_t* prev = (y > 0) ? (row - w) : nullptr;
+    for (int x = 0; x < w; ++x) {
+      int pred = 128;
+      int ctx = 1;
+      if (y == 0) {
+        if (x > 0) pred = static_cast<int>(row[x - 1]);
+      } else if (x == 0) {
+        pred = static_cast<int>(prev[0]);
+      } else {
+        const int a = static_cast<int>(row[x - 1]);
+        const int b = static_cast<int>(prev[x]);
+        const int c = static_cast<int>(prev[x - 1]);
+        pred = detail::medPredict(a, b, c);
+        ctx = detail::gradContext(a, b, c);
+      }
+
+      int k = 0;
+      const int n_ctx = N[ctx];
+      const int a_ctx = A[ctx];
+      while (k < 7 && (n_ctx << k) < a_ctx) ++k;
+
+      const int q = br.readUnaryCapped(kEscLimit);
+      uint32_t u = 0u;
+      if (q < kEscLimit) {
+        const uint32_t r = br.getBits(k);
+        u = (static_cast<uint32_t>(q) << k) | r;
+      } else {
+        u = br.getBits(8);
+      }
+      if (br.underflow) {
+        out.clear();
+        return false;
+      }
+
+      const int err = (u & 1u) ? -static_cast<int>((u + 1u) >> 1) : static_cast<int>(u >> 1);
+      row[x] = static_cast<uint8_t>((pred + err) & 0xFF);
+
+      A[ctx] += (err < 0) ? -err : err;
+      if (++N[ctx] >= 64) {
+        A[ctx] >>= 1;
+        N[ctx] >>= 1;
+      }
+    }
+  }
+  return true;
+}
 
 template <typename T>
 inline bool writePod(std::ostream& os, const T& v) {
@@ -124,7 +384,114 @@ inline bool readCamera(std::istream& is, OfflineGlobalRacoBa::Camera& cam) {
   return true;
 }
 
-inline bool writeKeyframe(std::ostream& os, const OfflineGlobalRacoBa::Keyframe& kf) {
+struct EncodedLuma {
+  uint8_t codec = kLumaCodecRaw;
+  std::vector<uint8_t> encoded;
+  bool use_encoded = false;
+};
+
+inline void prepareEncodedLuma(
+    const std::shared_ptr<const std::vector<uint8_t>>& raw,
+    int w,
+    int h,
+    EncodedLuma& out) {
+  out.codec = kLumaCodecRaw;
+  out.encoded.clear();
+  out.use_encoded = false;
+  if (!raw || raw->empty() || w <= 0 || h <= 0) return;
+  const size_t expected = static_cast<size_t>(w) * static_cast<size_t>(h);
+  if (raw->size() != expected || expected < 64u) return;
+  if (encodeLumaMedRice(raw->data(), w, h, out.encoded)) {
+    out.codec = kLumaCodecMedRice;
+    out.use_encoded = true;
+  }
+}
+
+inline bool writeLumaV2(
+    std::ostream& os,
+    int w,
+    int h,
+    float scale,
+    const std::shared_ptr<const std::vector<uint8_t>>& raw,
+    const EncodedLuma* pre_encoded = nullptr) {
+  if (!writePod(os, static_cast<int32_t>(w)) ||
+      !writePod(os, static_cast<int32_t>(h)) ||
+      !writePod(os, scale)) {
+    return false;
+  }
+  if (!raw || raw->empty()) {
+    const uint8_t codec = kLumaCodecRaw;
+    const uint32_t zero = 0u;
+    return writePod(os, codec) && writePod(os, zero);
+  }
+  EncodedLuma local;
+  const EncodedLuma* enc = pre_encoded;
+  if (enc == nullptr) {
+    prepareEncodedLuma(raw, w, h, local);
+    enc = &local;
+  }
+  if (enc->use_encoded) {
+    const uint32_t n = static_cast<uint32_t>(enc->encoded.size());
+    if (!writePod(os, enc->codec) || !writePod(os, n)) return false;
+    if (n > 0u) {
+      os.write(reinterpret_cast<const char*>(enc->encoded.data()),
+               static_cast<std::streamsize>(n));
+    }
+    return static_cast<bool>(os);
+  }
+  const uint8_t codec = kLumaCodecRaw;
+  const uint32_t n = static_cast<uint32_t>(raw->size());
+  if (!writePod(os, codec) || !writePod(os, n)) return false;
+  os.write(reinterpret_cast<const char*>(raw->data()), static_cast<std::streamsize>(n));
+  return static_cast<bool>(os);
+}
+
+inline bool readLuma(
+    std::istream& is,
+    uint32_t version,
+    int& out_w,
+    int& out_h,
+    float& out_scale,
+    std::shared_ptr<const std::vector<uint8_t>>& out_buf) {
+  int32_t w = 0, h = 0;
+  if (!readPod(is, w) || !readPod(is, h) || !readPod(is, out_scale)) return false;
+  uint8_t codec = kLumaCodecRaw;
+  if (version >= 2u) {
+    if (!readPod(is, codec)) return false;
+  }
+  uint32_t payload_bytes = 0u;
+  if (!readPod(is, payload_bytes) || payload_bytes > 32u * 1024u * 1024u) return false;
+  out_w = w;
+  out_h = h;
+  if (payload_bytes == 0u) {
+    out_buf.reset();
+    return true;
+  }
+  if (codec == kLumaCodecRaw) {
+    auto buf = std::make_shared<std::vector<uint8_t>>(payload_bytes);
+    is.read(reinterpret_cast<char*>(buf->data()), static_cast<std::streamsize>(payload_bytes));
+    if (!is) return false;
+    out_buf = std::move(buf);
+    return true;
+  }
+  if (codec == kLumaCodecMedRice) {
+    std::vector<uint8_t> comp(payload_bytes);
+    is.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(payload_bytes));
+    if (!is) return false;
+    auto decoded = std::make_shared<std::vector<uint8_t>>();
+    if (!decodeLumaMedRice(comp.data(), comp.size(), w, h, *decoded)) return false;
+    out_buf = std::move(decoded);
+    return true;
+  }
+  return false;
+}
+
+inline bool writeKeyframe(
+    std::ostream& os,
+    const OfflineGlobalRacoBa::Keyframe& kf,
+    bool strip_live_only = true,
+    const EncodedLuma* uw_enc = nullptr,
+    const EncodedLuma* wide_enc = nullptr) {
   if (!writePod(os, kf.ts)) return false;
   if (!writeMat3d(os, kf.R_WC_vio) || !writeVec3d(os, kf.p_CinW_vio)) return false;
   if (!writeMat3d(os, kf.R_WC_init) || !writeVec3d(os, kf.p_CinW_init)) return false;
@@ -143,26 +510,37 @@ inline bool writeKeyframe(std::ostream& os, const OfflineGlobalRacoBa::Keyframe&
   if (!writeVec(os, kf.cov)) return false;
   if (!writeVec(os, kf.desc)) return false;
   if (!writeVec(os, kf.in_roi)) return false;
-  if (!writeVec(os, kf.has_3d)) return false;
 
-  const uint32_t n_p3d = static_cast<uint32_t>(kf.p3d_cam.size());
-  if (!writePod(os, n_p3d)) return false;
-  if (n_p3d > 0) {
-    std::vector<float> flat(static_cast<size_t>(n_p3d) * 3);
-    for (uint32_t i = 0; i < n_p3d; ++i) {
-      flat[static_cast<size_t>(i) * 3 + 0] = kf.p3d_cam[i].x();
-      flat[static_cast<size_t>(i) * 3 + 1] = kf.p3d_cam[i].y();
-      flat[static_cast<size_t>(i) * 3 + 2] = kf.p3d_cam[i].z();
+  const uint32_t zero_u32 = 0u;
+  if (strip_live_only) {
+    // Strip PC-unused live-only fields (has_3d, p3d_cam); PC CUDA BA overwrites these.
+    if (!writePod(os, zero_u32) || !writePod(os, zero_u32)) return false;
+  } else {
+    if (!writeVec(os, kf.has_3d)) return false;
+    const uint32_t n_p3d = static_cast<uint32_t>(kf.p3d_cam.size());
+    if (!writePod(os, n_p3d)) return false;
+    if (n_p3d > 0) {
+      std::vector<float> flat(static_cast<size_t>(n_p3d) * 3);
+      for (uint32_t i = 0; i < n_p3d; ++i) {
+        flat[static_cast<size_t>(i) * 3 + 0] = kf.p3d_cam[i].x();
+        flat[static_cast<size_t>(i) * 3 + 1] = kf.p3d_cam[i].y();
+        flat[static_cast<size_t>(i) * 3 + 2] = kf.p3d_cam[i].z();
+      }
+      os.write(reinterpret_cast<const char*>(flat.data()),
+               static_cast<std::streamsize>(flat.size() * sizeof(float)));
+      if (!os) return false;
     }
-    os.write(reinterpret_cast<const char*>(flat.data()),
-             static_cast<std::streamsize>(flat.size() * sizeof(float)));
-    if (!os) return false;
   }
 
   if (!writeVec(os, kf.laser_z_m)) return false;
   if (!writePod(os, kf.patch_scale)) return false;
-  if (!writeVec(os, kf.patches)) return false;
-  if (!writeVec(os, kf.patch_valid)) return false;
+  if (strip_live_only) {
+    // Strip PC-unused 15x15 UW live patches (retained in RAM for Pre-Scan BA Lock).
+    if (!writePod(os, zero_u32) || !writePod(os, zero_u32)) return false;
+  } else {
+    if (!writeVec(os, kf.patches)) return false;
+    if (!writeVec(os, kf.patch_valid)) return false;
+  }
 
   if (!writePod(os, kf.cam0_fx_sc) || !writePod(os, kf.cam0_fy_sc) ||
       !writePod(os, kf.cam0_dcx) || !writePod(os, kf.cam0_dcy)) {
@@ -175,44 +553,31 @@ inline bool writeKeyframe(std::ostream& os, const OfflineGlobalRacoBa::Keyframe&
       !writePod(os, kf.wide_patch_scale)) {
     return false;
   }
-  if (!writeVec(os, kf.wide_patch_idx)) return false;
-  if (!writeVec(os, kf.wide_seed_uv)) return false;
-  if (!writeVec(os, kf.wide_patches)) return false;
+  if (strip_live_only) {
+    // Strip PC-unused 21x21 Wide live patches (PC CUDA BA uses full wide_luma).
+    if (!writePod(os, zero_u32) || !writePod(os, zero_u32) || !writePod(os, zero_u32)) return false;
+  } else {
+    if (!writeVec(os, kf.wide_patch_idx)) return false;
+    if (!writeVec(os, kf.wide_seed_uv)) return false;
+    if (!writeVec(os, kf.wide_patches)) return false;
+  }
 
   os.write(reinterpret_cast<const char*>(kf.global_desc),
            static_cast<std::streamsize>(sizeof(kf.global_desc)));
   if (!os) return false;
   if (!writeVec(os, kf.global_desc_vec)) return false;
 
-  if (!writePod(os, static_cast<int32_t>(kf.uw_luma_w)) ||
-      !writePod(os, static_cast<int32_t>(kf.uw_luma_h)) ||
-      !writePod(os, kf.uw_luma_scale)) {
+  if (!writeLumaV2(os, kf.uw_luma_w, kf.uw_luma_h, kf.uw_luma_scale, kf.uw_luma, uw_enc)) {
     return false;
   }
-  const uint32_t uw_bytes = kf.uw_luma ? static_cast<uint32_t>(kf.uw_luma->size()) : 0u;
-  if (!writePod(os, uw_bytes)) return false;
-  if (uw_bytes > 0) {
-    os.write(reinterpret_cast<const char*>(kf.uw_luma->data()),
-             static_cast<std::streamsize>(uw_bytes));
-    if (!os) return false;
-  }
-
-  if (!writePod(os, static_cast<int32_t>(kf.wide_luma_w)) ||
-      !writePod(os, static_cast<int32_t>(kf.wide_luma_h)) ||
-      !writePod(os, kf.wide_luma_scale)) {
+  if (!writeLumaV2(os, kf.wide_luma_w, kf.wide_luma_h, kf.wide_luma_scale, kf.wide_luma, wide_enc)) {
     return false;
-  }
-  const uint32_t wide_bytes = kf.wide_luma ? static_cast<uint32_t>(kf.wide_luma->size()) : 0u;
-  if (!writePod(os, wide_bytes)) return false;
-  if (wide_bytes > 0) {
-    os.write(reinterpret_cast<const char*>(kf.wide_luma->data()),
-             static_cast<std::streamsize>(wide_bytes));
-    if (!os) return false;
   }
   return true;
 }
 
-inline bool readKeyframe(std::istream& is, OfflineGlobalRacoBa::Keyframe& kf) {
+inline bool readKeyframe(
+    std::istream& is, OfflineGlobalRacoBa::Keyframe& kf, uint32_t version = kVersion) {
   if (!readPod(is, kf.ts)) return false;
   if (!readMat3d(is, kf.R_WC_vio) || !readVec3d(is, kf.p_CinW_vio)) return false;
   if (!readMat3d(is, kf.R_WC_init) || !readVec3d(is, kf.p_CinW_init)) return false;
@@ -275,38 +640,11 @@ inline bool readKeyframe(std::istream& is, OfflineGlobalRacoBa::Keyframe& kf) {
   if (!is) return false;
   if (!readVec(is, kf.global_desc_vec)) return false;
 
-  int32_t uw_w = 0, uw_h = 0;
-  uint32_t uw_bytes = 0;
-  if (!readPod(is, uw_w) || !readPod(is, uw_h) || !readPod(is, kf.uw_luma_scale) ||
-      !readPod(is, uw_bytes) || uw_bytes > 32u * 1024u * 1024u) {
+  if (!readLuma(is, version, kf.uw_luma_w, kf.uw_luma_h, kf.uw_luma_scale, kf.uw_luma)) {
     return false;
   }
-  kf.uw_luma_w = uw_w;
-  kf.uw_luma_h = uw_h;
-  if (uw_bytes > 0) {
-    auto buf = std::make_shared<std::vector<uint8_t>>(uw_bytes);
-    is.read(reinterpret_cast<char*>(buf->data()), static_cast<std::streamsize>(uw_bytes));
-    if (!is) return false;
-    kf.uw_luma = std::move(buf);
-  } else {
-    kf.uw_luma.reset();
-  }
-
-  int32_t wide_w = 0, wide_h = 0;
-  uint32_t wide_bytes = 0;
-  if (!readPod(is, wide_w) || !readPod(is, wide_h) || !readPod(is, kf.wide_luma_scale) ||
-      !readPod(is, wide_bytes) || wide_bytes > 32u * 1024u * 1024u) {
+  if (!readLuma(is, version, kf.wide_luma_w, kf.wide_luma_h, kf.wide_luma_scale, kf.wide_luma)) {
     return false;
-  }
-  kf.wide_luma_w = wide_w;
-  kf.wide_luma_h = wide_h;
-  if (wide_bytes > 0) {
-    auto buf = std::make_shared<std::vector<uint8_t>>(wide_bytes);
-    is.read(reinterpret_cast<char*>(buf->data()), static_cast<std::streamsize>(wide_bytes));
-    if (!is) return false;
-    kf.wide_luma = std::move(buf);
-  } else {
-    kf.wide_luma.reset();
   }
   return true;
 }
@@ -338,8 +676,44 @@ inline bool saveSnapshot(const OfflineGlobalRacoBa::Snapshot& snap, const std::s
 
     const uint32_t n_kfs = static_cast<uint32_t>(snap.kfs.size());
     if (!writePod(ofs, n_kfs)) return false;
-    for (const auto& kf : snap.kfs) {
-      if (!writeKeyframe(ofs, kf)) return false;
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t n_threads = (n_kfs >= 4u && hw >= 2u) ? std::min<size_t>(4u, hw) : 1u;
+    if (n_threads <= 1u) {
+      for (const auto& kf : snap.kfs) {
+        if (!writeKeyframe(ofs, kf, /*strip_live_only=*/true)) return false;
+      }
+    } else {
+      constexpr size_t kChunk = 8u;
+      std::vector<EncodedLuma> uw_batch(kChunk);
+      std::vector<EncodedLuma> wide_batch(kChunk);
+      for (size_t base = 0; base < snap.kfs.size(); base += kChunk) {
+        const size_t cnt = std::min(kChunk, snap.kfs.size() - base);
+        std::atomic<size_t> next_i{0};
+        const size_t workers = std::min(n_threads, cnt);
+        std::vector<std::thread> pool;
+        pool.reserve(workers);
+        for (size_t t = 0; t < workers; ++t) {
+          pool.emplace_back([&]() {
+            for (;;) {
+              const size_t i = next_i.fetch_add(1u, std::memory_order_relaxed);
+              if (i >= cnt) break;
+              const auto& kf = snap.kfs[base + i];
+              prepareEncodedLuma(kf.uw_luma, kf.uw_luma_w, kf.uw_luma_h, uw_batch[i]);
+              prepareEncodedLuma(kf.wide_luma, kf.wide_luma_w, kf.wide_luma_h, wide_batch[i]);
+            }
+          });
+        }
+        for (auto& th : pool) th.join();
+        for (size_t i = 0; i < cnt; ++i) {
+          if (!writeKeyframe(ofs, snap.kfs[base + i], /*strip_live_only=*/true,
+                             &uw_batch[i], &wide_batch[i])) {
+            return false;
+          }
+          uw_batch[i].encoded.clear();
+          wide_batch[i].encoded.clear();
+        }
+      }
     }
     ofs.flush();
     if (!ofs.good()) {
@@ -366,7 +740,7 @@ inline bool loadSnapshot(const std::string& path, OfflineGlobalRacoBa::Snapshot&
   if (!ifs || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) return false;
 
   uint32_t version = 0;
-  if (!readPod(ifs, version) || version != kVersion) return false;
+  if (!readPod(ifs, version) || (version != 1u && version != kVersion)) return false;
 
   uint8_t has_cam1 = 0;
   if (!readCamera(ifs, out.cam) || !readCamera(ifs, out.cam1) || !readPod(ifs, has_cam1)) {
@@ -393,7 +767,7 @@ inline bool loadSnapshot(const std::string& path, OfflineGlobalRacoBa::Snapshot&
   if (!readPod(ifs, n_kfs) || n_kfs > 50000u) return false;
   out.kfs.resize(n_kfs);
   for (uint32_t i = 0; i < n_kfs; ++i) {
-    if (!readKeyframe(ifs, out.kfs[i])) return false;
+    if (!readKeyframe(ifs, out.kfs[i], version)) return false;
   }
   return true;
 }

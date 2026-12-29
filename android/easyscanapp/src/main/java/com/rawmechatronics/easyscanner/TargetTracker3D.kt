@@ -184,6 +184,9 @@ class TargetTracker3D {
     private var lastLaserBoxT: Float = Float.NaN
     private var lastLaserBoxR: Float = Float.NaN
     private var lastLaserBoxB: Float = Float.NaN
+    // Reusable scratch buffers guarded by [stateLock] (zero per-frame allocs in updateAnchored3D/updateCameraSpace).
+    private val scratchZs = DoubleArray(512)
+    private val scratchUv = DoubleArray(2)
 
     fun clear() = synchronized(stateLock) {
         anchor = null
@@ -546,8 +549,9 @@ class TargetTracker3D {
         laserRawPx: FloatArray? = null,
         laserRawCount: Int = 0,
         dist: DoubleArray? = null,
+        skipGizmoProjection: Boolean = false,
     ): FrameUpdate? = synchronized(stateLock) {
-        updateLocked(frameW, frameH, fx, fy, cx, cy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount, dist)
+        updateLocked(frameW, frameH, fx, fy, cx, cy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount, dist, skipGizmoProjection)
     }
 
     private fun updateLocked(
@@ -563,6 +567,7 @@ class TargetTracker3D {
         laserRawPx: FloatArray?,
         laserRawCount: Int,
         dist: DoubleArray?,
+        skipGizmoProjection: Boolean = false,
     ): FrameUpdate? {
         if (frameW <= 0 || frameH <= 0) return latest
         val effFx = if (fx.isFinite() && fx > 10.0) fx else frameW * 0.72
@@ -597,7 +602,7 @@ class TargetTracker3D {
 
         val a = anchor
         if (a != null && pose != null) {
-            return updateAnchored3D(a, frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, dist)
+            return updateAnchored3D(a, frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, dist, skipGizmoProjection)
         }
         if (a != null) {
             val prev = latest
@@ -661,10 +666,10 @@ class TargetTracker3D {
             val searchR2 = searchR * searchR
             var minU = Float.POSITIVE_INFINITY; var maxU = Float.NEGATIVE_INFINITY
             var minV = Float.POSITIVE_INFINITY; var maxV = Float.NEGATIVE_INFINITY
-            val cap = min(laserCount, 512)
-            val zs = DoubleArray(cap)
+            val cap = min(laserCount, scratchZs.size)
+            val zs = scratchZs
             val step = (laserCount + cap - 1) / cap
-            val uvScratch = DoubleArray(2)
+            val uvScratch = scratchUv
             var i = 0
             while (i < laserCount) {
                 val lx = laserCamMm[i * 3] * 0.001
@@ -680,14 +685,14 @@ class TargetTracker3D {
                     if (du * du + dv * dv <= searchR2 && u in 0f..frameW.toFloat() && v in 0f..frameH.toFloat()) {
                         if (u < minU) minU = u; if (u > maxU) maxU = u
                         if (v < minV) minV = v; if (v > maxV) maxV = v
-                        if (inCount < zs.size) zs[inCount] = lz
+                        if (inCount < cap) zs[inCount] = lz
                         inCount++
                     }
                 }
                 i += step
             }
             if (inCount >= 6) {
-                val nZ = min(inCount, zs.size)
+                val nZ = min(inCount, cap)
                 zs.sort(0, nZ)
                 val medZ = zs[nZ / 2]
                 val padX = max(frameW * 0.055f, (maxU - minU) * 0.18f)
@@ -773,75 +778,112 @@ class TargetTracker3D {
         laserCamMm: FloatArray?,
         laserCount: Int,
         dist: DoubleArray? = null,
+        skipGizmoProjection: Boolean = false,
     ): FrameUpdate {
         // Project all 8 corners of the fixed 3D Scan Box into analysis pixels (applying calibrated lens distortion).
+        // Always keep 8-corner cubeL..cubeB intact for Box AF (afL..afB / visible).
+        val r = pose.r
+        val t = pose.t
+        val r0 = r[0]; val r1 = r[1]; val r2 = r[2]
+        val r3 = r[3]; val r4 = r[4]; val r5 = r[5]
+        val r6 = r[6]; val r7 = r[7]; val r8 = r[8]
+        val tx = t[0]; val ty = t[1]; val tz = t[2]
+        val uvScratch = scratchUv
+
         val corners = FloatArray(16)
         var allCornersInFront = true
         var cMinU = Float.POSITIVE_INFINITY; var cMaxU = Float.NEGATIVE_INFINITY
         var cMinV = Float.POSITIVE_INFINITY; var cMaxV = Float.NEGATIVE_INFINITY
-        val sx = doubleArrayOf(-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0)
-        val sy = doubleArrayOf(-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0)
-        val sz = doubleArrayOf(-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0)
-        val cosY = cos(a.yawRad)
-        val sinY = sin(a.yawRad)
+        val hasYaw = a.yawRad != 0.0
+        val cosY = if (hasYaw) cos(a.yawRad) else 1.0
+        val sinY = if (hasYaw) sin(a.yawRad) else 0.0
         for (k in 0 until 8) {
-            val lx = sx[k] * a.halfX
-            val ly = sy[k] * a.halfY
-            val lz = sz[k] * a.halfZ
-            val cc = pose.worldToCamera(
-                a.wx + cosY * lx - sinY * ly,
-                a.wy + sinY * lx + cosY * ly,
-                a.wz + lz,
-            )
-            if (!cc[2].isFinite() || cc[2] <= 0.04) {
+            val lx = BOX_CORNER_SX[k] * a.halfX
+            val ly = BOX_CORNER_SY[k] * a.halfY
+            val lz = BOX_CORNER_SZ[k] * a.halfZ
+            val wx = a.wx + cosY * lx - sinY * ly
+            val wy = a.wy + sinY * lx + cosY * ly
+            val wz = a.wz + lz
+            val ccx = r0 * wx + r1 * wy + r2 * wz + tx
+            val ccy = r3 * wx + r4 * wy + r5 * wz + ty
+            val ccz = r6 * wx + r7 * wy + r8 * wz + tz
+            if (!ccz.isFinite() || ccz <= 0.04) {
                 allCornersInFront = false
                 break
             }
-            val uv = projectCamPoint(cc[0], cc[1], cc[2], fx, fy, cx, cy, dist)
-            val u = uv.first
-            val v = uv.second
+            projectCamPointInto(ccx, ccy, ccz, fx, fy, cx, cy, dist, uvScratch)
+            val u = uvScratch[0].toFloat()
+            val v = uvScratch[1].toFloat()
             corners[k * 2] = u
             corners[k * 2 + 1] = v
             if (u < cMinU) cMinU = u; if (u > cMaxU) cMaxU = u
             if (v < cMinV) cMinV = v; if (v > cMaxV) cMaxV = v
         }
 
-        val camCenter = pose.worldToCamera(a.wx, a.wy, a.wz)
-        val cz = camCenter[2]
+        val camCx = r0 * a.wx + r1 * a.wy + r2 * a.wz + tx
+        val camCy = r3 * a.wx + r4 * a.wy + r5 * a.wz + ty
+        val cz = r6 * a.wx + r7 * a.wy + r8 * a.wz + tz
         val inFront = cz.isFinite() && cz > 0.05
 
-        // Project 3 external XYZ gizmo handle dots outside the +X, +Y, +Z faces of the box.
-        val stemM = (a.sizeM * 0.28).coerceIn(0.045, 0.11)
-        val gizmoPx = FloatArray(12)
-        val gizmoLens = floatArrayOf(stemM.toFloat(), stemM.toFloat(), stemM.toFloat())
-        var allGizmoInFront = true
-        val roots = arrayOf(
-            doubleArrayOf(a.wx + cosY * a.halfX, a.wy + sinY * a.halfX, a.wz),
-            doubleArrayOf(a.wx - sinY * a.halfY, a.wy + cosY * a.halfY, a.wz),
-            doubleArrayOf(a.wx, a.wy, a.wz + a.halfZ),
-        )
-        val tips = arrayOf(
-            doubleArrayOf(a.wx + cosY * (a.halfX + stemM), a.wy + sinY * (a.halfX + stemM), a.wz),
-            doubleArrayOf(a.wx - sinY * (a.halfY + stemM), a.wy + cosY * (a.halfY + stemM), a.wz),
-            doubleArrayOf(a.wx, a.wy, a.wz + a.halfZ + stemM),
-        )
-        for (ax in 0 until 3) {
-            val cr = pose.worldToCamera(roots[ax][0], roots[ax][1], roots[ax][2])
-            val ct = pose.worldToCamera(tips[ax][0], tips[ax][1], tips[ax][2])
-            if (!cr[2].isFinite() || cr[2] <= 0.04 || !ct[2].isFinite() || ct[2] <= 0.04) {
-                allGizmoInFront = false
-                break
+        // Project 3 external XYZ gizmo handle dots outside the +X, +Y, +Z faces of the box
+        // (skipped when live 60 Hz OverlayView reprojection owns gizmos).
+        var gizmoPx: FloatArray? = null
+        var gizmoLens: FloatArray? = null
+        var allGizmoInFront = false
+        if (!skipGizmoProjection) {
+            val stemM = (a.sizeM * 0.28).coerceIn(0.045, 0.11)
+            val gp = FloatArray(12)
+            allGizmoInFront = true
+            for (ax in 0 until 3) {
+                val rwx: Double; val rwy: Double; val rwz: Double
+                val twx: Double; val twy: Double; val twz: Double
+                when (ax) {
+                    0 -> {
+                        rwx = a.wx + cosY * a.halfX; rwy = a.wy + sinY * a.halfX; rwz = a.wz
+                        twx = a.wx + cosY * (a.halfX + stemM); twy = a.wy + sinY * (a.halfX + stemM); twz = a.wz
+                    }
+                    1 -> {
+                        rwx = a.wx - sinY * a.halfY; rwy = a.wy + cosY * a.halfY; rwz = a.wz
+                        twx = a.wx - sinY * (a.halfY + stemM); twy = a.wy + cosY * (a.halfY + stemM); twz = a.wz
+                    }
+                    else -> {
+                        rwx = a.wx; rwy = a.wy; rwz = a.wz + a.halfZ
+                        twx = a.wx; twy = a.wy; twz = a.wz + a.halfZ + stemM
+                    }
+                }
+                val crx = r0 * rwx + r1 * rwy + r2 * rwz + tx
+                val cry = r3 * rwx + r4 * rwy + r5 * rwz + ty
+                val crz = r6 * rwx + r7 * rwy + r8 * rwz + tz
+                val ctx = r0 * twx + r1 * twy + r2 * twz + tx
+                val cty = r3 * twx + r4 * twy + r5 * twz + ty
+                val ctz = r6 * twx + r7 * twy + r8 * twz + tz
+                if (!crz.isFinite() || crz <= 0.04 || !ctz.isFinite() || ctz <= 0.04) {
+                    allGizmoInFront = false
+                    break
+                }
+                projectCamPointInto(crx, cry, crz, fx, fy, cx, cy, dist, uvScratch)
+                gp[ax * 4] = uvScratch[0].toFloat()
+                gp[ax * 4 + 1] = uvScratch[1].toFloat()
+                projectCamPointInto(ctx, cty, ctz, fx, fy, cx, cy, dist, uvScratch)
+                gp[ax * 4 + 2] = uvScratch[0].toFloat()
+                gp[ax * 4 + 3] = uvScratch[1].toFloat()
             }
-            val rUv = projectCamPoint(cr[0], cr[1], cr[2], fx, fy, cx, cy, dist)
-            val tUv = projectCamPoint(ct[0], ct[1], ct[2], fx, fy, cx, cy, dist)
-            gizmoPx[ax * 4] = rUv.first
-            gizmoPx[ax * 4 + 1] = rUv.second
-            gizmoPx[ax * 4 + 2] = tUv.first
-            gizmoPx[ax * 4 + 3] = tUv.second
+            if (allGizmoInFront) {
+                gizmoPx = gp
+                val sF = stemM.toFloat()
+                gizmoLens = floatArrayOf(sF, sF, sF)
+            }
         }
-        val centerUv = if (inFront) projectCamPoint(camCenter[0], camCenter[1], cz, fx, fy, cx, cy, dist) else null
-        val projU = centerUv?.first ?: (frameW * 0.5f)
-        val projV = centerUv?.second ?: (frameH * 0.5f)
+        val projU: Float
+        val projV: Float
+        if (inFront) {
+            projectCamPointInto(camCx, camCy, cz, fx, fy, cx, cy, dist, uvScratch)
+            projU = uvScratch[0].toFloat()
+            projV = uvScratch[1].toFloat()
+        } else {
+            projU = frameW * 0.5f
+            projV = frameH * 0.5f
+        }
 
         val cubeL: Float; val cubeT: Float; val cubeR: Float; val cubeB: Float
         if (allCornersInFront) {
@@ -866,33 +908,49 @@ class TargetTracker3D {
         // Strictly count & measure ONLY laser points inside the fixed 3D Scan Box AABB.
         // The 3D box itself NEVER moves or drifts — wall hits outside the box are 100% ignored!
         if (laserCamMm != null && laserCount > 0 && laserCamMm.size >= laserCount * 3) {
-            val cap = min(laserCount, 512)
-            val zs = DoubleArray(cap)
+            val cap = min(laserCount, scratchZs.size)
+            val zs = scratchZs
             val step = (laserCount + cap - 1) / cap
-            val uvScratch = DoubleArray(2)
+            val fwF = frameW.toFloat()
+            val fhF = frameH.toFloat()
             var i = 0
             while (i < laserCount) {
                 val lx = laserCamMm[i * 3] * 0.001
                 val ly = laserCamMm[i * 3 + 1] * 0.001
                 val lz = laserCamMm[i * 3 + 2] * 0.001
                 if (lx.isFinite() && ly.isFinite() && lz.isFinite() && lz in 0.06..2.0) {
-                    val wp = pose.cameraToWorld(lx, ly, lz)
-                    if (a.contains(wp[0], wp[1], wp[2])) {
-                        projectCamPointInto(lx, ly, lz, fx, fy, cx, cy, dist, uvScratch)
-                        val u = uvScratch[0].toFloat()
-                        val v = uvScratch[1].toFloat()
-                        if (u in 0f..frameW.toFloat() && v in 0f..frameH.toFloat()) {
-                            if (u < laserMinU) laserMinU = u; if (u > laserMaxU) laserMaxU = u
-                            if (v < laserMinV) laserMinV = v; if (v > laserMaxV) laserMaxV = v
-                            if (inCount < zs.size) zs[inCount] = lz
-                            inCount++
+                    val dx = lx - tx
+                    val dy = ly - ty
+                    val dz = lz - tz
+                    val wz = r2 * dx + r5 * dy + r8 * dz
+                    if (abs(wz - a.wz) <= a.halfZ) {
+                        val wx = r0 * dx + r3 * dy + r6 * dz
+                        val wy = r1 * dx + r4 * dy + r7 * dz
+                        val bdx = wx - a.wx
+                        val bdy = wy - a.wy
+                        val insideXy = if (!hasYaw) {
+                            abs(bdx) <= a.halfX && abs(bdy) <= a.halfY
+                        } else {
+                            abs(cosY * bdx + sinY * bdy) <= a.halfX &&
+                                abs(-sinY * bdx + cosY * bdy) <= a.halfY
+                        }
+                        if (insideXy) {
+                            projectCamPointInto(lx, ly, lz, fx, fy, cx, cy, dist, uvScratch)
+                            val u = uvScratch[0].toFloat()
+                            val v = uvScratch[1].toFloat()
+                            if (u in 0f..fwF && v in 0f..fhF) {
+                                if (u < laserMinU) laserMinU = u; if (u > laserMaxU) laserMaxU = u
+                                if (v < laserMinV) laserMinV = v; if (v > laserMaxV) laserMaxV = v
+                                if (inCount < cap) zs[inCount] = lz
+                                inCount++
+                            }
                         }
                     }
                 }
                 i += step
             }
             if (inCount >= 6) {
-                val nZ = min(inCount, zs.size)
+                val nZ = min(inCount, cap)
                 zs.sort(0, nZ)
                 val medZ = zs[nZ / 2]
                 val padX = max(frameW * 0.05f, (laserMaxU - laserMinU) * 0.16f)
@@ -978,6 +1036,15 @@ class TargetTracker3D {
     ): Int {
         val a = synchronized(stateLock) { anchor } ?: return -1
         if (pose == null || srcCount <= 0) return -1
+        val r = pose.r
+        val t = pose.t
+        val r0 = r[0]; val r1 = r[1]; val r2 = r[2]
+        val r3 = r[3]; val r4 = r[4]; val r5 = r[5]
+        val r6 = r[6]; val r7 = r[7]; val r8 = r[8]
+        val tx = t[0]; val ty = t[1]; val tz = t[2]
+        val hasYaw = a.yawRad != 0.0
+        val cosY = if (hasYaw) cos(a.yawRad) else 1.0
+        val sinY = if (hasYaw) sin(a.yawRad) else 0.0
         var kept = 0
         for (i in 0 until srcCount) {
             val b = srcOffset + i * 3
@@ -985,8 +1052,22 @@ class TargetTracker3D {
             val ym = srcMm[b + 1] * 0.001
             val zm = srcMm[b + 2] * 0.001
             if (!xm.isFinite() || !ym.isFinite() || !zm.isFinite() || zm < 0.05) continue
-            val wp = pose.cameraToWorld(xm, ym, zm)
-            if (a.contains(wp[0], wp[1], wp[2])) {
+            val dx = xm - tx
+            val dy = ym - ty
+            val dz = zm - tz
+            val wz = r2 * dx + r5 * dy + r8 * dz
+            if (abs(wz - a.wz) > a.halfZ) continue
+            val wx = r0 * dx + r3 * dy + r6 * dz
+            val wy = r1 * dx + r4 * dy + r7 * dz
+            val bdx = wx - a.wx
+            val bdy = wy - a.wy
+            val insideXy = if (!hasYaw) {
+                abs(bdx) <= a.halfX && abs(bdy) <= a.halfY
+            } else {
+                abs(cosY * bdx + sinY * bdy) <= a.halfX &&
+                    abs(-sinY * bdx + cosY * bdy) <= a.halfY
+            }
+            if (insideXy) {
                 val w = kept * 3
                 dstMm[w] = srcMm[b]
                 dstMm[w + 1] = srcMm[b + 1]
@@ -1318,6 +1399,12 @@ class TargetTracker3D {
             outGizmoLens3: FloatArray,
         ): Int {
             if (fx <= 10.0 || fy <= 10.0) return 0
+            val r = pose.r
+            val t = pose.t
+            val r0 = r[0]; val r1 = r[1]; val r2 = r[2]
+            val r3 = r[3]; val r4 = r[4]; val r5 = r[5]
+            val r6 = r[6]; val r7 = r[7]; val r8 = r[8]
+            val tx = t[0]; val ty = t[1]; val tz = t[2]
             val cosY = cos(a.yawRad)
             val sinY = sin(a.yawRad)
             val camX = DoubleArray(8)
@@ -1330,18 +1417,19 @@ class TargetTracker3D {
                 val lx = BOX_CORNER_SX[k] * a.halfX
                 val ly = BOX_CORNER_SY[k] * a.halfY
                 val lz = BOX_CORNER_SZ[k] * a.halfZ
-                val cc = pose.worldToCamera(
-                    a.wx + cosY * lx - sinY * ly,
-                    a.wy + sinY * lx + cosY * ly,
-                    a.wz + lz,
-                )
-                camX[k] = cc[0]
-                camY[k] = cc[1]
-                camZ[k] = cc[2]
-                if (!cc[2].isFinite() || cc[2] <= nearZ) {
+                val wx = a.wx + cosY * lx - sinY * ly
+                val wy = a.wy + sinY * lx + cosY * ly
+                val wz = a.wz + lz
+                val ccx = r0 * wx + r1 * wy + r2 * wz + tx
+                val ccy = r3 * wx + r4 * wy + r5 * wz + ty
+                val ccz = r6 * wx + r7 * wy + r8 * wz + tz
+                camX[k] = ccx
+                camY[k] = ccy
+                camZ[k] = ccz
+                if (!ccz.isFinite() || ccz <= nearZ) {
                     allInFront = false
                 } else {
-                    projectCamPointInto(cc[0], cc[1], cc[2], fx, fy, cx, cy, dist, uv)
+                    projectCamPointInto(ccx, ccy, ccz, fx, fy, cx, cy, dist, uv)
                     outCorners16[k * 2] = uv[0].toFloat()
                     outCorners16[k * 2 + 1] = uv[1].toFloat()
                 }
@@ -1409,16 +1497,20 @@ class TargetTracker3D {
                 val twx = when (ax) { 0 -> a.wx + cosY * (a.halfX + stemM); 1 -> a.wx - sinY * (a.halfY + stemM); else -> a.wx }
                 val twy = when (ax) { 0 -> a.wy + sinY * (a.halfX + stemM); 1 -> a.wy + cosY * (a.halfY + stemM); else -> a.wy }
                 val twz = when (ax) { 2 -> a.wz + a.halfZ + stemM; else -> a.wz }
-                val cr = pose.worldToCamera(rwx, rwy, rwz)
-                val ct = pose.worldToCamera(twx, twy, twz)
-                if (!cr[2].isFinite() || cr[2] <= nearZ || !ct[2].isFinite() || ct[2] <= nearZ) {
+                val crx = r0 * rwx + r1 * rwy + r2 * rwz + tx
+                val cry = r3 * rwx + r4 * rwy + r5 * rwz + ty
+                val crz = r6 * rwx + r7 * rwy + r8 * rwz + tz
+                val ctx = r0 * twx + r1 * twy + r2 * twz + tx
+                val cty = r3 * twx + r4 * twy + r5 * twz + ty
+                val ctz = r6 * twx + r7 * twy + r8 * twz + tz
+                if (!crz.isFinite() || crz <= nearZ || !ctz.isFinite() || ctz <= nearZ) {
                     gizmoOk = false
                     break
                 }
-                projectCamPointInto(cr[0], cr[1], cr[2], fx, fy, cx, cy, dist, uv)
+                projectCamPointInto(crx, cry, crz, fx, fy, cx, cy, dist, uv)
                 outGizmo12[ax * 4] = uv[0].toFloat()
                 outGizmo12[ax * 4 + 1] = uv[1].toFloat()
-                projectCamPointInto(ct[0], ct[1], ct[2], fx, fy, cx, cy, dist, uv)
+                projectCamPointInto(ctx, cty, ctz, fx, fy, cx, cy, dist, uv)
                 outGizmo12[ax * 4 + 2] = uv[0].toFloat()
                 outGizmo12[ax * 4 + 3] = uv[1].toFloat()
             }
@@ -1456,11 +1548,20 @@ class TargetTracker3D {
             val hy = a.halfY + pad3dM
             val hz = a.halfZ + pad3dM
 
+            val r = pose.r
+            val t = pose.t
+            val r0 = r[0]; val r1 = r[1]; val r2 = r[2]
+            val r3 = r[3]; val r4 = r[4]; val r5 = r[5]
+            val r6 = r[6]; val r7 = r[7]; val r8 = r[8]
+            val tx = t[0]; val ty = t[1]; val tz = t[2]
+
             // If the camera optical center is inside the expanded 3D box, fall back to full frame.
-            val camPos = pose.cameraCentre()
-            val dcx = camPos[0] - a.wx
-            val dcy = camPos[1] - a.wy
-            val dcz = camPos[2] - a.wz
+            val camPosX = -(r0 * tx + r3 * ty + r6 * tz)
+            val camPosY = -(r1 * tx + r4 * ty + r7 * tz)
+            val camPosZ = -(r2 * tx + r5 * ty + r8 * tz)
+            val dcx = camPosX - a.wx
+            val dcy = camPosY - a.wy
+            val dcz = camPosZ - a.wz
             val clx = cosY * dcx + sinY * dcy
             val cly = -sinY * dcx + cosY * dcy
             if (kotlin.math.abs(clx) <= hx && kotlin.math.abs(cly) <= hy && kotlin.math.abs(dcz) <= hz) {
@@ -1474,14 +1575,12 @@ class TargetTracker3D {
                 val lx = BOX_CORNER_SX[k] * hx
                 val ly = BOX_CORNER_SY[k] * hy
                 val lz = BOX_CORNER_SZ[k] * hz
-                val cc = pose.worldToCamera(
-                    a.wx + cosY * lx - sinY * ly,
-                    a.wy + sinY * lx + cosY * ly,
-                    a.wz + lz,
-                )
-                camX[k] = cc[0]
-                camY[k] = cc[1]
-                camZ[k] = cc[2]
+                val wx = a.wx + cosY * lx - sinY * ly
+                val wy = a.wy + sinY * lx + cosY * ly
+                val wz = a.wz + lz
+                camX[k] = r0 * wx + r1 * wy + r2 * wz + tx
+                camY[k] = r3 * wx + r4 * wy + r5 * wz + ty
+                camZ[k] = r6 * wx + r7 * wy + r8 * wz + tz
             }
 
             val nearZ = 0.05

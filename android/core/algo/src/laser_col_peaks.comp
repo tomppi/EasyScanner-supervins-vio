@@ -52,6 +52,7 @@ layout(push_constant) uniform Push {
 
 layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint8_t y_u8[]; };
 layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
 layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint16_t resp_u16[]; };
 layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 6) buffer ColStatsBuf { uint col_stats[]; };
@@ -62,7 +63,14 @@ uint load_y_full(uint yy, uint x) {
 }
 
 uint load_resp_base(uint yy, uint x) {
-    return uint(resp_u16[(yy - pc.y0) * (pc.resp_stride_u32 << 1) + x]);
+    uint ry = yy - pc.y0;
+    if ((pc.uv_swap & 4u) == 0u) {
+        uvec2 sp = roi_spans[ry];
+        if (x < sp.x || x >= min(sp.y, pc.w)) {
+            return 0u;
+        }
+    }
+    return uint(resp_u16[ry * (pc.resp_stride_u32 << 1) + x]);
 }
 
 uvec2 load_uv(uint rcy, uint cx) {
@@ -133,6 +141,15 @@ bool hit_e(uint y, uint e) {
 bool is_excl(uint y, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
     return hit_e(y, e0) || hit_e(y, e1) || hit_e(y, e2) || hit_e(y, e3)
         || hit_e(y, e4) || hit_e(y, e5) || hit_e(y, e6) || hit_e(y, e7);
+}
+
+bool ov_e(uint a, uint b, uint e) {
+    return a <= (e >> 16) && b >= (e & 0xFFFFu);
+}
+
+bool range_excl(uint a, uint b, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    return ov_e(a, b, e0) || ov_e(a, b, e1) || ov_e(a, b, e2) || ov_e(a, b, e3)
+        || ov_e(a, b, e4) || ov_e(a, b, e5) || ov_e(a, b, e6) || ov_e(a, b, e7);
 }
 
 uint skip_excl(uint yy, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
@@ -386,16 +403,86 @@ void main() {
                 }
             }
         } else {
-            uint flat_floor = max((best_v > 3584u) ? (best_v - 3584u) : 0u, pc.low_peak_val);
-            while (flat_lo > y0
-                && !is_excl(flat_lo - 1u, e0, e1, e2, e3, e4, e5, e6, e7)
-                && load_resp_base(flat_lo - 1u, x) >= flat_floor) {
-                flat_lo--;
+            // `flat_lo`/`flat_hi` only feed the exclusion interval for the *next* attempt; if no
+            // further attempt can run (true for 99% of non-laser background columns and attempt 7),
+            // break immediately instead of walking `resp_u16` only to discard the result.
+            uint cspan_chk = (cy_hi > cy_lo) ? (cy_hi - cy_lo) : 0u;
+            if (attempt == 7u || best_v0 < strong_thresh || n_excl >= 7u || cspan_chk <= pc.min_sep || (active_lo | active_hi) == 0u) {
+                break;
             }
-            while (flat_hi + 1u < y1
-                && !is_excl(flat_hi + 1u, e0, e1, e2, e3, e4, e5, e6, e7)
-                && load_resp_base(flat_hi + 1u, x) >= flat_floor) {
-                flat_hi++;
+            uint flat_floor = max((best_v > 3584u) ? (best_v - 3584u) : 0u, pc.low_peak_val);
+            if (flat_lo > y0) {
+                uint fry = (flat_lo - 1u) - y0;
+                uint fbi = min(fry / pc.band_rows, nb - 1u);
+                uint frem = fry - fbi * pc.band_rows;
+                uint fsi = min(frem / pc.sub_rows, pc.sub_per_band - 1u);
+                uint fband_ry0 = fbi * pc.band_rows;
+                uint fband_ry1 = min(fband_ry0 + pc.band_rows, pc.rows);
+                uint fsb_y0 = y0 + min(fband_ry0 + fsi * pc.sub_rows, fband_ry1);
+                uint fsb_y1 = y0 + min(fband_ry0 + (fsi + 1u) * pc.sub_rows, fband_ry1);
+                uint fsbi = fbi * pc.sub_per_band + fsi;
+                while (flat_lo > y0) {
+                    uint py = flat_lo - 1u;
+                    if (py + 1u == fsb_y1 && fsb_y1 > fsb_y0 && fsb_y0 >= y0
+                        && !range_excl(fsb_y0, py, e0, e1, e2, e3, e4, e5, e6, e7)
+                        && col_stats[3u * n_col + fsbi * pc.w + x] >= flat_floor) {
+                        flat_lo = fsb_y0;
+                    } else {
+                        if (is_excl(py, e0, e1, e2, e3, e4, e5, e6, e7) || load_resp_base(py, x) < flat_floor) {
+                            break;
+                        }
+                        flat_lo = py;
+                    }
+                    while (flat_lo <= fsb_y0 && fsbi > 0u) {
+                        fsbi--;
+                        if (fsi == 0u) {
+                            fbi--;
+                            fsi = pc.sub_per_band - 1u;
+                            fband_ry0 = fbi * pc.band_rows;
+                            fband_ry1 = min(fband_ry0 + pc.band_rows, pc.rows);
+                        } else {
+                            fsi--;
+                        }
+                        fsb_y0 = y0 + min(fband_ry0 + fsi * pc.sub_rows, fband_ry1);
+                        fsb_y1 = y0 + min(fband_ry0 + (fsi + 1u) * pc.sub_rows, fband_ry1);
+                    }
+                }
+            }
+            if (flat_hi + 1u < y1) {
+                uint fry = (flat_hi + 1u) - y0;
+                uint fbi = min(fry / pc.band_rows, nb - 1u);
+                uint frem = fry - fbi * pc.band_rows;
+                uint fsi = min(frem / pc.sub_rows, pc.sub_per_band - 1u);
+                uint fband_ry0 = fbi * pc.band_rows;
+                uint fband_ry1 = min(fband_ry0 + pc.band_rows, pc.rows);
+                uint fsb_y0 = y0 + min(fband_ry0 + fsi * pc.sub_rows, fband_ry1);
+                uint fsb_y1 = y0 + min(fband_ry0 + (fsi + 1u) * pc.sub_rows, fband_ry1);
+                uint fsbi = fbi * pc.sub_per_band + fsi;
+                while (flat_hi + 1u < y1) {
+                    uint ny = flat_hi + 1u;
+                    if (ny == fsb_y0 && fsb_y1 > ny && fsb_y1 <= y1
+                        && !range_excl(ny, fsb_y1 - 1u, e0, e1, e2, e3, e4, e5, e6, e7)
+                        && col_stats[3u * n_col + fsbi * pc.w + x] >= flat_floor) {
+                        flat_hi = fsb_y1 - 1u;
+                    } else {
+                        if (is_excl(ny, e0, e1, e2, e3, e4, e5, e6, e7) || load_resp_base(ny, x) < flat_floor) {
+                            break;
+                        }
+                        flat_hi = ny;
+                    }
+                    while (flat_hi + 1u >= fsb_y1 && fsbi + 1u < n_sub) {
+                        fsbi++;
+                        fsi++;
+                        if (fsi >= pc.sub_per_band) {
+                            fsi = 0u;
+                            fbi++;
+                            fband_ry0 = fbi * pc.band_rows;
+                            fband_ry1 = min(fband_ry0 + pc.band_rows, pc.rows);
+                        }
+                        fsb_y0 = y0 + min(fband_ry0 + fsi * pc.sub_rows, fband_ry1);
+                        fsb_y1 = y0 + min(fband_ry0 + (fsi + 1u) * pc.sub_rows, fband_ry1);
+                    }
+                }
             }
         }
 

@@ -525,9 +525,9 @@ class FusionPreviewView @JvmOverloads constructor(
         queue.add(PendingBatch(capturedWorldLaser, liveWorldLaser, vioPose, isKeyframe))
         if (viewMode == ViewMode.AR_OVERLAY) {
             val nowNs = System.nanoTime()
-            val hasNewScanGeometry = capturedWorldLaser != null || isKeyframe
-            if (hasNewScanGeometry ||
-                !arTickerPosted ||
+            // Throttle AR_OVERLAY GPU redraws to targetArFps (25-30 Hz) even during 60 Hz recording;
+            // every captured point chunk remains queued and is drained/uploaded 100% on the next tick.
+            if (!arTickerPosted ||
                 FusionArThrottle.shouldTriggerTick(nowNs, lastPushTickNs, targetArFps)
             ) {
                 lastPushTickNs = nowNs
@@ -853,6 +853,7 @@ class FusionPreviewView @JvmOverloads constructor(
         private var liveCount = 0
         private var kfCount = 0
         private var hasFrustum = false
+        private var frustumDirty = false
         private val kfCpu = FloatArray(MAX_KF_PTS * 3)
         private var lastPoseCpu: RigidPose? = null
         private var lastLiveCpu: FloatArray? = null
@@ -1009,6 +1010,7 @@ class FusionPreviewView @JvmOverloads constructor(
             liveCount = 0
             kfCount = 0
             hasFrustum = false
+            frustumDirty = false
             lastPoseCpu = null
             lastLiveCpu = null
             lastGridStep = -1f
@@ -1153,8 +1155,11 @@ class FusionPreviewView @JvmOverloads constructor(
                 }
                 if (b.pose != null) {
                     latestPose = b.pose
-                    val c = b.pose.cameraCentre()
-                    val cx = c[0].toFloat(); val cy = c[1].toFloat(); val cz = c[2].toFloat()
+                    val pr = b.pose.r
+                    val pt = b.pose.t
+                    val cx = -(pr[0] * pt[0] + pr[3] * pt[1] + pr[6] * pt[2]).toFloat()
+                    val cy = -(pr[1] * pt[0] + pr[4] * pt[1] + pr[7] * pt[2]).toFloat()
+                    val cz = -(pr[2] * pt[0] + pr[5] * pt[1] + pr[8] * pt[2]).toFloat()
                     stats.recordCameraPosition(cx, cy, cz, b.isKeyframe)
                     if (b.isKeyframe && kfCount < MAX_KF_PTS) {
                         kfCpu[kfCount * 3] = cx
@@ -1187,7 +1192,13 @@ class FusionPreviewView @JvmOverloads constructor(
             }
 
             if (latestPose != null) {
-                uploadFrustum(latestPose)
+                lastPoseCpu = latestPose
+                if (getViewMode() != ViewMode.AR_OVERLAY) {
+                    uploadFrustum(latestPose)
+                    frustumDirty = false
+                } else {
+                    frustumDirty = true
+                }
             }
         }
 
@@ -1216,31 +1227,44 @@ class FusionPreviewView @JvmOverloads constructor(
         }
 
         private fun buildFrustumLines(pose: RigidPose, s: Float) {
-            val c = pose.cameraCentre()
-            val cx = c[0].toFloat(); val cy = c[1].toFloat(); val cz = c[2].toFloat()
-            val w = s * 0.75f
-            val h = s * 0.56f
-            val d = s * 1.15f
-            val tl = pose.cameraToWorld(-w.toDouble(), -h.toDouble(), d.toDouble())
-            val tr = pose.cameraToWorld(w.toDouble(), -h.toDouble(), d.toDouble())
-            val br = pose.cameraToWorld(w.toDouble(), h.toDouble(), d.toDouble())
-            val bl = pose.cameraToWorld(-w.toDouble(), h.toDouble(), d.toDouble())
+            val r = pose.r
+            val t = pose.t
+            val r0 = r[0]; val r1 = r[1]; val r2 = r[2]
+            val r3 = r[3]; val r4 = r[4]; val r5 = r[5]
+            val r6 = r[6]; val r7 = r[7]; val r8 = r[8]
+            val tx = t[0]; val ty = t[1]; val tz = t[2]
+            val cx = -(r0 * tx + r3 * ty + r6 * tz).toFloat()
+            val cy = -(r1 * tx + r4 * ty + r7 * tz).toFloat()
+            val cz = -(r2 * tx + r5 * ty + r8 * tz).toFloat()
+            val w = s * 0.75
+            val h = s * 0.56
+            val d = s * 1.15
+            fun c2wX(xc: Double, yc: Double, zc: Double): Float =
+                (r0 * (xc - tx) + r3 * (yc - ty) + r6 * (zc - tz)).toFloat()
+            fun c2wY(xc: Double, yc: Double, zc: Double): Float =
+                (r1 * (xc - tx) + r4 * (yc - ty) + r7 * (zc - tz)).toFloat()
+            fun c2wZ(xc: Double, yc: Double, zc: Double): Float =
+                (r2 * (xc - tx) + r5 * (yc - ty) + r8 * (zc - tz)).toFloat()
+            val tlX = c2wX(-w, -h, d); val tlY = c2wY(-w, -h, d); val tlZ = c2wZ(-w, -h, d)
+            val trX = c2wX(w, -h, d); val trY = c2wY(w, -h, d); val trZ = c2wZ(w, -h, d)
+            val brX = c2wX(w, h, d); val brY = c2wY(w, h, d); val brZ = c2wZ(w, h, d)
+            val blX = c2wX(-w, h, d); val blY = c2wY(-w, h, d); val blZ = c2wZ(-w, h, d)
+            val aimD = s * 4.2
+            val aimX = c2wX(0.0, 0.0, aimD); val aimY = c2wY(0.0, 0.0, aimD); val aimZ = c2wZ(0.0, 0.0, aimD)
             var o = 0
-            fun seg(ax: Float, ay: Float, az: Float, bx: Double, by: Double, bz: Double) {
+            fun seg(ax: Float, ay: Float, az: Float, bx: Float, by: Float, bz: Float) {
                 frustumLines[o++] = ax; frustumLines[o++] = ay; frustumLines[o++] = az
-                frustumLines[o++] = bx.toFloat(); frustumLines[o++] = by.toFloat(); frustumLines[o++] = bz.toFloat()
+                frustumLines[o++] = bx; frustumLines[o++] = by; frustumLines[o++] = bz
             }
-            fun segD(a: DoubleArray, b: DoubleArray) {
-                frustumLines[o++] = a[0].toFloat(); frustumLines[o++] = a[1].toFloat(); frustumLines[o++] = a[2].toFloat()
-                frustumLines[o++] = b[0].toFloat(); frustumLines[o++] = b[1].toFloat(); frustumLines[o++] = b[2].toFloat()
-            }
-            seg(cx, cy, cz, tl[0], tl[1], tl[2])
-            seg(cx, cy, cz, tr[0], tr[1], tr[2])
-            seg(cx, cy, cz, br[0], br[1], br[2])
-            seg(cx, cy, cz, bl[0], bl[1], bl[2])
-            segD(tl, tr); segD(tr, br); segD(br, bl); segD(bl, tl)
-            val aim = pose.cameraToWorld(0.0, 0.0, (s * 4.2f).toDouble())
-            seg(cx, cy, cz, aim[0], aim[1], aim[2])
+            seg(cx, cy, cz, tlX, tlY, tlZ)
+            seg(cx, cy, cz, trX, trY, trZ)
+            seg(cx, cy, cz, brX, brY, brZ)
+            seg(cx, cy, cz, blX, blY, blZ)
+            seg(tlX, tlY, tlZ, trX, trY, trZ)
+            seg(trX, trY, trZ, brX, brY, brZ)
+            seg(brX, brY, brZ, blX, blY, blZ)
+            seg(blX, blY, blZ, tlX, tlY, tlZ)
+            seg(cx, cy, cz, aimX, aimY, aimZ)
         }
 
         fun onDrawFrame(): Boolean {
@@ -1372,6 +1396,10 @@ class FusionPreviewView @JvmOverloads constructor(
         }
 
         private fun drawOrbitFrame() {
+            if (frustumDirty) {
+                lastPoseCpu?.let { uploadFrustum(it) }
+                frustumDirty = false
+            }
             val isFull = fullscreenMode || getViewMode() == ViewMode.FULL_ORBIT
             val bgAlpha = if (isFull) 0.90f else 0.44f
             GLES30.glClearColor(0.045f * bgAlpha, 0.06f * bgAlpha, 0.095f * bgAlpha, bgAlpha)

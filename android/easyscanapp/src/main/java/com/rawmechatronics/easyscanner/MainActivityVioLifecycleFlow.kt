@@ -98,6 +98,9 @@ internal fun MainActivity.syncVioKeyframeSpacing(
     val showKfPill = !proHud && useCleanCameraDock() &&
         !(isLiveMeshReady && liveMesh.active) && !fusionPreviewExpanded &&
         wizard.step != Step.DONE
+    val uiKey = "$showKfPill|${spec.pillText}|${spec.isSuperTight}|${spec.isLaserTightened}|${st.vioKfDensity.ordinal}"
+    if (uiKey == lastKfPillUiKey) return
+    lastKfPillUiKey = uiKey
     b.cleanKfTightPill.visibility = if (showKfPill) View.VISIBLE else View.GONE
     if (!showKfPill) return
     b.cleanKfTightPill.setIfChanged(spec.pillText)

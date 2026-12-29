@@ -279,7 +279,7 @@ bool initRaCoCascade(RaCoEngine* e, const char* libDir, const char* modelPath) {
       qopt.skel_library_dir = skelDir.c_str();
       qopt.cache_dir = cacheDir.c_str();
       qopt.model_token = token.c_str();
-      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.performance_mode = kHtpBalanced;
       qopt.htp_options.precision = kHtpQuantized;
       qopt.htp_options.pd_session = kHtpUnsignedPd;
       qopt.htp_options.optimization_strategy = kHtpOptimizeForInferenceO3;
@@ -301,7 +301,7 @@ bool initRaCoCascade(RaCoEngine* e, const char* libDir, const char* modelPath) {
       qopt.skel_library_dir = skelDir.c_str();
       qopt.cache_dir = cacheDir.c_str();
       qopt.model_token = token.c_str();
-      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.performance_mode = kHtpBalanced;
       qopt.htp_options.precision = kHtpQuantized;
       qopt.htp_options.pd_session = kHtpUnsignedPd;
       qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
@@ -323,7 +323,7 @@ bool initRaCoCascade(RaCoEngine* e, const char* libDir, const char* modelPath) {
       qopt.skel_library_dir = skelDir.c_str();
       qopt.cache_dir = cacheDir.c_str();
       qopt.model_token = token.c_str();
-      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.performance_mode = kHtpBalanced;
       qopt.htp_options.precision = kHtpQuantized;
       qopt.htp_options.pd_session = kHtpSignedPd;
       qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;

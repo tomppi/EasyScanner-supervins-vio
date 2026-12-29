@@ -383,6 +383,12 @@ class StereoCameraRigTest {
 
         // Graceful fallback cap (960) picks 960x720 when 1920x1440 is refused by HAL.
         assertEquals(960 to 720, StereoCameraRig.pickUwAnalysisDim(fold5Sizes, StereoCameraRig.UW_FALLBACK_LONG_SIDE))
+
+        // Decoupled VIO/UW cap locks UW to 960 even when Wide runs at 1920 or 4080 (0 = follow Wide).
+        assertEquals(960, StereoCameraRig.resolveUwMaxLongSide(wideMaxLongSide = 1920, uwLongSideOverride = 960))
+        assertEquals(960, StereoCameraRig.resolveUwMaxLongSide(wideMaxLongSide = 4080, uwLongSideOverride = 960))
+        assertEquals(960, StereoCameraRig.resolveUwMaxLongSide(wideMaxLongSide = 0, uwLongSideOverride = 960))
+        assertEquals(1920, StereoCameraRig.resolveUwMaxLongSide(wideMaxLongSide = 1920, uwLongSideOverride = 0))
     }
 
     @Test

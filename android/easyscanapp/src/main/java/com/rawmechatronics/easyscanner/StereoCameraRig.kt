@@ -162,6 +162,14 @@ data class StereoCameraRig(
             if (wideMaxLongSide <= 0) UW_MAX_LONG_SIDE else wideMaxLongSide.coerceIn(640, UW_MAX_LONG_SIDE)
 
         /**
+         * Resolves the UW analysis long-side cap when an explicit VIO/UW cap [uwLongSideOverride] is
+         * supplied (`> 0` locks UW & Stereo VIO independently of Wide laser resolution; `0` matches Wide).
+         */
+        internal fun resolveUwMaxLongSide(wideMaxLongSide: Int, uwLongSideOverride: Int): Int =
+            if (uwLongSideOverride > 0) uwLongSideOverride.coerceIn(640, UW_MAX_LONG_SIDE)
+            else resolveUwMaxLongSide(wideMaxLongSide)
+
+        /**
          * Merges 60 Hz [highFpsDims] with full-FOV 30 Hz [base30Dims] (largest area first, deduplicated)
          * so 4:3 streams like `1920x1440` stay eligible when a vendor HAL advertises 60 Hz via
          * `StreamBasedFPSTable` / `CustomHFRFpsTable` rather than public `SCALER_AVAILABLE_MIN_FRAME_DURATIONS`.
@@ -227,6 +235,7 @@ data class StereoCameraRig(
             preferredLogicalId: String? = null,
             filesDir: java.io.File? = null,
             userBaselineOverrideMm: Double = 0.0,
+            uwMaxLongSide: Int = 0,
         ): List<StereoCameraRig> {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptyList()
             val candidates = ArrayList<Pair<Int, StereoCameraRig>>()
@@ -322,12 +331,12 @@ data class StereoCameraRig(
                                 null
                             }
                         } ?: continue
-                        val uwMaxLongSide = resolveUwMaxLongSide(maxLongSide)
+                        val uwCap = resolveUwMaxLongSide(maxLongSide, uwMaxLongSide)
                         val uwInfo = uwInfoCache.getOrPut(uwId) {
                             try {
-                                val queried = CameraInfo.query(mgr, uwId, targetFps, uwMaxLongSide)
+                                val queried = CameraInfo.query(mgr, uwId, targetFps, uwCap)
                                 if (targetFps > 30) {
-                                    val full30 = CameraInfo.query(mgr, uwId, 30, uwMaxLongSide)
+                                    val full30 = CameraInfo.query(mgr, uwId, 30, uwCap)
                                     val mergedDims = mergeUwHighFpsDims(
                                         queried.analysisSizes.map { it.width to it.height },
                                         full30.analysisSizes.map { it.width to it.height },
@@ -346,7 +355,7 @@ data class StereoCameraRig(
                         } ?: continue
                         val uwAnalysis = pickUwAnalysisDim(
                             uwInfo.analysisSizes.map { it.width to it.height },
-                            uwMaxLongSide,
+                            uwCap,
                         )?.let { (w, h) ->
                             uwInfo.analysisSizes.firstOrNull { it.width == w && it.height == h } ?: Size(w, h)
                         } ?: uwInfo.analysisSizes.lastOrNull() ?: continue
@@ -405,8 +414,11 @@ data class StereoCameraRig(
             preferredPairKey: String? = null,
             filesDir: java.io.File? = null,
             userBaselineOverrideMm: Double = 0.0,
+            uwMaxLongSide: Int = 0,
         ): StereoCameraRig? {
-            val all = discoverAll(mgr, targetFps, maxLongSide, preferredLogicalId, filesDir, userBaselineOverrideMm)
+            val all = discoverAll(
+                mgr, targetFps, maxLongSide, preferredLogicalId, filesDir, userBaselineOverrideMm, uwMaxLongSide,
+            )
             val chosen = if (!preferredPairKey.isNullOrBlank()) {
                 all.firstOrNull { it.pairKey == preferredPairKey } ?: all.firstOrNull()
             } else {

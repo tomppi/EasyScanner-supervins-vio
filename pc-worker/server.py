@@ -35,7 +35,7 @@ from urllib.parse import unquote, urlparse
 
 from calibrate_plane import solve_guided_plane_cuda
 from models import CudaOfflineBaModels, resolve_weights_dir
-from pipeline import NativeCore, ensure_job_mesh_cache, remesh_job_live, run_reconstruction_job
+from pipeline import NativeCore, ensure_job_mesh_cache, reclean_cloud_live, remesh_job_live, run_reconstruction_job
 from splat_trainer import HAS_GSPLAT
 
 WORKER_VERSION = "1.3.0"
@@ -196,7 +196,9 @@ class WorkerEngine:
                 caps.append("poisson_mesh")
                 caps.append("object_isolation")
                 caps.append("live_mesh_studio")
+                caps.append("live_cloud_studio")
         caps.append("session_manager")
+        caps.append("reprocess_job")
         if HAS_GSPLAT:
             caps.append("gsplat_sh2_rgbed_dssim")
         return {
@@ -278,11 +280,19 @@ class WorkerEngine:
                 (cache_dir / "full_xyz.f32").is_file() or (cache_dir / "object_xyz.f32").is_file()
             )
             has_input_frames = (r.input_dir / "frames.csv").is_file()
+            has_raw_backup = (r.input_dir / "frames_raw.csv").is_file()
+            has_laser = (r.input_dir / "laser").is_dir()
+            # Reprocessing in-place requires clean unpolished raw poses (`frames_raw.csv`, or
+            # an unrun job where `ba_deltas_6dof.bin` has never been generated yet).
+            can_reprocess = has_laser and (
+                has_raw_backup or (has_input_frames and not (r.input_dir / "ba_deltas_6dof.bin").is_file())
+            )
             job_items.append({
                 "job_id": r.job_id,
                 "session_id": r.session_id,
                 "mode": r.mode,
                 "state": r.state,
+                "progress_pct": r.progress_pct,
                 "created_at": r.created_at,
                 "finished_at": r.finished_at,
                 "detail": r.detail,
@@ -291,6 +301,7 @@ class WorkerEngine:
                 "cache_bytes": cache_b,
                 "output_bytes": out_b,
                 "can_live_mesh": has_cache or has_input_frames,
+                "can_reprocess": can_reprocess,
                 "artifacts_count": len(r.artifacts),
             })
 
@@ -313,6 +324,7 @@ class WorkerEngine:
                         "cache_bytes": _dir_size_bytes(child / "mesh_cache"),
                         "output_bytes": _dir_size_bytes(child / "output"),
                         "can_live_mesh": False,
+                        "can_reprocess": False,
                         "artifacts_count": 0,
                     })
 
@@ -369,6 +381,68 @@ class WorkerEngine:
             )
         print(f"[pc-worker] TRIMMED raw input job={job_id} freed={freed / (1024 * 1024):.1f}MB live_mesh={can_live}", flush=True)
         return {"ok": True, "job_id": job_id, "freed_bytes": freed, "can_live_mesh": can_live}
+
+    def reprocess_job(self, job_id: str, mode_override: str = "") -> Dict:
+        if not SAFE_NAME_RE.match(job_id):
+            raise ValueError("Invalid job_id")
+        with self.remesh_lock:
+            with self.lock:
+                rec = self.jobs.get(job_id)
+                if rec is None:
+                    raise FileNotFoundError("Job not found")
+                if rec.state in ("queued", "running"):
+                    raise RuntimeError("Job is already active")
+            in_dir = rec.input_dir
+            if not (in_dir / "laser").is_dir():
+                raise RuntimeError("Raw input laser sweeps were trimmed; re-upload from phone Sessions tab instead")
+            raw_frames = in_dir / "frames_raw.csv"
+            frames_csv = in_dir / "frames.csv"
+            if raw_frames.is_file():
+                shutil.copy2(raw_frames, frames_csv)
+            elif frames_csv.is_file() and not (in_dir / "ba_deltas_6dof.bin").is_file():
+                shutil.copy2(frames_csv, raw_frames)
+            else:
+                raise RuntimeError("Original unpolished frames_raw.csv missing for this older job; use 'Reprocess on PC' from the phone Sessions tab")
+
+            raw_splat = in_dir / "splat_session_raw.json"
+            splat_json = in_dir / "splat_session.json"
+            if raw_splat.is_file():
+                shutil.copy2(raw_splat, splat_json)
+
+            # Remove stale generated intermediates & caches so reconstruction starts 100% clean.
+            for stale_name in (
+                "ba_deltas_6dof.bin",
+                "p2pl_deltas_6dof.bin",
+                "ba_object_points.ply",
+                "frame_quality_cam.npz",
+            ):
+                (in_dir / stale_name).unlink(missing_ok=True)
+            cache_dir = rec.job_dir / "mesh_cache"
+            if cache_dir.exists():
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            if rec.output_dir.exists():
+                shutil.rmtree(rec.output_dir, ignore_errors=True)
+            rec.output_dir.mkdir(parents=True, exist_ok=True)
+
+            with self.lock:
+                rec.cancel_flag.clear()
+                if mode_override.strip():
+                    rec.mode = mode_override.strip()
+                rec.state = "queued"
+                rec.stage = "queued"
+                rec.progress_pct = 0
+                rec.detail = "Queued for full PC GPU reprocessing"
+                rec.error = None
+                rec.artifacts = []
+                rec.metrics = {}
+                rec.created_at = time.time()
+                rec.started_at = None
+                rec.finished_at = None
+                rec.persist()
+                self.remesh_seq.pop(job_id, None)
+            self.job_queue.put(job_id)
+        print(f"[pc-worker] REPROCESS QUEUED job={job_id} session={rec.session_id} mode={rec.mode}", flush=True)
+        return rec.to_dict()
 
     def purge_calibrations(self) -> Dict:
         cal_dir = self.work_dir / "calibrations"
@@ -839,6 +913,85 @@ def make_handler(engine: WorkerEngine):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
                 return
 
+            if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "reclean_cloud":
+                job_id = parts[1]
+                rec = engine.get_job(job_id)
+                if rec is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Job not found"})
+                    return
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                    raw_body = self.rfile.read(min(clen, 65536)) if clen > 0 else b"{}"
+                    params = json.loads(raw_body.decode("utf-8", errors="ignore") or "{}")
+                    if not isinstance(params, dict):
+                        params = {}
+                except Exception as e:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {e}"})
+                    return
+
+                with engine.lock:
+                    my_seq = engine.remesh_seq.get(job_id, 0) + 1
+                    engine.remesh_seq[job_id] = my_seq
+
+                try:
+                    with engine.remesh_lock:
+                        with engine.lock:
+                            latest_seq = engine.remesh_seq.get(job_id, 0)
+                        if my_seq < latest_seq and not params.get("save_as"):
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "superseded": True})
+                            return
+                        t_c0 = time.time()
+                        ply_path, meta = reclean_cloud_live(rec.job_dir, engine.core, params)
+                        with engine.lock:
+                            latest_seq = engine.remesh_seq.get(job_id, 0)
+                        if my_seq < latest_seq and not params.get("save_as"):
+                            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "superseded": True})
+                            return
+                        ply_bytes = ply_path.read_bytes()
+                        if meta.get("saved_artifact"):
+                            with engine.lock:
+                                art_name = str(meta["saved_artifact"])
+                                rec.artifacts = [a for a in rec.artifacts if a.get("name") != art_name]
+                                rec.artifacts.append({
+                                    "name": art_name,
+                                    "kind": "object_clean_ply" if meta.get("source") == "object" else "ply",
+                                    "size_bytes": len(ply_bytes),
+                                })
+                                rec.persist()
+                    elapsed_ms = (time.time() - t_c0) * 1000.0
+                    print(
+                        f"[pc-worker] RECLEAN_CLOUD job={job_id} src={meta.get('source')} stride={meta.get('preview_stride', 1)} "
+                        f"mls={meta.get('mls_passes', 0)}@{meta.get('mls_radius_mm', 2.2)}mm snr={meta.get('quad_flat_snr', 0):.1f} "
+                        f"cull={meta.get('floater_cull_mm', 0):.2f}mm sss={meta.get('sss_comp_mm', 0):.2f}mm "
+                        f"bhit={meta.get('base_cache_hit')} hit={meta.get('cache_hit')} -> {meta.get('output_points', 0):,} pts "
+                        f"({len(ply_bytes)/1e6:.2f}MB) in {elapsed_ms:.0f}ms",
+                        flush=True,
+                    )
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(ply_bytes)))
+                    self.send_header("X-Cloud-Points", str(int(meta.get("output_points", 0))))
+                    self.send_header("X-Cloud-Input-Points", str(int(meta.get("input_points", 0))))
+                    self.send_header("X-Cloud-Floaters-Dropped", str(int(meta.get("floaters_dropped", 0))))
+                    self.send_header("X-Cloud-Solve-Ms", f"{elapsed_ms:.0f}")
+                    self.send_header("X-Cloud-Clean-Ms", f"{float(meta.get('clean_ms', 0.0)):.0f}")
+                    self.send_header("X-Cloud-Anti-Knot", "1" if meta.get("anti_knot") else "0")
+                    self.send_header("X-Cloud-Sss-Mm", f"{float(meta.get('sss_comp_mm', 0.0)):.3f}")
+                    self.send_header("X-Cloud-Mls-Radius", f"{float(meta.get('mls_radius_mm', 2.2)):.2f}")
+                    self.send_header("X-Cloud-Flat-Snr", f"{float(meta.get('quad_flat_snr', 1.6)):.2f}")
+                    self.send_header("X-Cloud-Floater-Mm", f"{float(meta.get('floater_cull_mm', 0.0)):.2f}")
+                    self.send_header("X-Cloud-Preview-Stride", str(int(meta.get("preview_stride", 1))))
+                    self.send_header("X-Cloud-Base-Hit", "1" if meta.get("base_cache_hit") else "0")
+                    self.send_header("X-Cloud-Cache-Hit", "1" if meta.get("cache_hit") else "0")
+                    self.send_header("X-Cloud-Source", str(meta.get("source", "full")))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(ply_bytes)
+                except Exception as e:
+                    print(f"[pc-worker] RECLEAN_CLOUD FAILED job={job_id}: {e}\n{traceback.format_exc()}", flush=True)
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
+                return
+
             if path == "/storage/purge_calibrations":
                 self._send_json(HTTPStatus.OK, engine.purge_calibrations())
                 return
@@ -859,6 +1012,22 @@ def make_handler(engine: WorkerEngine):
             if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "trim_raw":
                 try:
                     self._send_json(HTTPStatus.OK, engine.trim_job_raw(parts[1]))
+                except FileNotFoundError as e:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(e)})
+                except RuntimeError as e:
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(e)})
+                except Exception as e:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
+                return
+
+            if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "reprocess":
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                    body = self.rfile.read(min(clen, 16384)) if clen > 0 else b"{}"
+                    req_j = json.loads(body.decode("utf-8", errors="ignore") or "{}")
+                    mode_ov = str(req_j.get("mode") or "") if isinstance(req_j, dict) else ""
+                    res_dict = engine.reprocess_job(parts[1], mode_override=mode_ov)
+                    self._send_json(HTTPStatus.ACCEPTED, res_dict)
                 except FileNotFoundError as e:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(e)})
                 except RuntimeError as e:
@@ -893,6 +1062,10 @@ def make_handler(engine: WorkerEngine):
                 tot_mb = sj["total_bytes"] / (1024 * 1024)
                 in_mb = sj["input_bytes"] / (1024 * 1024)
                 active = sj["state"] in ("queued", "running")
+                reproc_btn = (
+                    f'<button class="btn" onclick="act(\'/jobs/{html.escape(jid)}/reprocess\', \'Reprocess {html.escape(sj["session_id"])} with latest PC pipeline?\')">Reprocess</button>'
+                    if (not active and sj.get("can_reprocess")) else ""
+                )
                 trim_btn = (
                     f'<button class="btn" onclick="act(\'/jobs/{html.escape(jid)}/trim_raw\', \'Trim {in_mb:.0f} MB raw input?\')">Trim Raw</button>'
                     if (not active and sj["input_bytes"] > 1024 * 1024) else ""
@@ -905,7 +1078,7 @@ def make_handler(engine: WorkerEngine):
                     f"<tr><td>{html.escape(sj['session_id'])}</td><td>{html.escape(sj['mode'])}</td>"
                     f"<td><b>{html.escape(sj['state'])}</b></td>"
                     f"<td>{tot_mb:.1f} MB<br><span class='sub'>raw {in_mb:.0f}M · cache {sj['cache_bytes']/(1024*1024):.0f}M</span></td>"
-                    f"<td>{links or '-'}</td><td>{trim_btn} {del_btn}</td></tr>"
+                    f"<td>{links or '-'}</td><td>{reproc_btn} {trim_btn} {del_btn}</td></tr>"
                 )
             free_gb = st["disk_free_bytes"] / (1024 ** 3)
             jobs_gb = st["jobs_bytes"] / (1024 ** 3)

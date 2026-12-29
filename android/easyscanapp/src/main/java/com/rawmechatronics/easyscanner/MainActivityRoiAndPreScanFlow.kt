@@ -168,6 +168,15 @@ internal fun MainActivity.syncLaserSwitchUi() {
 internal fun MainActivity.updateUsbLaserButton(st: UsbLaserSwitch.State, detail: String) {
     val btn = b.usbLaserButton
     val softOn = laserEnabled()
+    val uiKey = "${st.ordinal}|$softOn"
+    if (uiKey == lastUsbLaserUiKey) {
+        if (detail.isNotEmpty() && st == UsbLaserSwitch.State.NEEDS_PERMISSION && detail.contains("denied", ignoreCase = true)) {
+            showToast(detail, Toast.LENGTH_SHORT)
+        }
+        syncVioKeyframeSpacing()
+        return
+    }
+    lastUsbLaserUiKey = uiKey
     btn.visibility = View.VISIBLE
     b.cleanUsbLaserPill.visibility = View.VISIBLE
     val dp = resources.displayMetrics.density
@@ -373,10 +382,17 @@ internal fun MainActivity.showTrackRoiQuotaDialog() {
 
 internal fun MainActivity.updateTrackRoiButtonStyle() {
     if (!isBindingReady) return
-    val dp = resources.displayMetrics.density
     val on = trackRoiEnabled
     val hasBox = isProcessorReady && processor.targetTracker.isLocked
     val activeNow = on && hasBox
+    val state = when {
+        activeNow -> 2
+        on -> 1
+        else -> 0
+    }
+    if (state == lastTrackRoiBtnState) return
+    lastTrackRoiBtnState = state
+    val dp = resources.displayMetrics.density
     val bg = android.graphics.drawable.GradientDrawable().apply {
         shape = android.graphics.drawable.GradientDrawable.RECTANGLE
         cornerRadius = 6f * dp

@@ -497,6 +497,11 @@ void main() {
                 }
             }
         } else {
+            // `flat_lo`/`flat_hi` only feed the next attempt's exclusion interval; break early if done.
+            uint dspan_chk = (dirty_hi > dirty_lo) ? (dirty_hi - dirty_lo) : 0u;
+            if (attempt == 7u || best < pc.strong_thresh || n_excl >= 7u || dspan_chk <= pc.min_sep * 2u) {
+                break;
+            }
             uint flat_floor = max((cand_v > 3584u) ? (cand_v - 3584u) : 0u, pc.low_peak_val);
             while (flat_lo > sx0
                 && !is_excl(flat_lo - 1u, e0, e1, e2, e3, e4, e5, e6, e7)

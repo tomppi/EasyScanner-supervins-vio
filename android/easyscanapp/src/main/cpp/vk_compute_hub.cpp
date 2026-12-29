@@ -12,6 +12,7 @@
 #include "bilat_q8_spv.h"
 #include "stereo_rect_pyr_spv.h"
 #include "pyr_down_spv.h"
+#include "pyr_lk_spv.h"
 #include "uw_plane_gate_spv.h"
 #include "laser_ridge_filter_spv.h"
 #include "voxel_normals_spv.h"
@@ -93,6 +94,7 @@ uint64_t computeEmbeddedShadersSignature() {
   h = fnv1aUpdate(h, bilat_q8_spv, bilat_q8_spv_len);
   h = fnv1aUpdate(h, stereo_rect_pyr_spv, stereo_rect_pyr_spv_len);
   h = fnv1aUpdate(h, pyr_down_spv, pyr_down_spv_len);
+  h = fnv1aUpdate(h, pyr_lk_spv, pyr_lk_spv_len);
   h = fnv1aUpdate(h, uw_plane_gate_spv, uw_plane_gate_spv_len);
   h = fnv1aUpdate(h, laser_ridge_filter_spv, laser_ridge_filter_spv_len);
   h = fnv1aUpdate(h, voxel_normals_spv, voxel_normals_spv_len);
@@ -325,6 +327,63 @@ struct PyrDownPush {
 };
 static_assert(sizeof(PyrDownPush) == 32, "PyrDownPush layout mismatch");
 
+struct PyrLkPush {
+  uint32_t num_pts_pc;
+  uint32_t win_size_pc;
+  uint32_t reserved0;
+  uint32_t reserved1;
+};
+static_assert(sizeof(PyrLkPush) == 16, "PyrLkPush layout mismatch");
+
+struct alignas(16) LkHeaderGpu {
+  uint32_t num_pts;
+  uint32_t win_size;
+  float eps_sq;
+  float min_eig_thr;
+  uint32_t pyr0_w_03[4];
+  uint32_t pyr0_h_03[4];
+  uint32_t pyr0_st_03[4];
+  uint32_t pyr0_off_03[4];
+  uint32_t pyr0_l4[4];
+  uint32_t pyr1_w_03[4];
+  uint32_t pyr1_h_03[4];
+  uint32_t pyr1_st_03[4];
+  uint32_t pyr1_off_03[4];
+  uint32_t pyr1_l4[4];
+};
+static_assert(sizeof(LkHeaderGpu) == 176, "LkHeaderGpu std430 layout mismatch");
+
+struct alignas(16) LkPointInGpu {
+  float prev_x;
+  float prev_y;
+  float init_x;
+  float init_y;
+  uint32_t max_level;
+  uint32_t packed_cfg;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+static_assert(sizeof(LkPointInGpu) == 32, "LkPointInGpu must match 2x uvec4 in GLSL");
+
+struct alignas(16) LkPointOutGpu {
+  float next_x;
+  float next_y;
+  float err;
+  uint32_t status;
+};
+static_assert(sizeof(LkPointOutGpu) == 16, "LkPointOutGpu std430 layout mismatch");
+
+static constexpr uint32_t kMaxGpuPyrSlots = 16u;
+
+struct PyrSlotTable {
+  std::atomic<int32_t> pins[kMaxGpuPyrSlots];
+  PyrSlotTable() {
+    for (uint32_t i = 0; i < kMaxGpuPyrSlots; ++i) {
+      pins[i].store(0, std::memory_order_relaxed);
+    }
+  }
+};
+
 struct VoxelNormalsPush {
   uint32_t start_idx;
   uint32_t count;
@@ -332,110 +391,6 @@ struct VoxelNormalsPush {
   float inv_two_sigma2;
 };
 static_assert(sizeof(VoxelNormalsPush) == 16, "VoxelNormalsPush layout mismatch");
-
-inline int reflect101Host(int i, int n) {
-  if (n <= 1) return 0;
-  while (i < 0 || i >= n) {
-    if (i < 0) i = -i;
-    if (i >= n) i = 2 * n - 2 - i;
-  }
-  return i;
-}
-
-void buildOpenCvPyrWithScharr(
-    const uint8_t* pyr_base,
-    const uint32_t* off_u32,
-    const uint32_t* stride_u32,
-    const int* lvl_w,
-    const int* lvl_h,
-    int num_levels,
-    int win,
-    std::vector<cv::Mat>& out_pyr) {
-  out_pyr.clear();
-  out_pyr.resize(static_cast<size_t>(num_levels) * 2u);
-  for (int l = 0; l < num_levels; ++l) {
-    const int w = lvl_w[l];
-    const int h = lvl_h[l];
-    const size_t src_stride = static_cast<size_t>(stride_u32[l]) * 4u;
-    const uint8_t* src = pyr_base + static_cast<size_t>(off_u32[l]) * 4u;
-
-    const int pad_w = w + 2 * win;
-    const int pad_h = h + 2 * win;
-
-    cv::Mat whole_img(pad_h, pad_w, CV_8UC1);
-    for (int y = 0; y < h; ++y) {
-      uint8_t* row = whole_img.ptr<uint8_t>(win + y);
-      uint8_t* interior = row + win;
-      std::memcpy(interior, src + static_cast<size_t>(y) * src_stride, static_cast<size_t>(w));
-      for (int b = 1; b <= win; ++b) {
-        row[win - b] = interior[reflect101Host(-b, w)];
-        row[win + w - 1 + b] = interior[reflect101Host(w - 1 + b, w)];
-      }
-    }
-    const size_t row_bytes = static_cast<size_t>(pad_w);
-    for (int b = 1; b <= win; ++b) {
-      const int top_src = win + reflect101Host(-b, h);
-      std::memcpy(whole_img.ptr<uint8_t>(win - b), whole_img.ptr<uint8_t>(top_src), row_bytes);
-      const int bot_src = win + reflect101Host(h - 1 + b, h);
-      std::memcpy(whole_img.ptr<uint8_t>(win + h - 1 + b), whole_img.ptr<uint8_t>(bot_src), row_bytes);
-    }
-
-    // Build exact OpenCV Scharr CV_16SC2 derivative ([dIx, dIy]) with zero-padded border.
-    cv::Mat whole_deriv(pad_h, pad_w, CV_16SC2);
-    const size_t deriv_row_bytes = static_cast<size_t>(pad_w) * 2u * sizeof(int16_t);
-    for (int y = 0; y < win; ++y) {
-      std::memset(whole_deriv.ptr<int16_t>(y), 0, deriv_row_bytes);
-      std::memset(whole_deriv.ptr<int16_t>(win + h + y), 0, deriv_row_bytes);
-    }
-    const size_t side_bytes = static_cast<size_t>(win) * 2u * sizeof(int16_t);
-    for (int y = 0; y < h; ++y) {
-      const uint8_t* rm1 = whole_img.ptr<uint8_t>(win + y - 1) + win;
-      const uint8_t* r0  = whole_img.ptr<uint8_t>(win + y)     + win;
-      const uint8_t* rp1 = whole_img.ptr<uint8_t>(win + y + 1) + win;
-      int16_t* drow = whole_deriv.ptr<int16_t>(win + y);
-      std::memset(drow, 0, side_bytes);
-      std::memset(drow + static_cast<size_t>(win + w) * 2u, 0, side_bytes);
-      int16_t* dst = drow + static_cast<size_t>(win) * 2u;
-
-      int x = 0;
-#if defined(__aarch64__)
-      for (; x + 8 <= w; x += 8) {
-        const int16x8_t v00 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rm1 + x - 1)));
-        const int16x8_t v01 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rm1 + x)));
-        const int16x8_t v02 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rm1 + x + 1)));
-        const int16x8_t v10 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r0 + x - 1)));
-        const int16x8_t v12 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r0 + x + 1)));
-        const int16x8_t v20 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rp1 + x - 1)));
-        const int16x8_t v21 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rp1 + x)));
-        const int16x8_t v22 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rp1 + x + 1)));
-
-        const int16x8_t dx_tb = vaddq_s16(vsubq_s16(v02, v00), vsubq_s16(v22, v20));
-        const int16x8_t dx_m  = vsubq_s16(v12, v10);
-        const int16x8_t dIx   = vmlaq_n_s16(vmulq_n_s16(dx_tb, 3), dx_m, 10);
-
-        const int16x8_t dy_lr = vaddq_s16(vsubq_s16(v20, v00), vsubq_s16(v22, v02));
-        const int16x8_t dy_m  = vsubq_s16(v21, v01);
-        const int16x8_t dIy   = vmlaq_n_s16(vmulq_n_s16(dy_lr, 3), dy_m, 10);
-
-        int16x8x2_t pair;
-        pair.val[0] = dIx;
-        pair.val[1] = dIy;
-        vst2q_s16(dst + x * 2, pair);
-      }
-#endif
-      for (; x < w; ++x) {
-        const int p00 = rm1[x - 1], p01 = rm1[x], p02 = rm1[x + 1];
-        const int p10 = r0[x - 1],                p12 = r0[x + 1];
-        const int p20 = rp1[x - 1], p21 = rp1[x], p22 = rp1[x + 1];
-        dst[x * 2 + 0] = static_cast<int16_t>(3 * (p02 - p00 + p22 - p20) + 10 * (p12 - p10));
-        dst[x * 2 + 1] = static_cast<int16_t>(3 * (p20 - p00 + p22 - p02) + 10 * (p21 - p01));
-      }
-    }
-
-    out_pyr[static_cast<size_t>(l) * 2u + 0u] = whole_img(cv::Rect(win, win, w, h));
-    out_pyr[static_cast<size_t>(l) * 2u + 1u] = whole_deriv(cv::Rect(win, win, w, h));
-  }
-}
 
 template <typename T>
 inline T vkInit(VkStructureType stype) {
@@ -509,13 +464,13 @@ struct ImageChunk {
 struct VkComputeHub::Impl {
   // Primary lane mutex: guards one-time Vulkan init, VIO stereo/mono pyramids, MNN64/128, and ZNCC.
   std::timed_mutex mtx;
+  // Dedicated PyrLK compute lane mutex: decouples GPU Stereo/Mono optical flow from
+  // buildVioPyramidsGpu and laser lanes. Lock order when multiple are held: mtx -> lk_mtx -> laser_mtx.
+  std::timed_mutex lk_mtx;
   // Dedicated laser compute lane mutex: completely decouples UW epipolar gate, Wide narrow-ridge
-  // filter, and cached Wide YUV band borrowing from buildVioPyramids (which holds mtx across GPU
-  // work + CPU NEON Scharr unpacking for 8-16 ms). Lock order when both are held (~VkComputeHub):
-  // mtx first, then laser_mtx.
+  // filter, and cached Wide YUV band borrowing from buildVioPyramids.
   std::timed_mutex laser_mtx;
-  // Serializes ONLY vkQueueSubmit (~15 us) when the physical device exposes a single compute queue
-  // (share_queue == true); never held across vkWaitForFences.
+  // Serializes ONLY vkQueueSubmit (~15 us) when multiple command buffers share `queue`.
   std::mutex queue_mtx;
   std::atomic<uint32_t> vio_pyr_waiters{0};
   std::atomic<int64_t> last_vio_pyr_ns{0};
@@ -535,6 +490,7 @@ struct VkComputeHub::Impl {
   bool mnn128_ready = false;
   bool zncc_ready = false;
   bool stereo_ready = false;
+  bool pyr_lk_ready = false;
   bool uw_gate_ready = false;
   bool laser_ridge_ready = false;
   bool voxel_normals_ready = false;
@@ -566,6 +522,9 @@ struct VkComputeHub::Impl {
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
   VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
+  VkCommandPool lk_cmd_pool = VK_NULL_HANDLE;
+  VkCommandBuffer lk_cmd_buf = VK_NULL_HANDLE;
+  VkFence lk_fence = VK_NULL_HANDLE;
   VkCommandPool laser_cmd_pool = VK_NULL_HANDLE;
   VkCommandBuffer laser_cmd_buf = VK_NULL_HANDLE;
   VkFence laser_fence = VK_NULL_HANDLE;
@@ -606,6 +565,11 @@ struct VkComputeHub::Impl {
   VkPipelineLayout pyr_down_pl = VK_NULL_HANDLE;
   VkPipeline pyr_down_pipe = VK_NULL_HANDLE;
   VkDescriptorSet pyr_down_ds = VK_NULL_HANDLE;
+
+  VkDescriptorSetLayout pyr_lk_dsl = VK_NULL_HANDLE;
+  VkPipelineLayout pyr_lk_pl = VK_NULL_HANDLE;
+  VkPipeline pyr_lk_pipe = VK_NULL_HANDLE;
+  VkDescriptorSet pyr_lk_ds = VK_NULL_HANDLE;
 
   // GPU Laser reflection-gate pipelines (UW epipolar gate + Wide narrow-ridge filter)
   VkDescriptorSetLayout uw_gate_dsl = VK_NULL_HANDLE;
@@ -656,6 +620,16 @@ struct VkComputeHub::Impl {
   GpuBuf buf_stereo_stage;
   GpuBuf buf_bilat_q8;
   GpuBuf buf_stereo_pyr;
+  GpuBuf buf_gpu_pyr_ring;
+  GpuBuf buf_lk_in;
+  GpuBuf buf_lk_out;
+  std::shared_ptr<PyrSlotTable> pyr_slot_table = std::make_shared<PyrSlotTable>();
+  uint32_t pyr_ring_num_slots = 0u;
+  uint32_t pyr_ring_slot_u32 = 0u;
+  uint32_t pyr_ring_rr = 0u;
+  uint64_t next_pyr_slot_gen = 1u;
+  std::atomic<uint64_t> pyr_ring_gen_atomic{0u};
+  uint64_t bound_lk_gen[3] = {0u, 0u, 0u};
   std::atomic<uint64_t> next_res_gen{1u};
   uint64_t bound_bilat_stage_gen = 0u;
   uint64_t bound_bilat_pyr_gen = 0u;
@@ -663,24 +637,6 @@ struct VkComputeHub::Impl {
   uint64_t bound_rect_pyr_gen = 0u;
   uint64_t bound_rect_q8_gen = 0u;
   uint64_t bound_pyr_down_gen = 0u;
-
-  // Persistent 1-thread helper for parallel cam0/cam1 padded OpenCV Scharr pyramid assembly.
-  std::mutex scharr_mtx;
-  std::condition_variable scharr_cv;
-  std::thread scharr_thread;
-  bool scharr_stop = false;
-  bool scharr_pending = false;
-  bool scharr_done = false;
-  struct ScharrJob {
-    const uint8_t* pyr_base = nullptr;
-    const uint32_t* off_u32 = nullptr;
-    const uint32_t* stride_u32 = nullptr;
-    const int* lvl_w = nullptr;
-    const int* lvl_h = nullptr;
-    int num_levels = 0;
-    int win = 21;
-    std::vector<cv::Mat>* out_pyr = nullptr;
-  } scharr_job;
 
   // Reusable buffers (large buffers > kMaxPersistBufBytes are released after each batch)
   GpuBuf buf_descs;
@@ -943,48 +899,6 @@ struct VkComputeHub::Impl {
     return true;
   }
 
-  void ensureScharrWorkerStarted() {
-    if (scharr_thread.joinable()) return;
-    scharr_stop = false;
-    scharr_thread = std::thread([this]() {
-      // Pin cam1 3x3 Scharr helper to vioBigCluster() (BIG_VIO {cpu5, cpu6}, nice -4) so it never
-      // inherits PRIME from vio-stereo, finishes 1920x1440 Scharr in ~8-10 ms alongside cam0 (PRIME)
-      // inside vio-vis's ~25 ms HTP NPU wait window (while vio-lk-0..1 are idle), and never touches BIG_LASER.
-      supervins::pinCurrentThreadToCluster(
-          supervins::vioBigCluster(), "vk-scharr1", -4);
-      for (;;) {
-        ScharrJob job{};
-        {
-          std::unique_lock<std::mutex> lk(scharr_mtx);
-          scharr_cv.wait(lk, [this] { return scharr_pending || scharr_stop; });
-          if (scharr_stop && !scharr_pending) break;
-          job = scharr_job;
-          scharr_pending = false;
-        }
-        if (job.pyr_base && job.out_pyr) {
-          buildOpenCvPyrWithScharr(
-              job.pyr_base, job.off_u32, job.stride_u32,
-              job.lvl_w, job.lvl_h, job.num_levels, job.win, *job.out_pyr);
-        }
-        {
-          std::lock_guard<std::mutex> lk(scharr_mtx);
-          scharr_done = true;
-        }
-        scharr_cv.notify_one();
-      }
-    });
-  }
-
-  void stopScharrWorker() {
-    if (!scharr_thread.joinable()) return;
-    {
-      std::lock_guard<std::mutex> lk(scharr_mtx);
-      scharr_stop = true;
-    }
-    scharr_cv.notify_all();
-    scharr_thread.join();
-  }
-
   void ensureInitialized() {
     if (!init_done.load(std::memory_order_acquire)) {
       std::lock_guard<std::timed_mutex> init_lk(mtx);
@@ -1093,13 +1007,14 @@ struct VkComputeHub::Impl {
   }
 
   bool submitQueue(VkQueue q, VkCommandBuffer cb, VkFence f) {
+    const bool need_q_lock = share_queue || (q == queue);
     if (sync2_ok && pfn_queue_submit2) {
       auto cbi = vkInit<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
       cbi.commandBuffer = cb;
       auto si2 = vkInit<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
       si2.commandBufferInfoCount = 1;
       si2.pCommandBufferInfos = &cbi;
-      if (share_queue) {
+      if (need_q_lock) {
         std::lock_guard<std::mutex> qlk(queue_mtx);
         return pfn_queue_submit2(q, 1, &si2, f) == VK_SUCCESS;
       }
@@ -1108,7 +1023,7 @@ struct VkComputeHub::Impl {
     auto si = vkInit<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
-    if (share_queue) {
+    if (need_q_lock) {
       std::lock_guard<std::mutex> qlk(queue_mtx);
       return vkQueueSubmit(q, 1, &si, f) == VK_SUCCESS;
     }
@@ -1127,6 +1042,105 @@ struct VkComputeHub::Impl {
 
   bool submitAndWait() {
     return submitAsync() && waitFence();
+  }
+
+  bool beginLkCmd() {
+    if (vkResetCommandBuffer(lk_cmd_buf, 0) != VK_SUCCESS) return false;
+    auto bi = vkInit<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    return vkBeginCommandBuffer(lk_cmd_buf, &bi) == VK_SUCCESS;
+  }
+
+  bool submitLkAndWait() {
+    if (vkEndCommandBuffer(lk_cmd_buf) != VK_SUCCESS) return false;
+    if (vkResetFences(device, 1, &lk_fence) != VK_SUCCESS) return false;
+    if (!submitQueue(queue, lk_cmd_buf, lk_fence)) return false;
+    return vkWaitForFences(device, 1, &lk_fence, VK_TRUE, kFenceTimeoutNs) == VK_SUCCESS;
+  }
+
+  bool ensureGpuPyrRingLocked(uint32_t need_slot_u32) {
+    const uint32_t aligned_slot_u32 = (need_slot_u32 + 15u) & ~15u;
+    if (buf_gpu_pyr_ring.buf != VK_NULL_HANDLE &&
+        pyr_ring_num_slots > 0u &&
+        aligned_slot_u32 <= pyr_ring_slot_u32) {
+      return true;
+    }
+    const uint32_t target_slots =
+        (static_cast<size_t>(aligned_slot_u32) * 4u > 2u * 1024u * 1024u) ? 12u : kMaxGpuPyrSlots;
+    const size_t total_bytes =
+        static_cast<size_t>(aligned_slot_u32) * static_cast<size_t>(target_slots) * 4u;
+    const size_t max_ssbo = std::min<size_t>(limits.maxStorageBufferRange, kMaxSafeSsboBytes);
+    if (total_bytes == 0u || total_bytes > max_ssbo) return false;
+
+    // Acquire lk_mtx (lock order: mtx -> lk_mtx) so no PyrLK dispatch reads buf_gpu_pyr_ring
+    // across reallocation.
+    std::lock_guard<std::timed_mutex> lk_guard(lk_mtx);
+    freeBuf(buf_gpu_pyr_ring);
+    if (!ensureBuf(buf_gpu_pyr_ring, total_bytes,
+                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                   MemKind::DeviceLocal)) {
+      pyr_ring_num_slots = 0u;
+      pyr_ring_slot_u32 = 0u;
+      pyr_ring_gen_atomic.store(0u, std::memory_order_release);
+      return false;
+    }
+    pyr_ring_num_slots = target_slots;
+    pyr_ring_slot_u32 = aligned_slot_u32;
+    pyr_ring_rr = 0u;
+    pyr_slot_table = std::make_shared<PyrSlotTable>();
+    pyr_ring_gen_atomic.store(buf_gpu_pyr_ring.gen, std::memory_order_release);
+    bound_lk_gen[0] = 0u;
+    VKHUB_LOGI("Allocated DeviceLocal GPU pyramid ring: %u slots x %.2f MB = %.2f MB (gen=%llu)",
+               target_slots,
+               static_cast<double>(aligned_slot_u32) * 4.0 / (1024.0 * 1024.0),
+               static_cast<double>(total_bytes) / (1024.0 * 1024.0),
+               static_cast<unsigned long long>(buf_gpu_pyr_ring.gen));
+    return true;
+  }
+
+  std::shared_ptr<VkComputeHub::GpuPyrLease> acquirePyrSlotLocked(
+      const int* lvl_w,
+      const int* lvl_h,
+      const uint32_t* stride_u32,
+      const uint32_t* rel_off_u32,
+      int num_levels) {
+    if (pyr_ring_num_slots == 0u || buf_gpu_pyr_ring.buf == VK_NULL_HANDLE || !pyr_slot_table) {
+      return nullptr;
+    }
+    int32_t chosen = -1;
+    for (uint32_t i = 0u; i < pyr_ring_num_slots; ++i) {
+      const uint32_t cand = (pyr_ring_rr + i) % pyr_ring_num_slots;
+      int32_t expected = 0;
+      if (pyr_slot_table->pins[cand].compare_exchange_strong(
+              expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        chosen = static_cast<int32_t>(cand);
+        pyr_ring_rr = (cand + 1u) % pyr_ring_num_slots;
+        break;
+      }
+    }
+    if (chosen < 0) {
+      VKHUB_LOGW("All %u GPU pyramid ring slots are pinned; cannot allocate slot", pyr_ring_num_slots);
+      return nullptr;
+    }
+    auto lease = std::make_shared<VkComputeHub::GpuPyrLease>();
+    lease->slot = chosen;
+    lease->gen = next_pyr_slot_gen++;
+    lease->ring_gen = buf_gpu_pyr_ring.gen;
+    lease->width = lvl_w[0];
+    lease->height = lvl_h[0];
+    lease->num_levels = num_levels;
+    const uint32_t base_u32 = static_cast<uint32_t>(chosen) * pyr_ring_slot_u32;
+    for (int l = 0; l < num_levels && l < 5; ++l) {
+      lease->lvl_w[l] = lvl_w[l];
+      lease->lvl_h[l] = lvl_h[l];
+      lease->stride_u32[l] = stride_u32[l];
+      lease->off_u32[l] = base_u32 + rel_off_u32[l];
+    }
+    std::shared_ptr<PyrSlotTable> tbl = pyr_slot_table;
+    lease->release_fn = [tbl, chosen]() {
+      tbl->pins[static_cast<uint32_t>(chosen)].fetch_sub(1, std::memory_order_release);
+    };
+    return lease;
   }
 
   bool beginLaserCmd() {
@@ -1635,6 +1649,29 @@ struct VkComputeHub::Impl {
       return;
     }
 
+    auto lkcpci = vkInit<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+    lkcpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    lkcpci.queueFamilyIndex = q_family;
+    if (vkCreateCommandPool(device, &lkcpci, nullptr, &lk_cmd_pool) != VK_SUCCESS) {
+      destroyLocked(false);
+      return;
+    }
+
+    auto lkcbai = vkInit<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+    lkcbai.commandPool = lk_cmd_pool;
+    lkcbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    lkcbai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device, &lkcbai, &lk_cmd_buf) != VK_SUCCESS) {
+      destroyLocked(false);
+      return;
+    }
+
+    auto lkfci = vkInit<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+    if (vkCreateFence(device, &lkfci, nullptr, &lk_fence) != VK_SUCCESS) {
+      destroyLocked(false);
+      return;
+    }
+
     auto lcpci = vkInit<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     lcpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     lcpci.queueFamilyIndex = q_family;
@@ -1734,6 +1771,14 @@ struct VkComputeHub::Impl {
           pyr_down_dsl, pyr_down_pl, pyr_down_pipe, pyr_down_ds);
       if (ok_pyr) {
         stereo_ready = true;
+        if (zncc_subgroup_ok &&
+            createComputePipeline(
+                pyr_lk_spv, pyr_lk_spv_len, 3u, 0u, sizeof(PyrLkPush),
+                pyr_lk_dsl, pyr_lk_pl, pyr_lk_pipe, pyr_lk_ds, /*require_full_subgroups=*/true)) {
+          pyr_lk_ready = true;
+        } else {
+          VKHUB_LOGE("Failed to create Vulkan 1.3 pyr_lk compute pipeline!");
+        }
       } else {
         VKHUB_LOGE("Failed to create Vulkan 1.3 bilat_q8/stereo_rect_pyr/pyr_down pipelines — CPU fallback disabled!");
       }
@@ -1816,29 +1861,31 @@ struct VkComputeHub::Impl {
 
     init_done.store(true, std::memory_order_release);
     const bool all_core_ok = mnn64_ready && mnn128_ready && zncc_ready && stereo_ready &&
-                             uw_gate_ready && laser_ridge_ready && voxel_normals_ready;
+                             pyr_lk_ready && uw_gate_ready && laser_ridge_ready && voxel_normals_ready;
     flightSetStatus(
         "VK_HUB",
         all_core_ok ? SubsysState::OK : SubsysState::FAIL,
-        "%s API %u.%u: stereo=%d uwGate=%d ridge=%d mnn64=%d mnn128=%d zncc=%d voxNorm=%d",
+        "%s API %u.%u: stereo=%d pyrLk=%d uwGate=%d ridge=%d mnn64=%d mnn128=%d zncc=%d voxNorm=%d",
         device_name.c_str(),
         VK_VERSION_MAJOR(active_api_version), VK_VERSION_MINOR(active_api_version),
-        int(stereo_ready), int(uw_gate_ready), int(laser_ridge_ready),
+        int(stereo_ready), int(pyr_lk_ready), int(uw_gate_ready), int(laser_ridge_ready),
         int(mnn64_ready), int(mnn128_ready), int(zncc_ready), int(voxel_normals_ready));
     flightLog(
         all_core_ok ? FlightLevel::OK : FlightLevel::FAIL,
         "VK_HUB",
-        "Init %s (API %u.%u sg=%u q=%u/%u pcache=%s/%zuKB): stereo=%d uwGate=%d ridge=%d mnn64=%d mnn128=%d zncc=%d voxNorm=%d",
+        "Init %s (API %u.%u sg=%u q=%u/%u pcache=%s/%zuKB): stereo=%d pyrLk=%d uwGate=%d ridge=%d mnn64=%d mnn128=%d zncc=%d voxNorm=%d",
         device_name.c_str(),
         VK_VERSION_MAJOR(active_api_version), VK_VERSION_MINOR(active_api_version),
         subgroup_size, share_queue ? 1u : 2u, best_qf_count,
         pipe_cache_loaded ? "HIT" : (pipe_cache_saved ? "SAVED" : "MISS"),
         saved_cache_bytes / 1024u,
-        int(stereo_ready), int(uw_gate_ready), int(laser_ridge_ready),
+        int(stereo_ready), int(pyr_lk_ready), int(uw_gate_ready), int(laser_ridge_ready),
         int(mnn64_ready), int(mnn128_ready), int(zncc_ready), int(voxel_normals_ready));
     flightSetStatus("VIO_PYR", stereo_ready ? SubsysState::OK : SubsysState::FAIL,
-                    stereo_ready ? "Vulkan stereo_rect_pyr + pyr_down ready" : "Vulkan stereo pyramid pipeline failed");
-    VKHUB_LOGI("Initialized on %s (API %u.%u active=%u.%u sync2=%d fullSg=%d maint4=%d s8=%d s16=%d i16=%d fp16=%d tsem=%d, sg=%u, queues=%u/%u, pcache=%s/%zuKB, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, uwGate=%d, ridge=%d, voxNorm=%d)",
+                    stereo_ready ? (pyr_lk_ready ? "Vulkan stereo_rect_pyr + pyr_down + pyr_lk ready"
+                                                 : "Vulkan stereo_rect_pyr + pyr_down ready")
+                                 : "Vulkan stereo pyramid pipeline failed");
+    VKHUB_LOGI("Initialized on %s (API %u.%u active=%u.%u sync2=%d fullSg=%d maint4=%d s8=%d s16=%d i16=%d fp16=%d tsem=%d, sg=%u, queues=%u/%u, pcache=%s/%zuKB, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, pyrLk=%d, uwGate=%d, ridge=%d, voxNorm=%d)",
                device_name.c_str(),
                VK_VERSION_MAJOR(props2.properties.apiVersion),
                VK_VERSION_MINOR(props2.properties.apiVersion),
@@ -1863,6 +1910,7 @@ struct VkComputeHub::Impl {
                int(mnn128_ready),
                int(zncc_ready),
                int(stereo_ready),
+               int(pyr_lk_ready),
                int(uw_gate_ready),
                int(laser_ridge_ready),
                int(voxel_normals_ready));
@@ -1873,11 +1921,16 @@ struct VkComputeHub::Impl {
     mnn128_ready = false;
     zncc_ready = false;
     stereo_ready = false;
+    pyr_lk_ready = false;
     uw_gate_ready = false;
     laser_ridge_ready = false;
     voxel_normals_ready = false;
     cached_wide_valid = false;
     cached_wide_src_y = nullptr;
+    pyr_ring_num_slots = 0u;
+    pyr_ring_slot_u32 = 0u;
+    pyr_ring_gen_atomic.store(0u, std::memory_order_release);
+    for (int i = 0; i < 3; ++i) bound_lk_gen[i] = 0u;
     for (int i = 0; i < 5; ++i) {
       bound_uw_gen[i] = 0u;
       bound_ridge_gen[i] = 0u;
@@ -1902,6 +1955,9 @@ struct VkComputeHub::Impl {
       freeBuf(buf_stereo_stage);
       freeBuf(buf_bilat_q8);
       freeBuf(buf_stereo_pyr);
+      freeBuf(buf_gpu_pyr_ring);
+      freeBuf(buf_lk_in);
+      freeBuf(buf_lk_out);
       freeBuf(buf_uw_y);
       freeBuf(buf_uw_u);
       freeBuf(buf_uw_v);
@@ -1947,6 +2003,11 @@ struct VkComputeHub::Impl {
       if (pyr_down_dsl) { vkDestroyDescriptorSetLayout(device, pyr_down_dsl, nullptr); pyr_down_dsl = VK_NULL_HANDLE; }
       pyr_down_ds = VK_NULL_HANDLE;
 
+      if (pyr_lk_pipe) { vkDestroyPipeline(device, pyr_lk_pipe, nullptr); pyr_lk_pipe = VK_NULL_HANDLE; }
+      if (pyr_lk_pl) { vkDestroyPipelineLayout(device, pyr_lk_pl, nullptr); pyr_lk_pl = VK_NULL_HANDLE; }
+      if (pyr_lk_dsl) { vkDestroyDescriptorSetLayout(device, pyr_lk_dsl, nullptr); pyr_lk_dsl = VK_NULL_HANDLE; }
+      pyr_lk_ds = VK_NULL_HANDLE;
+
       if (uw_gate_pipe) { vkDestroyPipeline(device, uw_gate_pipe, nullptr); uw_gate_pipe = VK_NULL_HANDLE; }
       if (uw_gate_pl) { vkDestroyPipelineLayout(device, uw_gate_pl, nullptr); uw_gate_pl = VK_NULL_HANDLE; }
       if (uw_gate_dsl) { vkDestroyDescriptorSetLayout(device, uw_gate_dsl, nullptr); uw_gate_dsl = VK_NULL_HANDLE; }
@@ -1972,6 +2033,9 @@ struct VkComputeHub::Impl {
       if (laser_fence) { vkDestroyFence(device, laser_fence, nullptr); laser_fence = VK_NULL_HANDLE; }
       if (laser_cmd_pool) { vkDestroyCommandPool(device, laser_cmd_pool, nullptr); laser_cmd_pool = VK_NULL_HANDLE; }
       laser_cmd_buf = VK_NULL_HANDLE;
+      if (lk_fence) { vkDestroyFence(device, lk_fence, nullptr); lk_fence = VK_NULL_HANDLE; }
+      if (lk_cmd_pool) { vkDestroyCommandPool(device, lk_cmd_pool, nullptr); lk_cmd_pool = VK_NULL_HANDLE; }
+      lk_cmd_buf = VK_NULL_HANDLE;
       if (fence) { vkDestroyFence(device, fence, nullptr); fence = VK_NULL_HANDLE; }
       if (cmd_pool) { vkDestroyCommandPool(device, cmd_pool, nullptr); cmd_pool = VK_NULL_HANDLE; }
       cmd_buf = VK_NULL_HANDLE;
@@ -2225,9 +2289,8 @@ VkComputeHub::VkComputeHub() : impl_(new Impl()) {}
 
 VkComputeHub::~VkComputeHub() {
   if (impl_) {
-    impl_->stopScharrWorker();
     {
-      std::scoped_lock lock(impl_->mtx, impl_->laser_mtx);
+      std::scoped_lock lock(impl_->mtx, impl_->lk_mtx, impl_->laser_mtx);
       impl_->destroyLocked(true);
     }
     delete impl_;
@@ -2248,6 +2311,11 @@ bool VkComputeHub::isAvailable() {
 bool VkComputeHub::isStereoAvailable() {
   impl_->ensureInitialized();
   return impl_->stereo_ready;
+}
+
+bool VkComputeHub::isPyrLkAvailable() {
+  impl_->ensureInitialized();
+  return impl_->stereo_ready && impl_->pyr_lk_ready;
 }
 
 bool VkComputeHub::buildVioPyramids(
@@ -2977,33 +3045,868 @@ bool VkComputeHub::buildVioPyramids(
   return ok;
 }
 
-bool VkComputeHub::rectifyAndPyramidStereo(
+bool VkComputeHub::buildVioPyramidsGpu(
     const cv::Mat& raw0,
     const cv::Mat& raw1,
+    bool want_mono,
+    int mono_max_level,
+    float mono_bilat_sigma_r,
+    bool want_stereo,
     const StereoRectConfig& cfg,
-    std::vector<cv::Mat>& out_pyr0,
-    std::vector<cv::Mat>& out_pyr1) {
-  std::vector<cv::Mat> unused_mono;
-  return buildVioPyramids(
-      raw0, raw1, /*want_mono=*/false, 0, 21, 0.0f,
-      /*want_stereo=*/true, cfg, unused_mono, nullptr, out_pyr0, out_pyr1);
+    GpuPyrPtr& out_mono_pyr,
+    const std::function<void(GpuPyrPtr)>& on_mono_ready,
+    GpuPyrPtr& out_stereo_pyr0,
+    GpuPyrPtr& out_stereo_pyr1,
+    bool eager_cam0,
+    const std::atomic<bool>* cancel_flag) {
+  out_mono_pyr.reset();
+  out_stereo_pyr0.reset();
+  out_stereo_pyr1.reset();
+  if ((!want_mono && !want_stereo) || raw0.empty() || raw0.type() != CV_8UC1 ||
+      raw0.cols <= 0 || raw0.rows <= 0) {
+    return false;
+  }
+  const bool have_cam1 =
+      want_stereo && !raw1.empty() && raw1.type() == CV_8UC1 && raw1.cols > 0 && raw1.rows > 0;
+  if (want_stereo && (cfg.dst_w <= 0 || cfg.dst_h <= 0 || cfg.rect_fx <= 0.0f || cfg.rect_fy <= 0.0f)) {
+    return false;
+  }
+
+  impl_->ensureInitialized();
+  if (!impl_->stereo_ready || !impl_->pyr_lk_ready) return false;
+
+  struct VioPyrWaiterGuard {
+    std::atomic<uint32_t>& w;
+    bool active = true;
+    explicit VioPyrWaiterGuard(std::atomic<uint32_t>& counter) : w(counter) {
+      w.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void release() {
+      if (active) {
+        w.fetch_sub(1u, std::memory_order_acq_rel);
+        active = false;
+      }
+    }
+    ~VioPyrWaiterGuard() { release(); }
+  } waiter_guard(impl_->vio_pyr_waiters);
+
+  std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::defer_lock);
+  if (!lock.try_lock_for(std::chrono::milliseconds(22))) {
+    VKHUB_LOGE("buildVioPyramidsGpu FAILED: VkComputeHub::mtx timed out after 22ms");
+    flightLogRateLimited("vk_vio_pyr_mtx", FlightLevel::FAIL, "VIO_PYR", 5000,
+                         "buildVioPyramidsGpu FAILED: VkComputeHub::mtx timed out after 22ms");
+    return false;
+  }
+  if (!impl_->stereo_ready || !impl_->pyr_lk_ready) {
+    return false;
+  }
+  flightLogRecovered("vk_vio_pyr_mtx", "VIO_PYR", "buildVioPyramidsGpu lock acquired cleanly");
+  impl_->last_vio_pyr_ns.store(Impl::steadyNowNs(), std::memory_order_relaxed);
+
+  const uint32_t max_dim = impl_->limits.maxImageDimension2D;
+  if (static_cast<uint32_t>(raw0.cols) > max_dim || static_cast<uint32_t>(raw0.rows) > max_dim) {
+    return false;
+  }
+  if (want_stereo &&
+      (static_cast<uint32_t>(cfg.dst_w) > max_dim || static_cast<uint32_t>(cfg.dst_h) > max_dim)) {
+    return false;
+  }
+  if (have_cam1 &&
+      (static_cast<uint32_t>(raw1.cols) > max_dim || static_cast<uint32_t>(raw1.rows) > max_dim)) {
+    return false;
+  }
+
+  int mono_lvl_w[5] = {}, mono_lvl_h[5] = {};
+  uint32_t mono_stride_u32[5] = {}, mono_rel_off_u32[5] = {};
+  int mono_actual_max = 0;
+  int mono_num_levels = 0;
+  uint32_t mono_slot_u32 = 0u;
+  if (want_mono) {
+    const int req_mono = std::clamp(mono_max_level, 0, 4);
+    mono_lvl_w[0] = raw0.cols;
+    mono_lvl_h[0] = raw0.rows;
+    mono_stride_u32[0] = (static_cast<uint32_t>(mono_lvl_w[0]) + 3u) / 4u;
+    for (int l = 1; l <= req_mono; ++l) {
+      const int nw = (mono_lvl_w[l - 1] + 1) / 2;
+      const int nh = (mono_lvl_h[l - 1] + 1) / 2;
+      if (nw < 4 || nh < 4) break;
+      mono_lvl_w[l] = nw;
+      mono_lvl_h[l] = nh;
+      mono_stride_u32[l] = (static_cast<uint32_t>(nw) + 3u) / 4u;
+      mono_actual_max = l;
+    }
+    mono_num_levels = mono_actual_max + 1;
+    for (int l = 0; l < mono_num_levels; ++l) {
+      mono_rel_off_u32[l] = mono_slot_u32;
+      mono_slot_u32 += (mono_stride_u32[l] * static_cast<uint32_t>(mono_lvl_h[l]) + 3u) & ~3u;
+    }
+  }
+
+  int st_lvl_w[5] = {}, st_lvl_h[5] = {};
+  uint32_t st_stride_u32[5] = {}, st_rel_off_u32[5] = {};
+  int st_actual_max = 0;
+  int st_num_levels = 0;
+  uint32_t st_slot_u32 = 0u;
+  if (want_stereo) {
+    const int req_st = std::clamp(cfg.max_level, 0, 4);
+    st_lvl_w[0] = cfg.dst_w;
+    st_lvl_h[0] = cfg.dst_h;
+    st_stride_u32[0] = (static_cast<uint32_t>(st_lvl_w[0]) + 3u) / 4u;
+    for (int l = 1; l <= req_st; ++l) {
+      const int nw = (st_lvl_w[l - 1] + 1) / 2;
+      const int nh = (st_lvl_h[l - 1] + 1) / 2;
+      if (nw < 4 || nh < 4) break;
+      st_lvl_w[l] = nw;
+      st_lvl_h[l] = nh;
+      st_stride_u32[l] = (static_cast<uint32_t>(nw) + 3u) / 4u;
+      st_actual_max = l;
+    }
+    st_num_levels = st_actual_max + 1;
+    for (int l = 0; l < st_num_levels; ++l) {
+      st_rel_off_u32[l] = st_slot_u32;
+      st_slot_u32 += (st_stride_u32[l] * static_cast<uint32_t>(st_lvl_h[l]) + 3u) & ~3u;
+    }
+  }
+
+  const uint32_t need_slot_u32 = std::max(mono_slot_u32, st_slot_u32);
+  if (need_slot_u32 == 0u || !impl_->ensureGpuPyrRingLocked(need_slot_u32)) {
+    return false;
+  }
+
+  uint32_t q8_stride_u32[2] = {0u, 0u};
+  uint32_t q8_off_u32[2] = {0u, 0u};
+  uint32_t q8_total_u32 = 0u;
+  if (want_stereo) {
+    q8_stride_u32[0] = (((static_cast<uint32_t>(raw0.cols) + 1u) / 2u) + 3u) & ~3u;
+    q8_off_u32[0] = 0u;
+    q8_total_u32 += (q8_stride_u32[0] * static_cast<uint32_t>(raw0.rows) + 3u) & ~3u;
+    if (have_cam1) {
+      q8_stride_u32[1] = (((static_cast<uint32_t>(raw1.cols) + 1u) / 2u) + 3u) & ~3u;
+      q8_off_u32[1] = q8_total_u32;
+      q8_total_u32 += (q8_stride_u32[1] * static_cast<uint32_t>(raw1.rows) + 3u) & ~3u;
+    }
+  }
+  const size_t q8_bytes = static_cast<size_t>(q8_total_u32) * 4u;
+  const size_t max_ssbo = std::min<size_t>(impl_->limits.maxStorageBufferRange, kMaxSafeSsboBytes);
+  if (q8_bytes > max_ssbo) return false;
+
+  const size_t raw0_bytes = static_cast<size_t>(raw0.cols) * static_cast<size_t>(raw0.rows);
+  const size_t off1_bytes = have_cam1 ? ((raw0_bytes + 15u) & ~size_t(15u)) : 0u;
+  const size_t raw1_bytes = have_cam1 ? (static_cast<size_t>(raw1.cols) * static_cast<size_t>(raw1.rows)) : 0u;
+  const size_t stage_bytes = have_cam1 ? (off1_bytes + raw1_bytes) : raw0_bytes;
+
+  if (!impl_->ensureBuf(impl_->buf_stereo_stage, stage_bytes,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(impl_->buf_bilat_q8, std::max<size_t>(256u, q8_bytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::DeviceLocal)) {
+    return false;
+  }
+
+  std::shared_ptr<GpuPyrLease> mono_lease;
+  std::shared_ptr<GpuPyrLease> st0_lease;
+  std::shared_ptr<GpuPyrLease> st1_lease;
+  if (want_mono) {
+    mono_lease = impl_->acquirePyrSlotLocked(
+        mono_lvl_w, mono_lvl_h, mono_stride_u32, mono_rel_off_u32, mono_num_levels);
+    if (!mono_lease) return false;
+  }
+  if (want_stereo) {
+    st0_lease = impl_->acquirePyrSlotLocked(
+        st_lvl_w, st_lvl_h, st_stride_u32, st_rel_off_u32, st_num_levels);
+    if (!st0_lease) return false;
+  }
+  if (have_cam1) {
+    st1_lease = impl_->acquirePyrSlotLocked(
+        st_lvl_w, st_lvl_h, st_stride_u32, st_rel_off_u32, st_num_levels);
+    if (!st1_lease) return false;
+  }
+
+  auto copyMatToPtr = [](const cv::Mat& m, uint8_t* dst) {
+    const size_t w = static_cast<size_t>(m.cols);
+    const size_t h = static_cast<size_t>(m.rows);
+    if (m.isContinuous()) {
+      std::memcpy(dst, m.data, w * h);
+    } else {
+      for (int r = 0; r < m.rows; ++r) {
+        std::memcpy(dst + static_cast<size_t>(r) * w, m.ptr<uint8_t>(r), w);
+      }
+    }
+  };
+  uint8_t* stage_ptr = static_cast<uint8_t*>(impl_->buf_stereo_stage.mapped);
+
+  const uint64_t cur_stage_gen = impl_->buf_stereo_stage.gen;
+  const uint64_t cur_pyr_gen = impl_->buf_gpu_pyr_ring.gen;
+  const uint64_t cur_q8_gen = impl_->buf_bilat_q8.gen;
+  const bool bilat_changed =
+      (cur_pyr_gen == 0u || impl_->bound_bilat_pyr_gen != cur_pyr_gen) ||
+      (cur_q8_gen == 0u || impl_->bound_bilat_q8_gen != cur_q8_gen) ||
+      (cur_stage_gen == 0u || impl_->bound_bilat_stage_gen != cur_stage_gen);
+  const bool rect_changed = want_stereo && (
+      (cur_pyr_gen == 0u || impl_->bound_rect_pyr_gen != cur_pyr_gen) ||
+      (cur_q8_gen == 0u || impl_->bound_rect_q8_gen != cur_q8_gen));
+  const bool pyrd_changed = (cur_pyr_gen == 0u || impl_->bound_pyr_down_gen != cur_pyr_gen);
+
+  if (bilat_changed || rect_changed || pyrd_changed) {
+    VkDescriptorBufferInfo pyr_binfo{impl_->buf_gpu_pyr_ring.buf, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo q8_binfo{impl_->buf_bilat_q8.buf, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo stage_binfo{impl_->buf_stereo_stage.buf, 0, VK_WHOLE_SIZE};
+
+    VkWriteDescriptorSet writes[6];
+    uint32_t wcnt = 0u;
+    if (bilat_changed) {
+      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[wcnt].dstSet = impl_->bilat_ds;
+      writes[wcnt].dstBinding = 0u;
+      writes[wcnt].descriptorCount = 1u;
+      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[wcnt].pBufferInfo = &pyr_binfo;
+      ++wcnt;
+
+      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[wcnt].dstSet = impl_->bilat_ds;
+      writes[wcnt].dstBinding = 1u;
+      writes[wcnt].descriptorCount = 1u;
+      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[wcnt].pBufferInfo = &q8_binfo;
+      ++wcnt;
+
+      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[wcnt].dstSet = impl_->bilat_ds;
+      writes[wcnt].dstBinding = 2u;
+      writes[wcnt].descriptorCount = 1u;
+      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[wcnt].pBufferInfo = &stage_binfo;
+      ++wcnt;
+
+      impl_->bound_bilat_pyr_gen = cur_pyr_gen;
+      impl_->bound_bilat_q8_gen = cur_q8_gen;
+      impl_->bound_bilat_stage_gen = cur_stage_gen;
+    }
+    if (rect_changed) {
+      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[wcnt].dstSet = impl_->stereo_rect_ds;
+      writes[wcnt].dstBinding = 0u;
+      writes[wcnt].descriptorCount = 1u;
+      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[wcnt].pBufferInfo = &pyr_binfo;
+      ++wcnt;
+
+      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[wcnt].dstSet = impl_->stereo_rect_ds;
+      writes[wcnt].dstBinding = 1u;
+      writes[wcnt].descriptorCount = 1u;
+      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[wcnt].pBufferInfo = &q8_binfo;
+      ++wcnt;
+
+      impl_->bound_rect_pyr_gen = cur_pyr_gen;
+      impl_->bound_rect_q8_gen = cur_q8_gen;
+    }
+    if (pyrd_changed) {
+      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[wcnt].dstSet = impl_->pyr_down_ds;
+      writes[wcnt].dstBinding = 0u;
+      writes[wcnt].descriptorCount = 1u;
+      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[wcnt].pBufferInfo = &pyr_binfo;
+      ++wcnt;
+      impl_->bound_pyr_down_gen = cur_pyr_gen;
+    }
+    if (wcnt > 0u) {
+      vkUpdateDescriptorSets(impl_->device, wcnt, writes, 0, nullptr);
+    }
+  }
+
+  auto makeRectPush = [&](const StereoRectCameraParams& c, int src_w, int src_h,
+                          uint32_t q8_stride, uint32_t q8_off, uint32_t out_off) {
+    StereoRectPush pc{};
+    pc.dst_w = static_cast<uint32_t>(cfg.dst_w);
+    pc.dst_h = static_cast<uint32_t>(cfg.dst_h);
+    pc.dst_stride_u32 = st_stride_u32[0];
+    pc.dst_offset_u32 = out_off;
+    pc.src_w = static_cast<uint32_t>(src_w);
+    pc.src_h = static_cast<uint32_t>(src_h);
+    pc.q8_stride_u32 = q8_stride;
+    pc.q8_offset_u32 = q8_off;
+    pc.inv_rect_fx = 1.0f / cfg.rect_fx;
+    pc.inv_rect_fy = 1.0f / cfg.rect_fy;
+    pc.rect_cx = cfg.rect_cx;
+    pc.rect_cy = cfg.rect_cy;
+    pc.fx_src = c.fx_src;
+    pc.fy_src = c.fy_src;
+    pc.cx_src = c.cx_src;
+    pc.cy_src = c.cy_src;
+    pc.k1 = c.k1;
+    pc.k2 = c.k2;
+    pc.p1 = c.p1;
+    pc.p2 = c.p2;
+    pc.r00 = c.R_c_from_r[0]; pc.r01 = c.R_c_from_r[1]; pc.r02 = c.R_c_from_r[2];
+    pc.r10 = c.R_c_from_r[3]; pc.r11 = c.R_c_from_r[4]; pc.r12 = c.R_c_from_r[5];
+    pc.r20 = c.R_c_from_r[6]; pc.r21 = c.R_c_from_r[7]; pc.r22 = c.R_c_from_r[8];
+    pc.photo_gain = c.photo_gain;
+    pc.photo_offset = c.photo_offset;
+    pc.flags_bilat = packStereoFlags(c.apply_photo, false, 0.0f);
+    return pc;
+  };
+
+  // Fast 2-pass eager zero-readback stereo0 -> stereo1 mode:
+  // Pass 1 builds `stereo0` directly into DeviceLocal ring slot `st0_lease` while CPU stages `raw1`,
+  // then IMMEDIATELY wakes `vio-vis` with the 8-byte `GpuPyrPtr` (~1 ms, zero readback, zero unpack!)
+  // so mono GPU PyrLK on `lk_mtx` overlaps Pass 2 (`stereo1 -> st1_lease`) cleanly!
+  if (!want_mono && want_stereo && have_cam1 && eager_cam0 && on_mono_ready) {
+    copyMatToPtr(raw0, stage_ptr);
+    impl_->flushBufRange(impl_->buf_stereo_stage, 0u, raw0_bytes);
+
+    if (!impl_->beginCmd()) return false;
+
+    const uint32_t raw0_words = (static_cast<uint32_t>(raw0.cols) + 3u) / 4u;
+    const uint32_t b0_gx = (raw0_words + 15u) / 16u;
+    const uint32_t b0_gy = (static_cast<uint32_t>(raw0.rows) + 7u) / 8u;
+    BilatQ8Push bp0{};
+    bp0.src_w = static_cast<uint32_t>(raw0.cols);
+    bp0.src_h = static_cast<uint32_t>(raw0.rows);
+    bp0.q8_stride_u32 = q8_stride_u32[0];
+    bp0.q8_offset_u32 = q8_off_u32[0];
+    bp0.flags = packBilatFlags(false, true, cfg.cam0.bilat_sigma_r);
+    bp0.src_offset_bytes = 0u;
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pipe);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pl,
+                            0u, 1u, &impl_->bilat_ds, 0u, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(bp0), &bp0);
+    vkCmdDispatch(impl_->cmd_buf, b0_gx, b0_gy, 1u);
+
+    impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+
+    const uint32_t rect_gx = (st_stride_u32[0] + 15u) / 16u;
+    const uint32_t rect_gy = (static_cast<uint32_t>(cfg.dst_h) + 7u) / 8u;
+    const StereoRectPush pc0 = makeRectPush(
+        cfg.cam0, raw0.cols, raw0.rows, q8_stride_u32[0], q8_off_u32[0], st0_lease->off_u32[0]);
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->stereo_rect_pipe);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->stereo_rect_pl,
+                            0u, 1u, &impl_->stereo_rect_ds, 0u, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->stereo_rect_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(pc0), &pc0);
+    vkCmdDispatch(impl_->cmd_buf, rect_gx, rect_gy, 1u);
+
+    if (st_actual_max > 0) {
+      vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pipe);
+      vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pl,
+                              0u, 1u, &impl_->pyr_down_ds, 0u, nullptr);
+      for (int l = 1; l <= st_actual_max; ++l) {
+        impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+        const uint32_t pyr_gx = (static_cast<uint32_t>(st_lvl_w[l]) + 31u) / 32u;
+        const uint32_t pyr_gy = (static_cast<uint32_t>(st_lvl_h[l]) + 7u) / 8u;
+        const PyrDownPush pd0{
+            static_cast<uint32_t>(st_lvl_w[l - 1]), static_cast<uint32_t>(st_lvl_h[l - 1]),
+            st_stride_u32[l - 1], st0_lease->off_u32[l - 1],
+            static_cast<uint32_t>(st_lvl_w[l]), static_cast<uint32_t>(st_lvl_h[l]),
+            st_stride_u32[l], st0_lease->off_u32[l],
+        };
+        vkCmdPushConstants(impl_->cmd_buf, impl_->pyr_down_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0u, sizeof(pd0), &pd0);
+        vkCmdDispatch(impl_->cmd_buf, pyr_gx, pyr_gy, 1u);
+      }
+    }
+
+    impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+    if (!impl_->submitAsync()) return false;
+
+    // Overlap `raw1` CPU staging + flush while Adreno 740 executes Pass 1 (`stereo0`).
+    copyMatToPtr(raw1, stage_ptr + off1_bytes);
+    impl_->flushBufRange(impl_->buf_stereo_stage, off1_bytes, raw1_bytes);
+
+    if (!impl_->waitFence()) return false;
+
+    // Immediately wake `vio-vis` with the ready `stereo0` GPU slot (takes ~2 us, never touches VkComputeHub)!
+    on_mono_ready(st0_lease);
+
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      lock.unlock();
+      waiter_guard.release();
+      out_stereo_pyr0 = std::move(st0_lease);
+      out_stereo_pyr1.reset();
+      return true;
+    }
+
+    // Pass 2: Build `stereo1` directly into DeviceLocal ring slot `st1_lease`.
+    if (!impl_->beginCmd()) return false;
+
+    const uint32_t raw1_words = (static_cast<uint32_t>(raw1.cols) + 3u) / 4u;
+    const uint32_t b1_gx = (raw1_words + 15u) / 16u;
+    const uint32_t b1_gy = (static_cast<uint32_t>(raw1.rows) + 7u) / 8u;
+    BilatQ8Push bp1{};
+    bp1.src_w = static_cast<uint32_t>(raw1.cols);
+    bp1.src_h = static_cast<uint32_t>(raw1.rows);
+    bp1.q8_stride_u32 = q8_stride_u32[1];
+    bp1.q8_offset_u32 = q8_off_u32[1];
+    bp1.flags = packBilatFlags(false, true, cfg.cam1.bilat_sigma_r);
+    bp1.src_offset_bytes = static_cast<uint32_t>(off1_bytes);
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pipe);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pl,
+                            0u, 1u, &impl_->bilat_ds, 0u, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(bp1), &bp1);
+    vkCmdDispatch(impl_->cmd_buf, b1_gx, b1_gy, 1u);
+
+    impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+
+    const StereoRectPush pc1 = makeRectPush(
+        cfg.cam1, raw1.cols, raw1.rows, q8_stride_u32[1], q8_off_u32[1], st1_lease->off_u32[0]);
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->stereo_rect_pipe);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->stereo_rect_pl,
+                            0u, 1u, &impl_->stereo_rect_ds, 0u, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->stereo_rect_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(pc1), &pc1);
+    vkCmdDispatch(impl_->cmd_buf, rect_gx, rect_gy, 1u);
+
+    if (st_actual_max > 0) {
+      vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pipe);
+      vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pl,
+                              0u, 1u, &impl_->pyr_down_ds, 0u, nullptr);
+      for (int l = 1; l <= st_actual_max; ++l) {
+        impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+        const uint32_t pyr_gx = (static_cast<uint32_t>(st_lvl_w[l]) + 31u) / 32u;
+        const uint32_t pyr_gy = (static_cast<uint32_t>(st_lvl_h[l]) + 7u) / 8u;
+        const PyrDownPush pd1{
+            static_cast<uint32_t>(st_lvl_w[l - 1]), static_cast<uint32_t>(st_lvl_h[l - 1]),
+            st_stride_u32[l - 1], st1_lease->off_u32[l - 1],
+            static_cast<uint32_t>(st_lvl_w[l]), static_cast<uint32_t>(st_lvl_h[l]),
+            st_stride_u32[l], st1_lease->off_u32[l],
+        };
+        vkCmdPushConstants(impl_->cmd_buf, impl_->pyr_down_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0u, sizeof(pd1), &pd1);
+        vkCmdDispatch(impl_->cmd_buf, pyr_gx, pyr_gy, 1u);
+      }
+    }
+
+    impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+    if (!impl_->submitAndWait()) return false;
+
+    lock.unlock();
+    waiter_guard.release();
+    out_stereo_pyr0 = std::move(st0_lease);
+    out_stereo_pyr1 = std::move(st1_lease);
+    return true;
+  }
+
+  // Unified single-submit path (mono-only, stereo0-only, or non-eager stereo).
+  copyMatToPtr(raw0, stage_ptr);
+  if (have_cam1) {
+    copyMatToPtr(raw1, stage_ptr + off1_bytes);
+  }
+  impl_->flushBufRange(impl_->buf_stereo_stage, 0u, stage_bytes);
+
+  if (!impl_->beginCmd()) return false;
+
+  vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pipe);
+  vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pl,
+                          0u, 1u, &impl_->bilat_ds, 0u, nullptr);
+  const uint32_t raw0_words = (static_cast<uint32_t>(raw0.cols) + 3u) / 4u;
+  const uint32_t b0_gx = (raw0_words + 15u) / 16u;
+  const uint32_t b0_gy = (static_cast<uint32_t>(raw0.rows) + 7u) / 8u;
+  const bool same_cam0_sigma =
+      !want_mono || !want_stereo || (std::fabs(mono_bilat_sigma_r - cfg.cam0.bilat_sigma_r) <= 1e-3f);
+  if (want_mono || want_stereo) {
+    if (same_cam0_sigma) {
+      BilatQ8Push bp0{};
+      bp0.src_w = static_cast<uint32_t>(raw0.cols);
+      bp0.src_h = static_cast<uint32_t>(raw0.rows);
+      bp0.mono_stride_u32 = want_mono ? mono_stride_u32[0] : 0u;
+      bp0.mono_offset_u32 = want_mono ? mono_lease->off_u32[0] : 0u;
+      bp0.q8_stride_u32 = want_stereo ? q8_stride_u32[0] : 0u;
+      bp0.q8_offset_u32 = want_stereo ? q8_off_u32[0] : 0u;
+      bp0.flags = packBilatFlags(want_mono, want_stereo,
+                                 want_stereo ? cfg.cam0.bilat_sigma_r : mono_bilat_sigma_r);
+      bp0.src_offset_bytes = 0u;
+      vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                         0u, sizeof(bp0), &bp0);
+      vkCmdDispatch(impl_->cmd_buf, b0_gx, b0_gy, 1u);
+    } else {
+      BilatQ8Push bpm{};
+      bpm.src_w = static_cast<uint32_t>(raw0.cols);
+      bpm.src_h = static_cast<uint32_t>(raw0.rows);
+      bpm.mono_stride_u32 = mono_stride_u32[0];
+      bpm.mono_offset_u32 = mono_lease->off_u32[0];
+      bpm.flags = packBilatFlags(true, false, mono_bilat_sigma_r);
+      bpm.src_offset_bytes = 0u;
+      vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                         0u, sizeof(bpm), &bpm);
+      vkCmdDispatch(impl_->cmd_buf, b0_gx, b0_gy, 1u);
+
+      BilatQ8Push bps{};
+      bps.src_w = static_cast<uint32_t>(raw0.cols);
+      bps.src_h = static_cast<uint32_t>(raw0.rows);
+      bps.q8_stride_u32 = q8_stride_u32[0];
+      bps.q8_offset_u32 = q8_off_u32[0];
+      bps.flags = packBilatFlags(false, true, cfg.cam0.bilat_sigma_r);
+      bps.src_offset_bytes = 0u;
+      vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                         0u, sizeof(bps), &bps);
+      vkCmdDispatch(impl_->cmd_buf, b0_gx, b0_gy, 1u);
+    }
+  }
+  if (have_cam1) {
+    const uint32_t raw1_words = (static_cast<uint32_t>(raw1.cols) + 3u) / 4u;
+    const uint32_t b1_gx = (raw1_words + 15u) / 16u;
+    const uint32_t b1_gy = (static_cast<uint32_t>(raw1.rows) + 7u) / 8u;
+    BilatQ8Push bp1{};
+    bp1.src_w = static_cast<uint32_t>(raw1.cols);
+    bp1.src_h = static_cast<uint32_t>(raw1.rows);
+    bp1.q8_stride_u32 = q8_stride_u32[1];
+    bp1.q8_offset_u32 = q8_off_u32[1];
+    bp1.flags = packBilatFlags(false, true, cfg.cam1.bilat_sigma_r);
+    bp1.src_offset_bytes = static_cast<uint32_t>(off1_bytes);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(bp1), &bp1);
+    vkCmdDispatch(impl_->cmd_buf, b1_gx, b1_gy, 1u);
+  }
+
+  if (want_stereo) {
+    impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+    const uint32_t rect_gx = (st_stride_u32[0] + 15u) / 16u;
+    const uint32_t rect_gy = (static_cast<uint32_t>(cfg.dst_h) + 7u) / 8u;
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->stereo_rect_pipe);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->stereo_rect_pl,
+                            0u, 1u, &impl_->stereo_rect_ds, 0u, nullptr);
+    const StereoRectPush pc0 = makeRectPush(
+        cfg.cam0, raw0.cols, raw0.rows, q8_stride_u32[0], q8_off_u32[0], st0_lease->off_u32[0]);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->stereo_rect_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(pc0), &pc0);
+    vkCmdDispatch(impl_->cmd_buf, rect_gx, rect_gy, 1u);
+
+    if (have_cam1) {
+      const StereoRectPush pc1 = makeRectPush(
+          cfg.cam1, raw1.cols, raw1.rows, q8_stride_u32[1], q8_off_u32[1], st1_lease->off_u32[0]);
+      vkCmdPushConstants(impl_->cmd_buf, impl_->stereo_rect_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                         0u, sizeof(pc1), &pc1);
+      vkCmdDispatch(impl_->cmd_buf, rect_gx, rect_gy, 1u);
+    }
+  }
+
+  const int max_down = std::max(want_mono ? mono_actual_max : 0, want_stereo ? st_actual_max : 0);
+  if (max_down > 0) {
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pipe);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pl,
+                            0u, 1u, &impl_->pyr_down_ds, 0u, nullptr);
+    for (int l = 1; l <= max_down; ++l) {
+      impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+      if (want_mono && l <= mono_actual_max) {
+        const uint32_t pyr_gx = (static_cast<uint32_t>(mono_lvl_w[l]) + 31u) / 32u;
+        const uint32_t pyr_gy = (static_cast<uint32_t>(mono_lvl_h[l]) + 7u) / 8u;
+        const PyrDownPush pdm{
+            static_cast<uint32_t>(mono_lvl_w[l - 1]), static_cast<uint32_t>(mono_lvl_h[l - 1]),
+            mono_stride_u32[l - 1], mono_lease->off_u32[l - 1],
+            static_cast<uint32_t>(mono_lvl_w[l]), static_cast<uint32_t>(mono_lvl_h[l]),
+            mono_stride_u32[l], mono_lease->off_u32[l],
+        };
+        vkCmdPushConstants(impl_->cmd_buf, impl_->pyr_down_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0u, sizeof(pdm), &pdm);
+        vkCmdDispatch(impl_->cmd_buf, pyr_gx, pyr_gy, 1u);
+      }
+      if (want_stereo && l <= st_actual_max) {
+        const uint32_t pyr_gx = (static_cast<uint32_t>(st_lvl_w[l]) + 31u) / 32u;
+        const uint32_t pyr_gy = (static_cast<uint32_t>(st_lvl_h[l]) + 7u) / 8u;
+        const PyrDownPush pd0{
+            static_cast<uint32_t>(st_lvl_w[l - 1]), static_cast<uint32_t>(st_lvl_h[l - 1]),
+            st_stride_u32[l - 1], st0_lease->off_u32[l - 1],
+            static_cast<uint32_t>(st_lvl_w[l]), static_cast<uint32_t>(st_lvl_h[l]),
+            st_stride_u32[l], st0_lease->off_u32[l],
+        };
+        vkCmdPushConstants(impl_->cmd_buf, impl_->pyr_down_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0u, sizeof(pd0), &pd0);
+        vkCmdDispatch(impl_->cmd_buf, pyr_gx, pyr_gy, 1u);
+
+        if (have_cam1) {
+          const PyrDownPush pd1{
+              static_cast<uint32_t>(st_lvl_w[l - 1]), static_cast<uint32_t>(st_lvl_h[l - 1]),
+              st_stride_u32[l - 1], st1_lease->off_u32[l - 1],
+              static_cast<uint32_t>(st_lvl_w[l]), static_cast<uint32_t>(st_lvl_h[l]),
+              st_stride_u32[l], st1_lease->off_u32[l],
+          };
+          vkCmdPushConstants(impl_->cmd_buf, impl_->pyr_down_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                             0u, sizeof(pd1), &pd1);
+          vkCmdDispatch(impl_->cmd_buf, pyr_gx, pyr_gy, 1u);
+        }
+      }
+    }
+  }
+
+  impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+  if (!impl_->submitAndWait()) return false;
+
+  lock.unlock();
+  waiter_guard.release();
+
+  if (want_mono) {
+    out_mono_pyr = std::move(mono_lease);
+    if (on_mono_ready) on_mono_ready(out_mono_pyr);
+  }
+  if (want_stereo) {
+    out_stereo_pyr0 = std::move(st0_lease);
+    out_stereo_pyr1 = std::move(st1_lease);
+    if (!want_mono && on_mono_ready) on_mono_ready(out_stereo_pyr0);
+  }
+  return true;
 }
 
-bool VkComputeHub::buildMonoPyramid(
-    const cv::Mat& raw,
+bool VkComputeHub::calcOpticalFlowPyrLKBatch(
+    const GpuPyrPtr& pyr0,
+    const GpuPyrPtr& pyr1,
+    const std::vector<PyrLkPointSpec>& specs,
+    std::vector<cv::Point2f>& out_next_pts,
+    std::vector<uint8_t>& out_status,
+    std::vector<float>& out_err,
+    int win_size,
+    float eps,
+    float min_eig_threshold) {
+  const size_t n = specs.size();
+  if (n == 0u) {
+    out_next_pts.clear();
+    out_status.clear();
+    out_err.clear();
+    return true;
+  }
+  if (!pyr0 || !pyr1 || pyr0->num_levels <= 0 || pyr1->num_levels <= 0) {
+    return false;
+  }
+
+  impl_->ensureInitialized();
+  if (!impl_->pyr_lk_ready) return false;
+
+  std::unique_lock<std::timed_mutex> lock(impl_->lk_mtx, std::defer_lock);
+  if (!lock.try_lock_for(std::chrono::milliseconds(25))) {
+    VKHUB_LOGW("calcOpticalFlowPyrLKBatch timed out acquiring lk_mtx");
+    return false;
+  }
+  const uint64_t cur_ring_gen = impl_->pyr_ring_gen_atomic.load(std::memory_order_acquire);
+  if (!impl_->pyr_lk_ready || cur_ring_gen == 0u ||
+      pyr0->ring_gen != cur_ring_gen || pyr1->ring_gen != cur_ring_gen ||
+      impl_->buf_gpu_pyr_ring.buf == VK_NULL_HANDLE) {
+    return false;
+  }
+
+  const uint32_t win = static_cast<uint32_t>(std::clamp(win_size, 5, 25));
+  const uint32_t shared_max_lvl =
+      static_cast<uint32_t>(std::clamp(std::min(pyr0->num_levels, pyr1->num_levels) - 1, 0, 4));
+  const float eff_eps = (std::isfinite(eps) && eps > 0.0f) ? eps : 0.02f;
+  const float eff_min_eig =
+      (std::isfinite(min_eig_threshold) && min_eig_threshold > 0.0f) ? min_eig_threshold : 1e-4f;
+
+  const size_t in_bytes = sizeof(LkHeaderGpu) + n * sizeof(LkPointInGpu);
+  const size_t out_bytes = n * sizeof(LkPointOutGpu);
+  if (!impl_->ensureBuf(impl_->buf_lk_in, in_bytes,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(impl_->buf_lk_out, out_bytes,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
+    return false;
+  }
+
+  const uint64_t gens[3] = {
+      impl_->buf_gpu_pyr_ring.gen,
+      impl_->buf_lk_in.gen,
+      impl_->buf_lk_out.gen,
+  };
+  if (gens[0] != impl_->bound_lk_gen[0] ||
+      gens[1] != impl_->bound_lk_gen[1] ||
+      gens[2] != impl_->bound_lk_gen[2]) {
+    VkDescriptorBufferInfo binfos[3] = {
+        {impl_->buf_gpu_pyr_ring.buf, 0, VK_WHOLE_SIZE},
+        {impl_->buf_lk_in.buf, 0, VK_WHOLE_SIZE},
+        {impl_->buf_lk_out.buf, 0, VK_WHOLE_SIZE},
+    };
+    VkWriteDescriptorSet writes[3];
+    for (uint32_t i = 0u; i < 3u; ++i) {
+      writes[i] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[i].dstSet = impl_->pyr_lk_ds;
+      writes[i].dstBinding = i;
+      writes[i].descriptorCount = 1u;
+      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[i].pBufferInfo = &binfos[i];
+      impl_->bound_lk_gen[i] = gens[i];
+    }
+    vkUpdateDescriptorSets(impl_->device, 3u, writes, 0, nullptr);
+  }
+
+  auto* in_bytes_ptr = static_cast<uint8_t*>(impl_->buf_lk_in.mapped);
+  LkHeaderGpu hdr{};
+  hdr.num_pts = static_cast<uint32_t>(n);
+  hdr.win_size = win;
+  hdr.eps_sq = eff_eps * eff_eps;
+  hdr.min_eig_thr = eff_min_eig;
+  auto fillPyrHdr = [](const GpuPyrLease& p,
+                       uint32_t w03[4], uint32_t h03[4], uint32_t st03[4],
+                       uint32_t off03[4], uint32_t l4[4]) {
+    for (int l = 0; l < 4; ++l) {
+      if (l < p.num_levels) {
+        w03[l] = static_cast<uint32_t>(p.lvl_w[l]);
+        h03[l] = static_cast<uint32_t>(p.lvl_h[l]);
+        st03[l] = p.stride_u32[l];
+        off03[l] = p.off_u32[l];
+      }
+    }
+    if (p.num_levels >= 5) {
+      l4[0] = static_cast<uint32_t>(p.lvl_w[4]);
+      l4[1] = static_cast<uint32_t>(p.lvl_h[4]);
+      l4[2] = p.stride_u32[4];
+      l4[3] = p.off_u32[4];
+    }
+  };
+  fillPyrHdr(*pyr0, hdr.pyr0_w_03, hdr.pyr0_h_03, hdr.pyr0_st_03, hdr.pyr0_off_03, hdr.pyr0_l4);
+  fillPyrHdr(*pyr1, hdr.pyr1_w_03, hdr.pyr1_h_03, hdr.pyr1_st_03, hdr.pyr1_off_03, hdr.pyr1_l4);
+  std::memcpy(in_bytes_ptr, &hdr, sizeof(hdr));
+
+  auto* pts_dst = reinterpret_cast<LkPointInGpu*>(in_bytes_ptr + sizeof(LkHeaderGpu));
+  for (size_t i = 0u; i < n; ++i) {
+    const PyrLkPointSpec& s = specs[i];
+    const uint32_t ml = std::min<uint32_t>(s.max_level, shared_max_lvl);
+    const uint32_t mi = std::clamp<uint32_t>(s.max_iter, 1u, 100u);
+    pts_dst[i] = LkPointInGpu{
+        s.prev_x,
+        s.prev_y,
+        s.use_init_flow ? s.init_x : s.prev_x,
+        s.use_init_flow ? s.init_y : s.prev_y,
+        ml,
+        (mi & 0xFFFFu) | (s.use_init_flow ? 0x10000u : 0u),
+        0u,
+        0u,
+    };
+  }
+  impl_->flushBufRange(impl_->buf_lk_in, 0u, in_bytes);
+
+  if (!impl_->beginLkCmd()) return false;
+  vkCmdBindPipeline(impl_->lk_cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_lk_pipe);
+  vkCmdBindDescriptorSets(impl_->lk_cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_lk_pl,
+                          0u, 1u, &impl_->pyr_lk_ds, 0u, nullptr);
+  const PyrLkPush pc{static_cast<uint32_t>(n), win, 0u, 0u};
+  vkCmdPushConstants(impl_->lk_cmd_buf, impl_->pyr_lk_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                     0u, sizeof(pc), &pc);
+  vkCmdDispatch(impl_->lk_cmd_buf, static_cast<uint32_t>(n), 1u, 1u);
+  impl_->cmdComputeToHostBarrier(impl_->lk_cmd_buf);
+
+  if (!impl_->submitLkAndWait()) return false;
+
+  impl_->invalidateBufRange(impl_->buf_lk_out, 0u, out_bytes);
+  const auto* out_src = static_cast<const LkPointOutGpu*>(impl_->buf_lk_out.mapped);
+  out_next_pts.resize(n);
+  out_status.resize(n);
+  out_err.resize(n);
+  for (size_t i = 0u; i < n; ++i) {
+    out_next_pts[i] = cv::Point2f(out_src[i].next_x, out_src[i].next_y);
+    out_status[i] = (out_src[i].status != 0u) ? uint8_t(1) : uint8_t(0);
+    out_err[i] = out_src[i].err;
+  }
+  return true;
+}
+
+bool VkComputeHub::calcOpticalFlowPyrLK(
+    const GpuPyrPtr& pyr0,
+    const GpuPyrPtr& pyr1,
+    const std::vector<cv::Point2f>& prev_pts,
+    std::vector<cv::Point2f>& next_pts,
+    std::vector<uint8_t>& status,
+    std::vector<float>& err,
+    int win_size,
     int max_level,
-    int lk_win_size,
-    float bilat_sigma_r,
-    std::vector<cv::Mat>& out_pyr) {
-  std::vector<cv::Mat> unused_st0, unused_st1;
-  return buildVioPyramids(
-      raw, cv::Mat(), /*want_mono=*/true, max_level, lk_win_size, bilat_sigma_r,
-      /*want_stereo=*/false, StereoRectConfig{}, out_pyr, nullptr, unused_st0, unused_st1);
+    int max_iter,
+    float eps,
+    bool use_init_flow,
+    float min_eig_threshold) {
+  const size_t n = prev_pts.size();
+  if (n == 0u) {
+    next_pts.clear();
+    status.clear();
+    err.clear();
+    return true;
+  }
+  const bool eff_init = use_init_flow && (next_pts.size() == n);
+  std::vector<PyrLkPointSpec> specs(n);
+  const uint32_t ml = static_cast<uint32_t>(std::clamp(max_level, 0, 4));
+  const uint32_t mi = static_cast<uint32_t>(std::clamp(max_iter, 1, 100));
+  for (size_t i = 0u; i < n; ++i) {
+    specs[i] = PyrLkPointSpec{
+        prev_pts[i].x,
+        prev_pts[i].y,
+        eff_init ? next_pts[i].x : prev_pts[i].x,
+        eff_init ? next_pts[i].y : prev_pts[i].y,
+        ml,
+        mi,
+        eff_init,
+    };
+  }
+  return calcOpticalFlowPyrLKBatch(
+      pyr0, pyr1, specs, next_pts, status, err, win_size, eps, min_eig_threshold);
+}
+
+bool VkComputeHub::readbackGpuPyrForDebug(
+    const GpuPyrPtr& pyr,
+    int win_size,
+    std::vector<cv::Mat>& out_cpu_pyr) {
+  out_cpu_pyr.clear();
+  if (!pyr || pyr->num_levels <= 0) return false;
+  impl_->ensureInitialized();
+  std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::defer_lock);
+  if (!lock.try_lock_for(std::chrono::milliseconds(50))) return false;
+  if (pyr->ring_gen != impl_->buf_gpu_pyr_ring.gen ||
+      impl_->buf_gpu_pyr_ring.buf == VK_NULL_HANDLE) {
+    return false;
+  }
+
+  const uint32_t base_u32 = pyr->off_u32[0];
+  uint32_t rel_off_u32[5] = {};
+  uint32_t slot_u32 = 0u;
+  for (int l = 0; l < pyr->num_levels && l < 5; ++l) {
+    rel_off_u32[l] = pyr->off_u32[l] - base_u32;
+    const uint32_t lvl_end =
+        rel_off_u32[l] + ((pyr->stride_u32[l] * static_cast<uint32_t>(pyr->lvl_h[l]) + 3u) & ~3u);
+    slot_u32 = std::max(slot_u32, lvl_end);
+  }
+  const size_t copy_bytes = static_cast<size_t>(slot_u32) * 4u;
+  const size_t src_off_bytes = static_cast<size_t>(base_u32) * 4u;
+  if (copy_bytes == 0u || src_off_bytes + copy_bytes > impl_->buf_gpu_pyr_ring.capacity) {
+    return false;
+  }
+
+  GpuBuf tmp_rb;
+  if (!impl_->ensureBuf(tmp_rb, copy_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemKind::Readback)) {
+    return false;
+  }
+  bool ok = false;
+  if (impl_->beginCmd()) {
+    VkBufferCopy reg{};
+    reg.srcOffset = static_cast<VkDeviceSize>(src_off_bytes);
+    reg.dstOffset = 0u;
+    reg.size = static_cast<VkDeviceSize>(copy_bytes);
+    vkCmdCopyBuffer(impl_->cmd_buf, impl_->buf_gpu_pyr_ring.buf, tmp_rb.buf, 1u, &reg);
+
+    auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
+    ok = impl_->submitAndWait();
+  }
+  std::vector<uint8_t> bytes;
+  if (ok) {
+    impl_->invalidateBufRange(tmp_rb, 0u, copy_bytes);
+    bytes.resize(copy_bytes);
+    std::memcpy(bytes.data(), tmp_rb.mapped, copy_bytes);
+  }
+  impl_->freeBuf(tmp_rb);
+  lock.unlock();
+  if (!ok) return false;
+
+  const int st_win = std::clamp(win_size, 5, 41);
+  return ParallelPyrBuilder::instance().buildFromGpuPacked(
+      bytes.data(), rel_off_u32, pyr->stride_u32,
+      pyr->lvl_w, pyr->lvl_h, pyr->num_levels, st_win, out_cpu_pyr);
 }
 
 template <typename ImplT>
 static bool matchMnnBatchCommon(
     ImplT* impl,
+    std::unique_lock<std::timed_mutex>& lock,
+    const bool* ready_flag,
     int desc_dim,
     VkPipeline pipe,
     VkPipelineLayout pl,
@@ -3026,9 +3929,17 @@ static bool matchMnnBatchCommon(
     return false;
   }
 
-  // Validate all pairs and check per-KF descriptor cap (shader shared memory supports <= 2048).
+  // Read immutable device limits while holding lock, then release `impl->mtx` across all pure-CPU
+  // batch planning & FP32->FP16 conversion so live 60 Hz `buildVioPyramids` is never stalled.
   const size_t max_ssbo = std::min<size_t>(impl->limits.maxStorageBufferRange, kMaxSafeSsboBytes);
+  const uint32_t max_wg_x = std::min<uint32_t>(impl->limits.maxComputeWorkGroupCount[0], 65535u);
   const size_t desc_bytes = static_cast<size_t>(total_descs) * static_cast<size_t>(desc_dim) * sizeof(uint16_t);
+  const size_t per_pair_match_bytes =
+      static_cast<size_t>(max_matches_per_pair) * 2u * sizeof(int32_t);
+  const size_t max_out_bytes = std::min<size_t>(kMaxBatchOutBytes, max_ssbo);
+  if (per_pair_match_bytes > max_out_bytes) return false;
+
+  lock.unlock();
 
   bool single_pass_whole_map = false;
   std::vector<MnnDescriptorBatch> desc_batches;
@@ -3040,25 +3951,30 @@ static bool matchMnnBatchCommon(
     return false;
   }
 
-  const size_t per_pair_match_bytes =
-      static_cast<size_t>(max_matches_per_pair) * 2u * sizeof(int32_t);
-  const size_t max_out_bytes = std::min<size_t>(kMaxBatchOutBytes, max_ssbo);
-  if (per_pair_match_bytes > max_out_bytes) return false;
-
-  const uint32_t max_wg_x = std::min<uint32_t>(impl->limits.maxComputeWorkGroupCount[0], 65535u);
-  const size_t max_chunk_pairs = std::min<size_t>(
+  const size_t hw_max_chunk_pairs = std::min<size_t>(
       pairs.size(),
       std::min<size_t>(max_wg_x, std::max<size_t>(1u, max_out_bytes / per_pair_match_bytes)));
 
-  auto trimBuffers = [&]() {
-    impl->trimLargeBuf(impl->buf_descs);
-    impl->trimLargeBuf(impl->buf_pair_infos);
-    impl->trimLargeBuf(impl->buf_match_out);
-    impl->trimLargeBuf(impl->buf_count_out);
-  };
-
   size_t peak_desc_bytes = desc_bytes;
-  if (!single_pass_whole_map) {
+  std::vector<uint16_t> whole_half_descs;
+  std::vector<GpuPairInfo> all_pair_infos;
+  if (single_pass_whole_map) {
+    // Convert FP32->FP16 entirely outside `impl->mtx`.
+    const size_t n_elems = static_cast<size_t>(total_descs) * static_cast<size_t>(desc_dim);
+    whole_half_descs.resize(n_elems);
+    convertFloatToHalfArray(all_descs, whole_half_descs.data(), n_elems);
+    all_pair_infos.resize(pairs.size());
+    for (size_t p = 0; p < pairs.size(); ++p) {
+      const int ka = pairs[p].first;
+      const int kb = pairs[p].second;
+      all_pair_infos[p] = {
+          static_cast<uint32_t>(kf_desc_offsets[ka]),
+          static_cast<uint32_t>(kf_desc_counts[ka]),
+          static_cast<uint32_t>(kf_desc_offsets[kb]),
+          static_cast<uint32_t>(kf_desc_counts[kb]),
+      };
+    }
+  } else {
     peak_desc_bytes = 0u;
     for (const auto& b : desc_batches) {
       const size_t b_bytes = static_cast<size_t>(b.total_descs) * static_cast<size_t>(desc_dim) * sizeof(uint16_t);
@@ -3069,48 +3985,99 @@ static bool matchMnnBatchCommon(
                desc_batches.size(), pairs.size());
   }
 
-  if (!impl->ensureBuf(impl->buf_descs, std::max<size_t>(256u, peak_desc_bytes),
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
-      !impl->ensureBuf(impl->buf_pair_infos, max_chunk_pairs * sizeof(GpuPairInfo),
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
-      !impl->ensureBuf(impl->buf_match_out, max_chunk_pairs * per_pair_match_bytes,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
-      !impl->ensureBuf(impl->buf_count_out, max_chunk_pairs * sizeof(uint32_t),
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
-    trimBuffers();
-    return false;
-  }
-
-  // Bind all 4 SSBOs once (peak capacities are already allocated above).
-  const GpuBuf* bufs[4] = {
-      &impl->buf_descs,
-      &impl->buf_pair_infos,
-      &impl->buf_match_out,
-      &impl->buf_count_out,
-  };
-  VkDescriptorBufferInfo binfos[4];
-  VkWriteDescriptorSet writes[4];
-  for (uint32_t i = 0; i < 4u; ++i) {
-    binfos[i] = {bufs[i]->buf, 0, VK_WHOLE_SIZE};
-    writes[i] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-    writes[i].dstSet = ds;
-    writes[i].dstBinding = i;
-    writes[i].descriptorCount = 1;
-    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[i].pBufferInfo = &binfos[i];
-  }
-  vkUpdateDescriptorSets(impl->device, 4u, writes, 0, nullptr);
-
   out_pair_matches.assign(pairs.size(), {});
   const float ratio2 = max_ratio * max_ratio;
-  const auto* match_src = static_cast<const int32_t*>(impl->buf_match_out.mapped);
-  const auto* count_src = static_cast<const uint32_t*>(impl->buf_count_out.mapped);
+
+  auto yieldForVioLocked = [&]() {
+    if (impl->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u || impl->isLiveVioActive()) {
+      lock.unlock();
+      if (impl->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u) {
+        for (int spin = 0; spin < 24 && impl->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
+          std::this_thread::sleep_for(std::chrono::microseconds(250));
+        }
+      } else {
+        std::this_thread::yield();
+      }
+      lock.lock();
+    }
+  };
+
+  auto trimBuffers = [&]() {
+    impl->trimLargeBuf(impl->buf_descs);
+    impl->trimLargeBuf(impl->buf_pair_infos);
+    impl->trimLargeBuf(impl->buf_match_out);
+    impl->trimLargeBuf(impl->buf_count_out);
+  };
+
+  // Yield before re-acquiring lock if a 60 Hz VIO pyramid build is waiting.
+  for (int spin = 0; spin < 16 && impl->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
+    std::this_thread::sleep_for(std::chrono::microseconds(250));
+  }
+  lock.lock();
+  if (!(*ready_flag)) return false;
+
+  auto ensureAndBindMnnBuffers = [&](size_t chunk_cap_pairs,
+                                     const uint16_t* active_half_descs,
+                                     size_t active_half_bytes) -> bool {
+    if (!impl->ensureBuf(impl->buf_descs, std::max<size_t>(256u, peak_desc_bytes),
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+        !impl->ensureBuf(impl->buf_pair_infos, chunk_cap_pairs * sizeof(GpuPairInfo),
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+        !impl->ensureBuf(impl->buf_match_out, chunk_cap_pairs * per_pair_match_bytes,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
+        !impl->ensureBuf(impl->buf_count_out, chunk_cap_pairs * sizeof(uint32_t),
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
+      return false;
+    }
+    const GpuBuf* bufs[4] = {
+        &impl->buf_descs,
+        &impl->buf_pair_infos,
+        &impl->buf_match_out,
+        &impl->buf_count_out,
+    };
+    VkDescriptorBufferInfo binfos[4];
+    VkWriteDescriptorSet writes[4];
+    for (uint32_t i = 0; i < 4u; ++i) {
+      binfos[i] = {bufs[i]->buf, 0, VK_WHOLE_SIZE};
+      writes[i] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[i].dstSet = ds;
+      writes[i].dstBinding = i;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[i].pBufferInfo = &binfos[i];
+    }
+    vkUpdateDescriptorSets(impl->device, 4u, writes, 0, nullptr);
+    if (active_half_descs && active_half_bytes > 0u) {
+      std::memcpy(impl->buf_descs.mapped, active_half_descs, active_half_bytes);
+      impl->flushBuf(impl->buf_descs);
+    }
+    return true;
+  };
+
+  // Cap slice size to <= 128 pairs during live 60 Hz VIO (~1.5-2.5 ms/slice, well under the 22 ms
+  // `buildVioPyramids` timeout) while keeping full batch size for offline post-scan BA.
+  constexpr size_t kLiveVioMaxMnnPairsPerSlice = 128u;
+  const size_t initial_chunk_cap = impl->isLiveVioActive()
+      ? std::min(hw_max_chunk_pairs, kLiveVioMaxMnnPairsPerSlice)
+      : hw_max_chunk_pairs;
 
   auto dispatchPairsSlice = [&](const GpuPairInfo* pinfos,
                                 const size_t* orig_indices,
-                                size_t num_pairs_in_batch) -> bool {
-    for (size_t p0 = 0; p0 < num_pairs_in_batch; p0 += max_chunk_pairs) {
-      const size_t n = std::min(max_chunk_pairs, num_pairs_in_batch - p0);
+                                size_t num_pairs_in_batch,
+                                const uint16_t* active_half_descs,
+                                size_t active_half_bytes) -> bool {
+    VkBuffer bound_desc_buf = impl->buf_descs.buf;
+    VkBuffer bound_pair_buf = impl->buf_pair_infos.buf;
+    VkBuffer bound_out_buf = impl->buf_match_out.buf;
+    VkBuffer bound_cnt_buf = impl->buf_count_out.buf;
+
+    for (size_t p0 = 0; p0 < num_pairs_in_batch; ) {
+      const bool live_now = impl->isLiveVioActive();
+      const size_t slice_cap = live_now
+          ? std::min(initial_chunk_cap, kLiveVioMaxMnnPairsPerSlice)
+          : initial_chunk_cap;
+      const size_t n = std::min(slice_cap, num_pairs_in_batch - p0);
+
       std::memcpy(impl->buf_pair_infos.mapped, pinfos + p0, n * sizeof(GpuPairInfo));
       impl->flushBuf(impl->buf_pair_infos);
 
@@ -3135,6 +4102,8 @@ static bool matchMnnBatchCommon(
       impl->invalidateBuf(impl->buf_match_out);
       impl->invalidateBuf(impl->buf_count_out);
 
+      const auto* match_src = static_cast<const int32_t*>(impl->buf_match_out.mapped);
+      const auto* count_src = static_cast<const uint32_t*>(impl->buf_count_out.mapped);
       for (size_t k = 0; k < n; ++k) {
         const uint32_t cnt = std::min(count_src[k], static_cast<uint32_t>(max_matches_per_pair));
         if (cnt == 0u) continue;
@@ -3144,55 +4113,77 @@ static bool matchMnnBatchCommon(
         dst.resize(static_cast<size_t>(cnt) * 2u);
         std::memcpy(dst.data(), src, static_cast<size_t>(cnt) * 2u * sizeof(int32_t));
       }
+
+      p0 += n;
+      if (p0 < num_pairs_in_batch) {
+        yieldForVioLocked();
+        if (!(*ready_flag)) return false;
+        if (impl->buf_descs.buf != bound_desc_buf ||
+            impl->buf_pair_infos.buf != bound_pair_buf ||
+            impl->buf_match_out.buf != bound_out_buf ||
+            impl->buf_count_out.buf != bound_cnt_buf ||
+            impl->buf_descs.capacity < active_half_bytes) {
+          if (!ensureAndBindMnnBuffers(initial_chunk_cap, active_half_descs, active_half_bytes)) {
+            return false;
+          }
+          bound_desc_buf = impl->buf_descs.buf;
+          bound_pair_buf = impl->buf_pair_infos.buf;
+          bound_out_buf = impl->buf_match_out.buf;
+          bound_cnt_buf = impl->buf_count_out.buf;
+        }
+      }
     }
     return true;
   };
 
   if (single_pass_whole_map) {
-    // Fast path: whole map fits in one SSBO — upload all descriptors once.
-    convertFloatToHalfArray(all_descs, static_cast<uint16_t*>(impl->buf_descs.mapped),
-                            static_cast<size_t>(total_descs) * static_cast<size_t>(desc_dim));
-    impl->flushBuf(impl->buf_descs);
-
-    std::vector<GpuPairInfo> all_pair_infos(pairs.size());
-    for (size_t p = 0; p < pairs.size(); ++p) {
-      const int ka = pairs[p].first;
-      const int kb = pairs[p].second;
-      all_pair_infos[p] = {
-          static_cast<uint32_t>(kf_desc_offsets[ka]),
-          static_cast<uint32_t>(kf_desc_counts[ka]),
-          static_cast<uint32_t>(kf_desc_offsets[kb]),
-          static_cast<uint32_t>(kf_desc_counts[kb]),
-      };
+    const size_t half_bytes = whole_half_descs.size() * sizeof(uint16_t);
+    if (!ensureAndBindMnnBuffers(initial_chunk_cap, whole_half_descs.data(), half_bytes)) {
+      trimBuffers();
+      return false;
     }
-    if (!dispatchPairsSlice(all_pair_infos.data(), nullptr, all_pair_infos.size())) {
+    if (!dispatchPairsSlice(all_pair_infos.data(), nullptr, all_pair_infos.size(),
+                            whole_half_descs.data(), half_bytes)) {
       trimBuffers();
       return false;
     }
   } else {
-    // Auto-chunked path: upload each batch's compact KF descriptor subset into buf_descs and match.
-    auto* dst_half = static_cast<uint16_t*>(impl->buf_descs.mapped);
+    std::vector<uint16_t> batch_half_descs;
     std::vector<GpuPairInfo> batch_pinfos;
     std::vector<size_t> batch_orig_idx;
-    for (const auto& b : desc_batches) {
+    for (size_t bi = 0; bi < desc_batches.size(); ++bi) {
+      const auto& b = desc_batches[bi];
+      // Convert this batch's FP32 descriptors -> FP16 outside `impl->mtx`.
+      lock.unlock();
+      batch_half_descs.assign(static_cast<size_t>(b.total_descs) * static_cast<size_t>(desc_dim), 0u);
       for (size_t i = 0; i < b.kf_ids.size(); ++i) {
         const int kf = b.kf_ids[i];
         const int cnt = kf_desc_counts[kf];
         if (cnt <= 0) continue;
         const size_t src_floats = static_cast<size_t>(kf_desc_offsets[kf]) * static_cast<size_t>(desc_dim);
         const size_t dst_halves = static_cast<size_t>(b.kf_local_offsets[i]) * static_cast<size_t>(desc_dim);
-        convertFloatToHalfArray(all_descs + src_floats, dst_half + dst_halves,
+        convertFloatToHalfArray(all_descs + src_floats, batch_half_descs.data() + dst_halves,
                                 static_cast<size_t>(cnt) * static_cast<size_t>(desc_dim));
       }
-      impl->flushBuf(impl->buf_descs);
-
       batch_pinfos.resize(b.pairs.size());
       batch_orig_idx.resize(b.pairs.size());
       for (size_t i = 0; i < b.pairs.size(); ++i) {
         batch_pinfos[i] = {b.pairs[i].offA, b.pairs[i].cntA, b.pairs[i].offB, b.pairs[i].cntB};
         batch_orig_idx[i] = b.pairs[i].orig_pair_idx;
       }
-      if (!dispatchPairsSlice(batch_pinfos.data(), batch_orig_idx.data(), batch_pinfos.size())) {
+      for (int spin = 0; spin < 16 && impl->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+      }
+      lock.lock();
+      if (!(*ready_flag)) return false;
+
+      const size_t b_bytes = batch_half_descs.size() * sizeof(uint16_t);
+      if (!ensureAndBindMnnBuffers(initial_chunk_cap, batch_half_descs.data(), b_bytes)) {
+        trimBuffers();
+        return false;
+      }
+      if (!dispatchPairsSlice(batch_pinfos.data(), batch_orig_idx.data(), batch_pinfos.size(),
+                              batch_half_descs.data(), b_bytes)) {
         trimBuffers();
         return false;
       }
@@ -3213,14 +4204,17 @@ bool VkComputeHub::matchMnn64Batch(
     float max_ratio,
     int max_matches_per_pair,
     std::vector<std::vector<int>>& out_pair_matches) {
-  std::lock_guard<std::timed_mutex> lock(impl_->mtx);
+  for (int spin = 0; spin < 16 && impl_->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
+    std::this_thread::sleep_for(std::chrono::microseconds(250));
+  }
+  std::unique_lock<std::timed_mutex> lock(impl_->mtx);
   impl_->ensureInitializedLocked();
   if (!impl_->mnn64_ready) {
     VKHUB_LOGE("matchMnn64Batch FAILED: Vulkan mnn64 pipeline not ready");
     return false;
   }
   return matchMnnBatchCommon(
-      impl_, kDescDim, impl_->mnn_pipe, impl_->mnn_pl, impl_->mnn_ds,
+      impl_, lock, &impl_->mnn64_ready, kDescDim, impl_->mnn_pipe, impl_->mnn_pl, impl_->mnn_ds,
       all_descs, total_descs, kf_desc_offsets, kf_desc_counts,
       pairs, min_dot, max_ratio, max_matches_per_pair, out_pair_matches);
 }
@@ -3235,14 +4229,17 @@ bool VkComputeHub::matchMnn128Batch(
     float max_ratio,
     int max_matches_per_pair,
     std::vector<std::vector<int>>& out_pair_matches) {
-  std::lock_guard<std::timed_mutex> lock(impl_->mtx);
+  for (int spin = 0; spin < 16 && impl_->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
+    std::this_thread::sleep_for(std::chrono::microseconds(250));
+  }
+  std::unique_lock<std::timed_mutex> lock(impl_->mtx);
   impl_->ensureInitializedLocked();
   if (!impl_->mnn128_ready) {
     VKHUB_LOGE("matchMnn128Batch FAILED: Vulkan mnn128 pipeline not ready");
     return false;
   }
   return matchMnnBatchCommon(
-      impl_, 128, impl_->mnn128_pipe, impl_->mnn128_pl, impl_->mnn128_ds,
+      impl_, lock, &impl_->mnn128_ready, 128, impl_->mnn128_pipe, impl_->mnn128_pl, impl_->mnn128_ds,
       all_descs, total_descs, kf_desc_offsets, kf_desc_counts,
       pairs, min_dot, max_ratio, max_matches_per_pair, out_pair_matches);
 }

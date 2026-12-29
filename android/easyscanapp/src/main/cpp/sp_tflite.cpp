@@ -447,6 +447,115 @@ bool fillGrayInputCrop(
         }
       }
     }
+  } else if (cf >= 0.9999f && srcW * 2 == W * 3 && srcH * 2 == H * 3) {
+    // Exact zero-phase 1.5x INTER_AREA box downsample for 960x720 -> 640x480 Live VIO.
+    // Every 3x3 source block maps to 2x2 output pixels with exact weights (171, 85) / 256
+    // (bit-for-bit identical to `buildAreaSpans(640, 960, 0, 1.5f)`) and fuses exact
+    // `sum`/`sumSq` in one ARM64 NEON pass (~0.12 ms vs ~1.0 ms scalar AreaSpan + norm pass).
+    uint8_t* c640 = crop640Scratch.data();
+    for (int dy = 0; dy < H; dy += 2) {
+      const int sy = (dy >> 1) * 3;
+      const uint8_t* r0 = src + static_cast<size_t>(sy) * srcStride;
+      const uint8_t* r1 = r0 + srcStride;
+      const uint8_t* r2 = r1 + srcStride;
+      uint8_t* dRow0 = c640 + static_cast<size_t>(dy) * W;
+      uint8_t* dRow1 = dRow0 + W;
+      int dx = 0;
+#if defined(__aarch64__)
+      const uint8x8_t w171 = vdup_n_u8(171);
+      const uint8x8_t w85  = vdup_n_u8(85);
+      uint16x8_t rowSum = vdupq_n_u16(0);
+      uint32x4_t rowSq0 = vdupq_n_u32(0);
+      uint32x4_t rowSq1 = vdupq_n_u32(0);
+      auto horiz16 = [&](const uint8_t* rp,
+                         uint16x8_t& evLo, uint16x8_t& odLo,
+                         uint16x8_t& evHi, uint16x8_t& odHi) {
+        const uint8x16x3_t t = vld3q_u8(rp);
+        const uint8x8_t p0Lo = vget_low_u8(t.val[0]);
+        const uint8x8_t p1Lo = vget_low_u8(t.val[1]);
+        const uint8x8_t p2Lo = vget_low_u8(t.val[2]);
+        const uint8x8_t p0Hi = vget_high_u8(t.val[0]);
+        const uint8x8_t p1Hi = vget_high_u8(t.val[1]);
+        const uint8x8_t p2Hi = vget_high_u8(t.val[2]);
+        const uint16x8_t m1Lo = vmull_u8(p1Lo, w85);
+        evLo = vmlal_u8(m1Lo, p0Lo, w171);
+        odLo = vmlal_u8(m1Lo, p2Lo, w171);
+        const uint16x8_t m1Hi = vmull_u8(p1Hi, w85);
+        evHi = vmlal_u8(m1Hi, p0Hi, w171);
+        odHi = vmlal_u8(m1Hi, p2Hi, w171);
+      };
+      auto vertMix = [](uint16x8_t a, uint16x8_t b, uint16_t wa, uint16_t wb) -> uint8x8_t {
+        uint32x4_t lo = vmull_n_u16(vget_low_u16(a), wa);
+        lo = vmlal_n_u16(lo, vget_low_u16(b), wb);
+        uint32x4_t hi = vmull_high_n_u16(a, wa);
+        hi = vmlal_high_n_u16(hi, b, wb);
+        const uint16x8_t q16 = vcombine_u16(vrshrn_n_u32(lo, 16), vrshrn_n_u32(hi, 16));
+        return vmovn_u16(q16);
+      };
+      for (; dx + 32 <= W; dx += 32) {
+        const int sx = (dx >> 1) * 3;
+        uint16x8_t h0EvLo, h0OdLo, h0EvHi, h0OdHi;
+        uint16x8_t h1EvLo, h1OdLo, h1EvHi, h1OdHi;
+        uint16x8_t h2EvLo, h2OdLo, h2EvHi, h2OdHi;
+        horiz16(r0 + sx, h0EvLo, h0OdLo, h0EvHi, h0OdHi);
+        horiz16(r1 + sx, h1EvLo, h1OdLo, h1EvHi, h1OdHi);
+        horiz16(r2 + sx, h2EvLo, h2OdLo, h2EvHi, h2OdHi);
+
+        const uint8x16_t ev0 = vcombine_u8(vertMix(h0EvLo, h1EvLo, 171, 85),
+                                           vertMix(h0EvHi, h1EvHi, 171, 85));
+        const uint8x16_t od0 = vcombine_u8(vertMix(h0OdLo, h1OdLo, 171, 85),
+                                           vertMix(h0OdHi, h1OdHi, 171, 85));
+        vst1q_u8(dRow0 + dx,      vzip1q_u8(ev0, od0));
+        vst1q_u8(dRow0 + dx + 16, vzip2q_u8(ev0, od0));
+
+        const uint8x16_t ev1 = vcombine_u8(vertMix(h1EvLo, h2EvLo, 85, 171),
+                                           vertMix(h1EvHi, h2EvHi, 85, 171));
+        const uint8x16_t od1 = vcombine_u8(vertMix(h1OdLo, h2OdLo, 85, 171),
+                                           vertMix(h1OdHi, h2OdHi, 85, 171));
+        vst1q_u8(dRow1 + dx,      vzip1q_u8(ev1, od1));
+        vst1q_u8(dRow1 + dx + 16, vzip2q_u8(ev1, od1));
+
+        // Exact sum & sumSq directly from (ev0, od0, ev1, od1) — permutation-invariant!
+        rowSum = vpadalq_u8(rowSum, ev0);
+        rowSum = vpadalq_u8(rowSum, od0);
+        rowSum = vpadalq_u8(rowSum, ev1);
+        rowSum = vpadalq_u8(rowSum, od1);
+        rowSq0 = vpadalq_u16(rowSq0, vmull_u8(vget_low_u8(ev0), vget_low_u8(ev0)));
+        rowSq1 = vpadalq_u16(rowSq1, vmull_high_u8(ev0, ev0));
+        rowSq0 = vpadalq_u16(rowSq0, vmull_u8(vget_low_u8(od0), vget_low_u8(od0)));
+        rowSq1 = vpadalq_u16(rowSq1, vmull_high_u8(od0, od0));
+        rowSq0 = vpadalq_u16(rowSq0, vmull_u8(vget_low_u8(ev1), vget_low_u8(ev1)));
+        rowSq1 = vpadalq_u16(rowSq1, vmull_high_u8(ev1, ev1));
+        rowSq0 = vpadalq_u16(rowSq0, vmull_u8(vget_low_u8(od1), vget_low_u8(od1)));
+        rowSq1 = vpadalq_u16(rowSq1, vmull_high_u8(od1, od1));
+      }
+      fusedSum += vaddlvq_u16(rowSum);
+      fusedSumSq += vaddlvq_u32(rowSq0) + vaddlvq_u32(rowSq1);
+      haveFusedSums = true;
+#endif
+      for (; dx < W; dx += 2) {
+        const int sx = (dx >> 1) * 3;
+        const int h00 = 171 * r0[sx] + 85 * r0[sx + 1];
+        const int h01 =  85 * r0[sx + 1] + 171 * r0[sx + 2];
+        const int h10 = 171 * r1[sx] + 85 * r1[sx + 1];
+        const int h11 =  85 * r1[sx + 1] + 171 * r1[sx + 2];
+        const int h20 = 171 * r2[sx] + 85 * r2[sx + 1];
+        const int h21 =  85 * r2[sx + 1] + 171 * r2[sx + 2];
+        const uint8_t v00 = static_cast<uint8_t>((171 * h00 + 85 * h10 + 32768) >> 16);
+        const uint8_t v01 = static_cast<uint8_t>((171 * h01 + 85 * h11 + 32768) >> 16);
+        const uint8_t v10 = static_cast<uint8_t>((85 * h10 + 171 * h20 + 32768) >> 16);
+        const uint8_t v11 = static_cast<uint8_t>((85 * h11 + 171 * h21 + 32768) >> 16);
+        dRow0[dx]     = v00;
+        dRow0[dx + 1] = v01;
+        dRow1[dx]     = v10;
+        dRow1[dx + 1] = v11;
+        if (haveFusedSums) {
+          fusedSum += (uint64_t)v00 + v01 + v10 + v11;
+          fusedSumSq += (uint64_t)v00 * v00 + (uint64_t)v01 * v01 +
+                        (uint64_t)v10 * v10 + (uint64_t)v11 * v11;
+        }
+      }
+    }
   } else {
     const float roiW = static_cast<float>(srcW) * cf;
     const float roiH = static_cast<float>(srcH) * cf;
@@ -482,31 +591,135 @@ bool fillGrayInputCrop(
         }
       }
     } else {
-      int x0Tab[W], x1Tab[W], wxTab[W];
-      for (int dx = 0; dx < W; ++dx) {
-        const float sx = std::clamp(roiX0 + (static_cast<float>(dx) + 0.5f) * fxScale - 0.5f,
-                                    0.0f, static_cast<float>(srcW - 1));
-        const int ix = static_cast<int>(sx);
-        x0Tab[dx] = ix;
-        x1Tab[dx] = std::min(srcW - 1, ix + 1);
-        wxTab[dx] = static_cast<int>((sx - static_cast<float>(ix)) * 256.0f + 0.5f);
-      }
-      for (int dy = 0; dy < H; ++dy) {
-        const float sy = std::clamp(roiY0 + (static_cast<float>(dy) + 0.5f) * fyScale - 0.5f,
-                                    0.0f, static_cast<float>(srcH - 1));
-        const int iy = static_cast<int>(sy);
-        const int iy1 = std::min(srcH - 1, iy + 1);
-        const int wy = static_cast<int>((sy - static_cast<float>(iy)) * 256.0f + 0.5f);
-        const int wy0 = 256 - wy;
-        const uint8_t* r0 = src + static_cast<size_t>(iy) * srcStride;
-        const uint8_t* r1 = src + static_cast<size_t>(iy1) * srcStride;
-        uint8_t* dRow = c640 + dy * W;
+      // Bilinear crop/resize to 640x480 (the active `crop=0.58` Live VIO hot path on 960x720 UW!).
+      // Precompute x-tables once per `(srcW, cropFrac)` and run ARM64 NEON `vqtbl2q_u8` + fused
+      // `sum`/`sumSq` (~0.15 ms vs ~0.80 ms scalar + separate norm pass), bit-for-bit identical.
+      constexpr int kChunks = W / 16;
+      struct BilinCache {
+        int srcW = -1;
+        float roiX0 = -1.0f;
+        float fxScale = -1.0f;
+        int x0Tab[W];
+        int x1Tab[W];
+        int wxTab[W];
+        bool canNeonTbl = false;
+        int chunkBase[kChunks];
+        uint8_t idx0[W];
+        uint8_t idx1[W];
+        uint16_t wx16[W];
+        uint16_t wx0_16[W];
+      };
+      thread_local BilinCache bc;
+      if (bc.srcW != srcW || bc.roiX0 != roiX0 || bc.fxScale != fxScale) {
+        bc.srcW = srcW;
+        bc.roiX0 = roiX0;
+        bc.fxScale = fxScale;
         for (int dx = 0; dx < W; ++dx) {
-          const int ix0 = x0Tab[dx], ix1 = x1Tab[dx];
-          const int wx = wxTab[dx], wx0 = 256 - wx;
-          const int top = r0[ix0] * wx0 + r0[ix1] * wx;
-          const int bot = r1[ix0] * wx0 + r1[ix1] * wx;
-          dRow[dx] = static_cast<uint8_t>((top * wy0 + bot * wy + 32768) >> 16);
+          const float sx = std::clamp(roiX0 + (static_cast<float>(dx) + 0.5f) * fxScale - 0.5f,
+                                      0.0f, static_cast<float>(srcW - 1));
+          const int ix = static_cast<int>(sx);
+          const int ix1 = std::min(srcW - 1, ix + 1);
+          const int wx = static_cast<int>((sx - static_cast<float>(ix)) * 256.0f + 0.5f);
+          bc.x0Tab[dx] = ix;
+          bc.x1Tab[dx] = ix1;
+          bc.wxTab[dx] = wx;
+          bc.wx16[dx] = static_cast<uint16_t>(wx);
+          bc.wx0_16[dx] = static_cast<uint16_t>(256 - wx);
+        }
+        bc.canNeonTbl = (srcW >= 32) && ((W & 15) == 0);
+        if (bc.canNeonTbl) {
+          for (int c = 0; c < kChunks; ++c) {
+            const int dx0 = c * 16;
+            const int base = std::max(0, std::min(bc.x0Tab[dx0], srcW - 32));
+            bc.chunkBase[c] = base;
+            for (int i = 0; i < 16; ++i) {
+              const int o0 = bc.x0Tab[dx0 + i] - base;
+              const int o1 = bc.x1Tab[dx0 + i] - base;
+              if (o0 < 0 || o0 > 31 || o1 < 0 || o1 > 31) {
+                bc.canNeonTbl = false;
+                break;
+              }
+              bc.idx0[dx0 + i] = static_cast<uint8_t>(o0);
+              bc.idx1[dx0 + i] = static_cast<uint8_t>(o1);
+            }
+            if (!bc.canNeonTbl) break;
+          }
+        }
+      }
+#if defined(__aarch64__)
+      if (bc.canNeonTbl) {
+        for (int dy = 0; dy < H; ++dy) {
+          const float sy = std::clamp(roiY0 + (static_cast<float>(dy) + 0.5f) * fyScale - 0.5f,
+                                      0.0f, static_cast<float>(srcH - 1));
+          const int iy = static_cast<int>(sy);
+          const int iy1 = std::min(srcH - 1, iy + 1);
+          const uint16_t wy = static_cast<uint16_t>(static_cast<int>((sy - static_cast<float>(iy)) * 256.0f + 0.5f));
+          const uint16_t wy0 = static_cast<uint16_t>(256u - wy);
+          const uint8_t* r0 = src + static_cast<size_t>(iy) * srcStride;
+          const uint8_t* r1 = src + static_cast<size_t>(iy1) * srcStride;
+          uint8_t* dRow = c640 + dy * W;
+          uint16x8_t rowSum = vdupq_n_u16(0);
+          uint32x4_t rowSq0 = vdupq_n_u32(0);
+          uint32x4_t rowSq1 = vdupq_n_u32(0);
+          for (int c = 0; c < kChunks; ++c) {
+            const int dx = c * 16;
+            const int base = bc.chunkBase[c];
+            const uint8x16x2_t s0 = {{ vld1q_u8(r0 + base), vld1q_u8(r0 + base + 16) }};
+            const uint8x16x2_t s1 = {{ vld1q_u8(r1 + base), vld1q_u8(r1 + base + 16) }};
+            const uint8x16_t vI0 = vld1q_u8(bc.idx0 + dx);
+            const uint8x16_t vI1 = vld1q_u8(bc.idx1 + dx);
+            const uint8x16_t p00 = vqtbl2q_u8(s0, vI0);
+            const uint8x16_t p01 = vqtbl2q_u8(s0, vI1);
+            const uint8x16_t p10 = vqtbl2q_u8(s1, vI0);
+            const uint8x16_t p11 = vqtbl2q_u8(s1, vI1);
+            const uint16x8_t wxLo  = vld1q_u16(bc.wx16 + dx);
+            const uint16x8_t wxHi  = vld1q_u16(bc.wx16 + dx + 8);
+            const uint16x8_t wx0Lo = vld1q_u16(bc.wx0_16 + dx);
+            const uint16x8_t wx0Hi = vld1q_u16(bc.wx0_16 + dx + 8);
+            const uint16x8_t topLo = vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(p00)), wx0Lo),
+                                               vmovl_u8(vget_low_u8(p01)), wxLo);
+            const uint16x8_t topHi = vmlaq_u16(vmulq_u16(vmovl_high_u8(p00), wx0Hi),
+                                               vmovl_high_u8(p01), wxHi);
+            const uint16x8_t botLo = vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(p10)), wx0Lo),
+                                               vmovl_u8(vget_low_u8(p11)), wxLo);
+            const uint16x8_t botHi = vmlaq_u16(vmulq_u16(vmovl_high_u8(p10), wx0Hi),
+                                               vmovl_high_u8(p11), wxHi);
+            uint32x4_t a0 = vmlal_n_u16(vmull_n_u16(vget_low_u16(topLo), wy0), vget_low_u16(botLo), wy);
+            uint32x4_t a1 = vmlal_high_n_u16(vmull_high_n_u16(topLo, wy0), botLo, wy);
+            uint32x4_t a2 = vmlal_n_u16(vmull_n_u16(vget_low_u16(topHi), wy0), vget_low_u16(botHi), wy);
+            uint32x4_t a3 = vmlal_high_n_u16(vmull_high_n_u16(topHi, wy0), botHi, wy);
+            const uint8x8_t qLo = vmovn_u16(vcombine_u16(vrshrn_n_u32(a0, 16), vrshrn_n_u32(a1, 16)));
+            const uint8x8_t qHi = vmovn_u16(vcombine_u16(vrshrn_n_u32(a2, 16), vrshrn_n_u32(a3, 16)));
+            const uint8x16_t packed = vcombine_u8(qLo, qHi);
+            vst1q_u8(dRow + dx, packed);
+            rowSum = vpadalq_u8(rowSum, packed);
+            rowSq0 = vpadalq_u16(rowSq0, vmull_u8(qLo, qLo));
+            rowSq1 = vpadalq_u16(rowSq1, vmull_u8(qHi, qHi));
+          }
+          fusedSum += vaddlvq_u16(rowSum);
+          fusedSumSq += vaddlvq_u32(rowSq0) + vaddlvq_u32(rowSq1);
+        }
+        haveFusedSums = true;
+      } else
+#endif
+      {
+        for (int dy = 0; dy < H; ++dy) {
+          const float sy = std::clamp(roiY0 + (static_cast<float>(dy) + 0.5f) * fyScale - 0.5f,
+                                      0.0f, static_cast<float>(srcH - 1));
+          const int iy = static_cast<int>(sy);
+          const int iy1 = std::min(srcH - 1, iy + 1);
+          const int wy = static_cast<int>((sy - static_cast<float>(iy)) * 256.0f + 0.5f);
+          const int wy0 = 256 - wy;
+          const uint8_t* r0 = src + static_cast<size_t>(iy) * srcStride;
+          const uint8_t* r1 = src + static_cast<size_t>(iy1) * srcStride;
+          uint8_t* dRow = c640 + dy * W;
+          for (int dx = 0; dx < W; ++dx) {
+            const int ix0 = bc.x0Tab[dx], ix1 = bc.x1Tab[dx];
+            const int wx = bc.wxTab[dx], wx0 = 256 - wx;
+            const int top = r0[ix0] * wx0 + r0[ix1] * wx;
+            const int bot = r1[ix0] * wx0 + r1[ix1] * wx;
+            dRow[dx] = static_cast<uint8_t>((top * wy0 + bot * wy + 32768) >> 16);
+          }
         }
       }
     }
@@ -1599,162 +1812,6 @@ bool runUnifiedRaCo(
   }
   return true;
 }
-
-// Classic Jacobi eigen decomposition of a symmetric n x n matrix (row-major).
-void jacobi(int n, double* A, double* evals, double* evecs) {
-  for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) evecs[i * n + j] = (i == j) ? 1.0 : 0.0;
-  for (int sweep = 0; sweep < 60; sweep++) {
-    double off = 0;
-    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) off += A[i * n + j] * A[i * n + j];
-    if (off < 1e-18) break;
-    for (int p = 0; p < n; p++) for (int q = p + 1; q < n; q++) {
-      double apq = A[p * n + q];
-      if (fabs(apq) < 1e-15) continue;
-      double app = A[p * n + p], aqq = A[q * n + q];
-      double theta = 0.5 * (aqq - app) / apq;
-      double t = (theta >= 0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(1 + theta * theta));
-      double c = 1 / sqrt(1 + t * t), s = t * c;
-      for (int k = 0; k < n; k++) {
-        double akp = A[k * n + p], akq = A[k * n + q];
-        A[k * n + p] = c * akp - s * akq; A[k * n + q] = s * akp + c * akq;
-      }
-      for (int k = 0; k < n; k++) {
-        double apk = A[p * n + k], aqk = A[q * n + k];
-        A[p * n + k] = c * apk - s * aqk; A[q * n + k] = s * apk + c * aqk;
-      }
-      for (int k = 0; k < n; k++) {
-        double vkp = evecs[k * n + p], vkq = evecs[k * n + q];
-        evecs[k * n + p] = c * vkp - s * vkq; evecs[k * n + q] = s * vkp + c * vkq;
-      }
-    }
-  }
-  for (int i = 0; i < n; i++) evals[i] = A[i * n + i];
-}
-
-void svd3(const double* M, double* U, double* s, double* V) {
-  double A[9], ATA[9], ev[3], evec[9];
-  for (int i = 0; i < 9; i++) A[i] = M[i];
-  for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
-    double sum = 0; for (int k = 0; k < 3; k++) sum += A[k * 3 + i] * A[k * 3 + j];
-    ATA[i * 3 + j] = sum;
-  }
-  jacobi(3, ATA, ev, evec);
-  int idx[3] = {0, 1, 2};
-  for (int a = 0; a < 2; a++) for (int b = 0; b < 2 - a; b++)
-    if (ev[idx[b]] < ev[idx[b + 1]]) { int t = idx[b]; idx[b] = idx[b + 1]; idx[b + 1] = t; }
-  for (int c = 0; c < 3; c++) s[c] = sqrt(std::max(0.0, ev[idx[c]]));
-  for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) V[r * 3 + c] = evec[r * 3 + idx[c]];
-  for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) {
-    double sum = 0;
-    for (int k = 0; k < 3; k++) sum += A[r * 3 + k] * V[k * 3 + c];
-    U[r * 3 + c] = s[c] > 1e-12 ? sum / s[c] : 0.0;
-  }
-  if (s[2] < 1e-12) {
-    U[0 * 3 + 2] = U[1 * 3 + 0] * U[2 * 3 + 1] - U[2 * 3 + 0] * U[1 * 3 + 1];
-    U[1 * 3 + 2] = U[2 * 3 + 0] * U[0 * 3 + 1] - U[0 * 3 + 0] * U[2 * 3 + 1];
-    U[2 * 3 + 2] = U[0 * 3 + 0] * U[1 * 3 + 1] - U[1 * 3 + 0] * U[0 * 3 + 1];
-  }
-}
-
-bool essential8(const std::vector<double>& a, const std::vector<double>& b, double* E) {
-  double AtA[81] = {0}, ev[9], evec[81];
-  for (size_t i = 0; i < a.size(); i += 2) {
-    double x1 = a[i], y1 = a[i + 1], x2 = b[i], y2 = b[i + 1];
-    double row[9] = {x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, 1.0};
-    for (int r = 0; r < 9; r++) for (int c = 0; c < 9; c++) AtA[r * 9 + c] += row[r] * row[c];
-  }
-  jacobi(9, AtA, ev, evec);
-  int best = 0; for (int i = 1; i < 9; i++) if (ev[i] < ev[best]) best = i;
-  for (int i = 0; i < 9; i++) E[i] = evec[i * 9 + best];
-  return true;
-}
-
-bool decomposeE(const double* E, double* R1out, double* R2out, double* tout) {
-  double U[9], s[3], V[9];
-  svd3(E, U, s, V);
-  double Wm[9] = {0, -1, 0, 1, 0, 0, 0, 0, 1};
-  for (int c = 0; c < 3; c++) tout[c] = U[c * 3 + 2];
-  double R1[9], R2[9];
-  auto mul = [](const double* A, const double* B, double* C) {
-    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
-      double sum = 0; for (int k = 0; k < 3; k++) sum += A[i * 3 + k] * B[k * 3 + j];
-      C[i * 3 + j] = sum;
-    }
-  };
-  double Vt[9]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Vt[i * 3 + j] = V[j * 3 + i];
-  double UW[9], UWT[9];
-  mul(U, Wm, UW);
-  double WT[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1};
-  mul(U, WT, UWT);
-  mul(UW, Vt, R1);
-  mul(UWT, Vt, R2);
-  auto det3 = [](const double* M) {
-    return M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
-  };
-  if (det3(R1) < 0) for (int i = 0; i < 9; i++) R1[i] = -R1[i];
-  if (det3(R2) < 0) for (int i = 0; i < 9; i++) R2[i] = -R2[i];
-  memcpy(R1out, R1, 9 * sizeof(double));
-  memcpy(R2out, R2, 9 * sizeof(double));
-  return true;
-}
-
-int frontCount(const double* R, const double* t, const std::vector<double>& a, const std::vector<double>& b,
-               const std::vector<char>& mask) {
-  int front = 0;
-  double P2[12];
-  for (int r = 0; r < 3; r++) {
-    for (int c = 0; c < 3; c++) P2[r * 4 + c] = R[r * 3 + c];
-    P2[r * 4 + 3] = t[r];
-  }
-  double P1[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
-  for (size_t i = 0; i < mask.size(); i++) {
-    if (!mask[i]) continue;
-    double u1 = a[i * 2], v1 = a[i * 2 + 1], u2 = b[i * 2], v2 = b[i * 2 + 1];
-    double ATA[16] = {0};
-    auto addRow = [&](const double* row) {
-      for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) ATA[r * 4 + c] += row[r] * row[c];
-    };
-    double r1[4], r2[4], r3[4], r4[4];
-    for (int k = 0; k < 4; k++) {
-      r1[k] = u1 * P1[8 + k] - P1[0 + k];
-      r2[k] = v1 * P1[8 + k] - P1[4 + k];
-      r3[k] = u2 * P2[8 + k] - P2[0 + k];
-      r4[k] = v2 * P2[8 + k] - P2[4 + k];
-    }
-    addRow(r1); addRow(r2); addRow(r3); addRow(r4);
-    double ev[4], evec[16];
-    jacobi(4, ATA, ev, evec);
-    int best = 0; for (int k = 1; k < 4; k++) if (ev[k] < ev[best]) best = k;
-    double X[4]; for (int k = 0; k < 4; k++) X[k] = evec[k * 4 + best];
-    if (fabs(X[3]) < 1e-12) continue;
-    double w = X[3];
-    double z1 = X[2] / w;
-    double z2 = (P2[8] * X[0] + P2[9] * X[1] + P2[10] * X[2] + P2[11] * X[3]) / w;
-    if (z1 > 0 && z2 > 0) front++;
-  }
-  return front;
-}
-
-void choosePose(const double* E, const std::vector<double>& a, const std::vector<double>& b,
-                const std::vector<char>& mask, double* R, double* t) {
-  double R1[9], R2[9], tv[3];
-  decomposeE(E, R1, R2, tv);
-  int best = -1; double bestR[9], bestT[3];
-  double cand[4][12];
-  memcpy(cand[0], R1, 9 * sizeof(double));
-  for (int i = 0; i < 3; i++) cand[0][9 + i] = tv[i];
-  memcpy(cand[1], R1, 9 * sizeof(double));
-  for (int i = 0; i < 3; i++) cand[1][9 + i] = -tv[i];
-  memcpy(cand[2], R2, 9 * sizeof(double));
-  for (int i = 0; i < 3; i++) cand[2][9 + i] = tv[i];
-  memcpy(cand[3], R2, 9 * sizeof(double));
-  for (int i = 0; i < 3; i++) cand[3][9 + i] = -tv[i];
-  for (int c = 0; c < 4; c++) {
-    int n = frontCount(cand[c], cand[c] + 9, a, b, mask);
-    if (n > best) { best = n; memcpy(bestR, cand[c], 9 * sizeof(double)); memcpy(bestT, cand[c] + 9, 3 * sizeof(double)); }
-  }
-  if (best > 0) { memcpy(R, bestR, 9 * sizeof(double)); memcpy(t, bestT, 3 * sizeof(double)); }
-}
 }  // namespace
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -1817,7 +1874,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
     qopt.model_token = token.c_str();
-    qopt.htp_options.performance_mode = kHtpBurst;
+    qopt.htp_options.performance_mode = kHtpBalanced;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpUnsignedPd;
     qopt.htp_options.useConvHmx = true;
@@ -1839,7 +1896,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
     qopt.model_token = token.c_str();
-    qopt.htp_options.performance_mode = kHtpBurst;
+    qopt.htp_options.performance_mode = kHtpBalanced;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpUnsignedPd;
     qopt.htp_options.useConvHmx = true;
@@ -1861,7 +1918,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
     qopt.model_token = token.c_str();
-    qopt.htp_options.performance_mode = kHtpBurst;
+    qopt.htp_options.performance_mode = kHtpBalanced;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpSignedPd;
     qopt.htp_options.useConvHmx = true;
@@ -1947,148 +2004,6 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     LOG("XFeat ready (backend=%s, 640x480x1 -> scores+hm+desc64)", e->backendName.c_str());
   }
   return reinterpret_cast<jlong>(e);
-}
-
-extern "C" JNIEXPORT jfloatArray JNICALL
-Java_com_rawmechatronics_easyscanner_SpTflite_run(JNIEnv* env, jclass, jlong handle, jbyteArray grayJ) {
-  { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return nullptr; }
-  auto* e = reinterpret_cast<Engine*>(handle);
-  if (!e) return nullptr;
-  std::lock_guard<std::mutex> lock(e->mtx);
-  if (!e->interp) return nullptr;
-  float* directIn = static_cast<float*>(TfLiteTensorData(e->in_img));
-  if (!fillGrayInput(env, grayJ, directIn, e->img_buf)) return nullptr;
-
-  double inferMs = 0.0;
-  std::vector<Kp> kpB;
-  std::vector<float> dB;
-  std::vector<float> cB;
-  const int cap = g_feat_cap.load(std::memory_order_relaxed);
-  const bool ok = e->isUnifiedRaCo
-      ? runUnifiedRaCo(e, cap, kpB, dB, cB, &inferMs, directIn != nullptr, 1.0f)
-      : runXFeat(e, cap, kpB, dB, &inferMs, directIn != nullptr, 1.0f);
-  if (!ok) return nullptr;
-
-  if (!e->have_prev) {
-    e->prev_kp = kpB;
-    e->prev_desc = dB;
-    e->have_prev = true;
-  }
-  const auto& kpA = e->prev_kp;
-  const auto& dA = e->prev_desc;
-
-  auto m0 = std::chrono::steady_clock::now();
-  struct Match { int a, b; float sim; };
-  std::vector<Match> matches;
-  std::vector<int> aBest(kpA.size(), -1);
-  std::vector<float> aBestSim(kpA.size(), -2.f);
-  for (size_t bi = 0; bi < kpB.size(); bi++) {
-    float best = -2.f, second = -2.f; int bestA = -1;
-    const float* bp = dB.data() + bi * DESC_DIM;
-    for (size_t ai = 0; ai < kpA.size(); ai++) {
-      float sim = 0.f;
-      const float* ap = dA.data() + ai * DESC_DIM;
-      for (int c = 0; c < DESC_DIM; c++) sim += bp[c] * ap[c];
-      if (sim > best) { second = best; best = sim; bestA = (int)ai; }
-      else if (sim > second) second = sim;
-    }
-    if (bestA >= 0 && best > 0.72f && (1.f - best) < 0.80f * (1.f - second)) {
-      matches.push_back({bestA, (int)bi, best});
-      if (best > aBestSim[bestA]) { aBestSim[bestA] = best; aBest[bestA] = (int)bi; }
-    }
-  }
-  std::vector<Match> mutual;
-  for (auto& m : matches) if (aBest[m.a] == m.b) mutual.push_back(m);
-  std::sort(mutual.begin(), mutual.end(), [](const Match& x, const Match& y) { return x.sim > y.sim; });
-  if ((int)mutual.size() > cap) mutual.resize(cap);
-
-  std::vector<double> na, nb;
-  for (auto& m : mutual) {
-    na.push_back((kpA[m.a].x - e->cx) / e->fx); na.push_back((kpA[m.a].y - e->cy) / e->fy);
-    nb.push_back((kpB[m.b].x - e->cx) / e->fx); nb.push_back((kpB[m.b].y - e->cy) / e->fy);
-  }
-
-  int inliers = 0; double rotDeg = 0; std::vector<char> bestMask(mutual.size(), 0);
-  if (mutual.size() >= 8) {
-    const double thresh = 0.01;
-    std::mt19937 rng(12345);
-    for (int iter = 0; iter < 300; iter++) {
-      int idx[8];
-      bool ok = true;
-      for (int i = 0; i < 8; i++) {
-        idx[i] = (int)(rng() % mutual.size());
-        for (int j = 0; j < i; j++) if (idx[j] == idx[i]) { ok = false; break; }
-        if (!ok) break;
-      }
-      if (!ok) continue;
-      std::vector<double> sa, sb;
-      for (int i = 0; i < 8; i++) {
-        sa.push_back(na[idx[i] * 2]); sa.push_back(na[idx[i] * 2 + 1]);
-        sb.push_back(nb[idx[i] * 2]); sb.push_back(nb[idx[i] * 2 + 1]);
-      }
-      double E[9];
-      essential8(sa, sb, E);
-      int cnt = 0; std::vector<char> mask(mutual.size(), 0);
-      for (size_t i = 0; i < mutual.size(); i++) {
-        double x1 = na[i * 2], y1 = na[i * 2 + 1], x2 = nb[i * 2], y2 = nb[i * 2 + 1];
-        double Ex = E[0] * x1 + E[1] * y1 + E[2];
-        double Ey = E[3] * x1 + E[4] * y1 + E[5];
-        double Ez = E[6] * x1 + E[7] * y1 + E[8];
-        double Etx = E[0] * x2 + E[3] * y2 + E[6];
-        double Ety = E[1] * x2 + E[4] * y2 + E[7];
-        double err = x2 * Ex + y2 * Ey + Ez;
-        double den = Ex * Ex + Ey * Ey + Etx * Etx + Ety * Ety;
-        if (den < 1e-18) continue;
-        if ((err * err) / den < thresh * thresh) { cnt++; mask[i] = 1; }
-      }
-      if (cnt > inliers) { inliers = cnt; bestMask = mask; }
-    }
-    if (inliers >= 8) {
-      std::vector<double> sa, sb;
-      for (size_t i = 0; i < mutual.size(); i++) if (bestMask[i]) {
-        sa.push_back(na[i * 2]); sa.push_back(na[i * 2 + 1]);
-        sb.push_back(nb[i * 2]); sb.push_back(nb[i * 2 + 1]);
-      }
-      double E[9]; essential8(sa, sb, E);
-      double R[9], t[3];
-      std::vector<char> all(sa.size() / 2, 1);
-      choosePose(E, sa, sb, all, R, t);
-      double tr = R[0] + R[4] + R[8];
-      rotDeg = std::acos(std::min(1.0, std::max(-1.0, (tr - 1) / 2))) * 180.0 / M_PI;
-    }
-  }
-  auto m1 = std::chrono::steady_clock::now();
-  double matchMs = std::chrono::duration<double, std::milli>(m1 - m0).count();
-
-  int shownMatches = 0;
-  for (size_t i = 0; i < mutual.size(); i++) if (bestMask[i]) shownMatches++;
-  if (shownMatches > 200) shownMatches = 200;
-  std::vector<float> out;
-  out.reserve(7 + kpB.size() * 3 + shownMatches * 4);
-  out.push_back((float)inferMs);
-  out.push_back((float)matchMs);
-  out.push_back((float)kpB.size());
-  out.push_back((float)mutual.size());
-  out.push_back((float)inliers);
-  out.push_back((float)rotDeg);
-  out.push_back((float)shownMatches);
-  for (auto& k : kpB) { out.push_back(k.x); out.push_back(k.y); out.push_back(k.s); }
-  int added = 0;
-  for (size_t i = 0; i < mutual.size() && added < shownMatches; i++) {
-    if (!bestMask[i]) continue;
-    auto& m = mutual[i];
-    out.push_back(kpB[m.b].x); out.push_back(kpB[m.b].y);
-    out.push_back(kpA[m.a].x); out.push_back(kpA[m.a].y);
-    added++;
-  }
-
-  e->prev_kp = std::move(kpB);
-  e->prev_desc = std::move(dB);
-
-  jfloatArray arr = env->NewFloatArray((jsize)out.size());
-  if (!arr) return nullptr;
-  env->SetFloatArrayRegion(arr, 0, (jsize)out.size(), out.data());
-  return arr;
 }
 
 extern "C" void sp_set_user_track_roi(
@@ -2446,7 +2361,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_initDescOnly(
       qopt.skel_library_dir = skelDir.c_str();
       qopt.cache_dir = cacheDir.c_str();
       qopt.model_token = token.c_str();
-      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.performance_mode = kHtpBalanced;
       qopt.htp_options.precision = kHtpQuantized;
       qopt.htp_options.pd_session = kHtpUnsignedPd;
       qopt.htp_options.useConvHmx = true;
@@ -2467,7 +2382,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_initDescOnly(
       qopt.skel_library_dir = skelDir.c_str();
       qopt.cache_dir = cacheDir.c_str();
       qopt.model_token = token.c_str();
-      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.performance_mode = kHtpBalanced;
       qopt.htp_options.precision = kHtpQuantized;
       qopt.htp_options.pd_session = kHtpUnsignedPd;
       qopt.htp_options.useConvHmx = true;
@@ -2488,7 +2403,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_initDescOnly(
       qopt.skel_library_dir = skelDir.c_str();
       qopt.cache_dir = cacheDir.c_str();
       qopt.model_token = token.c_str();
-      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.performance_mode = kHtpBalanced;
       qopt.htp_options.precision = kHtpQuantized;
       qopt.htp_options.pd_session = kHtpSignedPd;
       qopt.htp_options.useConvHmx = true;

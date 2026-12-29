@@ -1551,7 +1551,9 @@ public:
       res.accepted = true;
       res.reject_reason = "ok";
       if (used_joint_plane &&
-          (chosen.plane_tilt_deg >= 0.015 || std::fabs(chosen.plane_d_delta_mm) >= 0.03)) {
+          (chosen.plane_tilt_deg >= 1e-4 || std::fabs(chosen.plane_d_delta_mm) >= 1e-3)) {
+        // Always propagate the exact plane that `chosen`'s poses were jointly solved against
+        // (never silently discard a small plane shift while applying poses optimized for it!).
         res.plane_refined = true;
         res.refined_plane_4[0] = chosen.plane_n.x();
         res.refined_plane_4[1] = chosen.plane_n.y();
@@ -2487,10 +2489,10 @@ private:
         sout.ba_pairs = std::max(sout.ba_pairs, static_cast<int>(ba_links.size()));
       }
 
-      // Scale physical laser plane prior with effective pair redundancy so the weak
+      // Scale physical laser plane prior with effective pair redundancy (~pairs/150) so the weak
       // (yaw <-> baseline) collinear nullspace at constant standoff stays damped while
       // strong cross-sweep depth discrepancies still solve cleanly.
-      const double pl_prior_mult = joint_plane ? std::max(1.0, double(pairs.size()) * 0.25) : 0.0;
+      const double pl_prior_mult = joint_plane ? std::max(1.0, double(pairs.size()) / 150.0) : 0.0;
       const double w_pl_ang = inv_pl_ang2 * pl_prior_mult;
       const double w_pl_d = inv_pl_d2 * pl_prior_mult;
 

@@ -53,17 +53,26 @@ layout(push_constant) uniform Push {
 
 layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint8_t y_u8[]; };
 layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
 layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint16_t resp_u16[]; };
 layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 6) readonly buffer ColStatsBuf { uint col_stats[]; };
 layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
+layout(std430, set = 0, binding = 10) writeonly buffer ColSatBuf { uint col_sat_u32[]; };
 
 uint load_y_full(uint yy, uint x) {
     return uint(y_u8[(yy - pc.y0) * (pc.y_stride_u32 << 2) + x]);
 }
 
 uint load_resp_base(uint yy, uint x) {
-    return uint(resp_u16[(yy - pc.y0) * (pc.resp_stride_u32 << 1) + x]);
+    uint ry = yy - pc.y0;
+    if ((pc.uv_swap & 4u) == 0u) {
+        uvec2 sp = roi_spans[ry];
+        if (x < sp.x || x >= min(sp.y, pc.w)) {
+            return 0u;
+        }
+    }
+    return uint(resp_u16[ry * (pc.resp_stride_u32 << 1) + x]);
 }
 
 uvec2 load_uv(uint rcy, uint cx) {
@@ -155,6 +164,12 @@ void scan_sat_window(
             if (rv >= 17920u || load_y_full(yy, x) < 245u) {
                 if (has_halo && yy > last_halo + 1u && (yy - last_halo) <= (max_core + 1u)) {
                     for (uint fy = last_halo + 1u; fy < yy; ++fy) {
+                        if ((pc.uv_swap & 4u) == 0u) {
+                            uvec2 fsp = roi_spans[fy - pc.y0];
+                            if (x < fsp.x || x >= min(fsp.y, pc.w)) {
+                                continue;
+                            }
+                        }
                         uint yv = load_y_full(fy, x);
                         if (yv < 215u) {
                             continue;
@@ -167,9 +182,9 @@ void scan_sat_window(
                         if (dom_at_full(fy, x, yv) >= 240) {
                             uint slot = atomicAdd(peaks_u32[pc.col_sat_off_u32], 1u);
                             if (slot < pc.col_sat_cap) {
-                                uint off = pc.col_sat_off_u32 + 1u + slot * 2u;
-                                peaks_u32[off + 0u] = (fy << 16) | (x & 0xFFFFu);
-                                peaks_u32[off + 1u] = (cur_r << 16) | (yv_q8 & 0xFFFFu);
+                                uint off = slot * 2u;
+                                col_sat_u32[off + 0u] = (fy << 16) | (x & 0xFFFFu);
+                                col_sat_u32[off + 1u] = (cur_r << 16) | (yv_q8 & 0xFFFFu);
                             }
                             col_ylo = min(col_ylo, fy);
                             col_yhi = max(col_yhi, fy + 1u);

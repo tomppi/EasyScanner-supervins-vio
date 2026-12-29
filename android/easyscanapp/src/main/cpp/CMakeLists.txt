@@ -4,7 +4,7 @@ project(sptflite C CXX)
 set(TFLITE_LIB ${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/arm64-v8a/libtensorflowlite_jni.so)
 set(QNN_DELEGATE_LIB ${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/arm64-v8a/libQnnTFLiteDelegate.so)
 
-add_library(sptflite SHARED sp_tflite.cpp npu_matmul.cpp)
+add_library(sptflite SHARED sp_tflite.cpp)
 target_include_directories(sptflite PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite)
 target_compile_definitions(sptflite PRIVATE NDEBUG)
 target_compile_options(sptflite PRIVATE -O3 -ffast-math -std=c++17)
@@ -139,6 +139,7 @@ embed_vk_compute_shader(zncc_batch ZNCC_BATCH_SPV_HDR)
 embed_vk_compute_shader(bilat_q8 BILAT_Q8_SPV_HDR)
 embed_vk_compute_shader(stereo_rect_pyr STEREO_RECT_PYR_SPV_HDR)
 embed_vk_compute_shader(pyr_down PYR_DOWN_SPV_HDR)
+embed_vk_compute_shader(pyr_lk PYR_LK_SPV_HDR)
 embed_vk_compute_shader(uw_plane_gate UW_PLANE_GATE_SPV_HDR)
 embed_vk_compute_shader(laser_ridge_filter LASER_RIDGE_FILTER_SPV_HDR)
 embed_vk_compute_shader(voxel_normals VOXEL_NORMALS_SPV_HDR)
@@ -150,6 +151,7 @@ add_custom_target(vk_compute_shaders DEPENDS
   "${BILAT_Q8_SPV_HDR}"
   "${STEREO_RECT_PYR_SPV_HDR}"
   "${PYR_DOWN_SPV_HDR}"
+  "${PYR_LK_SPV_HDR}"
   "${UW_PLANE_GATE_SPV_HDR}"
   "${LASER_RIDGE_FILTER_SPV_HDR}"
   "${VOXEL_NORMALS_SPV_HDR}"

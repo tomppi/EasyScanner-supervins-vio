@@ -61,6 +61,14 @@ class LiveMeshView @JvmOverloads constructor(
             requestRender()
         }
 
+    @Volatile var cloudPointSizePx: Float = 4.0f
+        set(value) {
+            val clamped = value.coerceIn(1.5f, 14f)
+            field = clamped
+            queueEvent { renderer.cloudPointSizePx = clamped }
+            requestRender()
+        }
+
     init {
         setEGLContextClientVersion(3)
         setEGLConfigChooser(8, 8, 8, 8, 16, 0)
@@ -74,6 +82,17 @@ class LiveMeshView @JvmOverloads constructor(
     fun updateMesh(mesh: AdaptiveDepthMesh.MeshData, refPose: RigidPose, reframe: Boolean = false) {
         queueEvent {
             renderer.uploadMesh(mesh, refPose, reframe)
+            requestRender()
+        }
+    }
+
+    /**
+     * Uploads a colored 3D point cloud into OpenGL ES 3.0 GPU VBO memory in 64 KB chunks while
+     * keeping the user's orbit camera locked when `reframe = false`.
+     */
+    fun updatePointCloud(cloud: PlyMeshLoader.PointCloudData, refPose: RigidPose, reframe: Boolean = false) {
+        queueEvent {
+            renderer.uploadPointCloud(cloud, refPose, reframe)
             requestRender()
         }
     }
@@ -220,22 +239,33 @@ class LiveMeshView @JvmOverloads constructor(
             val reframe: Boolean,
         )
 
+        private class PendingCloudUpload(
+            val cloud: PlyMeshLoader.PointCloudData,
+            val refPose: RigidPose,
+            val reframe: Boolean,
+        )
+
         private var surfaceReady = false
         private var pendingNativeUpload: PendingNativeUpload? = null
         private var pendingMeshUpload: PendingMeshUpload? = null
+        private var pendingCloudUpload: PendingCloudUpload? = null
 
         private var meshProgram = 0
         private var laserProgram = 0
+        private var cloudProgram = 0
         private var meshVbo = 0
         private var meshIbo = 0
         private var laserVbo = 0
+        private var cloudVbo = 0
         private var indexCount = 0
         private var laserCount = 0
+        private var cloudCount = 0
         private var viewW = 1
         private var viewH = 1
 
         var arMode = false
         var shadeMode = 0
+        var cloudPointSizePx = 4.0f
 
         // Orbit camera anchored around the mesh centroid, oriented along the reference camera frame.
         private var hasMesh = false
@@ -264,25 +294,31 @@ class LiveMeshView @JvmOverloads constructor(
             // Fresh EGL context creates empty 0-byte VBO/IBO objects; never draw stale counts.
             indexCount = 0
             laserCount = 0
+            cloudCount = 0
             surfaceReady = false
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
             GLES30.glEnable(GLES30.GL_BLEND)
             GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
             meshProgram = link(MESH_VS, MESH_FS)
             laserProgram = link(LASER_VS, LASER_FS)
-            val ids = IntArray(3)
-            GLES30.glGenBuffers(3, ids, 0)
-            meshVbo = ids[0]; meshIbo = ids[1]; laserVbo = ids[2]
-            surfaceReady = (meshVbo != 0 && meshIbo != 0 && laserVbo != 0)
+            cloudProgram = link(CLOUD_VS, CLOUD_FS)
+            val ids = IntArray(4)
+            GLES30.glGenBuffers(4, ids, 0)
+            meshVbo = ids[0]; meshIbo = ids[1]; laserVbo = ids[2]; cloudVbo = ids[3]
+            surfaceReady = (meshVbo != 0 && meshIbo != 0 && laserVbo != 0 && cloudVbo != 0)
             if (surfaceReady) {
                 val pn = pendingNativeUpload
                 val pm = pendingMeshUpload
+                val pc = pendingCloudUpload
                 pendingNativeUpload = null
                 pendingMeshUpload = null
+                pendingCloudUpload = null
                 if (pn != null) {
                     executeNativeTsdfUpload(pn.handle, pn.refPose, pn.reframe, pn.nativeLock, pn.isValid, pn.onUploaded)
                 } else if (pm != null) {
                     uploadMesh(pm.mesh, pm.refPose, pm.reframe)
+                } else if (pc != null) {
+                    uploadPointCloud(pc.cloud, pc.refPose, pc.reframe)
                 }
             }
         }
@@ -297,6 +333,8 @@ class LiveMeshView @JvmOverloads constructor(
         private val stageVb = ByteBuffer.allocateDirect(chunkVerts * 40).order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val chunkIndices = 16384
         private val stageIb = ByteBuffer.allocateDirect(chunkIndices * 4).order(ByteOrder.nativeOrder()).asIntBuffer()
+        private val chunkCloudPts = 2700
+        private val stageCloudVb = ByteBuffer.allocateDirect(chunkCloudPts * 24).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
         fun requestNativeTsdfUpload(
             handle: Long,
@@ -310,10 +348,13 @@ class LiveMeshView @JvmOverloads constructor(
                 val keepReframe = reframe || (pendingNativeUpload?.reframe == true) || !hasMesh
                 pendingNativeUpload = PendingNativeUpload(handle, refPose, keepReframe, nativeLock, isValid, onUploaded)
                 pendingMeshUpload = null
+                pendingCloudUpload = null
                 return
             }
             pendingNativeUpload = null
             pendingMeshUpload = null
+            pendingCloudUpload = null
+            cloudCount = 0
             executeNativeTsdfUpload(handle, refPose, reframe, nativeLock, isValid, onUploaded)
         }
 
@@ -425,11 +466,73 @@ class LiveMeshView @JvmOverloads constructor(
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
             GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
             indexCount = iCount
+            cloudCount = 0
 
             if (!hasMesh || reframe) {
                 frameFromBounds(
                     mesh.boundsMin[0], mesh.boundsMin[1], mesh.boundsMin[2],
                     mesh.boundsMax[0], mesh.boundsMax[1], mesh.boundsMax[2],
+                    refPose,
+                )
+            }
+        }
+
+        fun uploadPointCloud(cloud: PlyMeshLoader.PointCloudData, refPose: RigidPose, reframe: Boolean) {
+            if (!surfaceReady || cloudVbo == 0) {
+                val keepReframe = reframe || (pendingCloudUpload?.reframe == true) || !hasMesh
+                pendingCloudUpload = PendingCloudUpload(cloud, refPose, keepReframe)
+                pendingMeshUpload = null
+                pendingNativeUpload = null
+                return
+            }
+            pendingCloudUpload = null
+            pendingMeshUpload = null
+            pendingNativeUpload = null
+            val n = cloud.pointCount
+            if (n <= 0) {
+                cloudCount = 0
+                return
+            }
+            while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, n * 24, null, GLES30.GL_DYNAMIC_DRAW)
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 0, null, GLES30.GL_DYNAMIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+                while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
+                cloudCount = 0
+                return
+            }
+            val pos = cloud.positions
+            val col = cloud.colors
+            var start = 0
+            while (start < n) {
+                val batch = min(chunkCloudPts, n - start)
+                stageCloudVb.clear()
+                var i = start
+                val end = start + batch
+                while (i < end) {
+                    val o = i * 3
+                    stageCloudVb.put(pos[o])
+                    stageCloudVb.put(pos[o + 1])
+                    stageCloudVb.put(pos[o + 2])
+                    stageCloudVb.put((col[o].toInt() and 0xFF) / 255f)
+                    stageCloudVb.put((col[o + 1].toInt() and 0xFF) / 255f)
+                    stageCloudVb.put((col[o + 2].toInt() and 0xFF) / 255f)
+                    i++
+                }
+                stageCloudVb.flip()
+                GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, start * 24, batch * 24, stageCloudVb)
+                start += batch
+            }
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            cloudCount = n
+            indexCount = 0
+
+            if (!hasMesh || reframe) {
+                frameFromBounds(
+                    cloud.boundsMin[0], cloud.boundsMin[1], cloud.boundsMin[2],
+                    cloud.boundsMax[0], cloud.boundsMax[1], cloud.boundsMax[2],
                     refPose,
                 )
             }
@@ -487,7 +590,8 @@ class LiveMeshView @JvmOverloads constructor(
         fun clear() {
             pendingNativeUpload = null
             pendingMeshUpload = null
-            indexCount = 0; laserCount = 0; hasMesh = false
+            pendingCloudUpload = null
+            indexCount = 0; cloudCount = 0; laserCount = 0; hasMesh = false
         }
 
         fun resetOrbit() {
@@ -552,13 +656,13 @@ class LiveMeshView @JvmOverloads constructor(
         }
 
         override fun onDrawFrame(gl: GL10?) {
-            if (arMode || indexCount <= 0) {
+            if (arMode || (indexCount <= 0 && cloudCount <= 0)) {
                 GLES30.glClearColor(0f, 0f, 0f, 0f)
             } else {
-                GLES30.glClearColor(0.06f, 0.07f, 0.09f, 1f)
+                GLES30.glClearColor(0.05f, 0.06f, 0.08f, 1f)
             }
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
-            if (indexCount <= 0 && laserCount <= 0) return
+            if (indexCount <= 0 && cloudCount <= 0 && laserCount <= 0) return
 
             val lightDir = FloatArray(3)
             val builtCamera = if (arMode && livePose != null && liveCamera != null) {
@@ -597,6 +701,24 @@ class LiveMeshView @JvmOverloads constructor(
                 GLES30.glDisableVertexAttribArray(aRef)
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
                 GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+            }
+
+            if (surfaceReady && cloudCount > 0 && cloudVbo != 0 && cloudProgram != 0) {
+                GLES30.glUseProgram(cloudProgram)
+                GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(cloudProgram, "uMvp"), 1, false, mvp, 0)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(cloudProgram, "uPointSize"), cloudPointSizePx)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
+                val aPos = GLES30.glGetAttribLocation(cloudProgram, "aPos")
+                val aColor = GLES30.glGetAttribLocation(cloudProgram, "aColor")
+                GLES30.glEnableVertexAttribArray(aPos)
+                GLES30.glEnableVertexAttribArray(aColor)
+                GLES30.glVertexAttribPointer(aPos, 3, GLES30.GL_FLOAT, false, 24, 0)
+                GLES30.glVertexAttribPointer(aColor, 3, GLES30.GL_FLOAT, false, 24, 12)
+                GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+                GLES30.glDrawArrays(GLES30.GL_POINTS, 0, cloudCount)
+                GLES30.glDisableVertexAttribArray(aPos)
+                GLES30.glDisableVertexAttribArray(aColor)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
             }
 
             if (surfaceReady && laserCount > 0 && laserVbo != 0) {
@@ -782,6 +904,34 @@ class LiveMeshView @JvmOverloads constructor(
                 vec2 d = gl_PointCoord - vec2(0.5);
                 if (dot(d, d) > 0.25) discard;
                 fragColor = vec4(1.0, 0.22, 0.16, 0.95);
+            }
+        """
+
+        private const val CLOUD_VS = """
+            #version 300 es
+            layout(location = 0) in vec3 aPos;
+            layout(location = 1) in vec3 aColor;
+            uniform mat4 uMvp;
+            uniform float uPointSize;
+            out vec3 vColor;
+            void main() {
+                vColor = aColor;
+                gl_Position = uMvp * vec4(aPos, 1.0);
+                gl_PointSize = uPointSize;
+            }
+        """
+
+        private const val CLOUD_FS = """
+            #version 300 es
+            precision mediump float;
+            in vec3 vColor;
+            out vec4 fragColor;
+            void main() {
+                vec2 d = gl_PointCoord - vec2(0.5);
+                float r2 = dot(d, d);
+                if (r2 > 0.25) discard;
+                float shade = 1.0 - 0.35 * (r2 / 0.25);
+                fragColor = vec4(vColor * shade, 1.0);
             }
         """
     }

@@ -429,10 +429,15 @@ void main() {
     barrier();
 
     if (tid == 0u) {
+        // Compute subgroup count from `gl_SubgroupSize` rather than `gl_NumSubgroups`:
+        // Qualcomm Adreno 740 Vulkan 1.3 driver miscompiles `gl_NumSubgroups` to 1 with
+        // SPIR-V 1.6 `LocalSizeId` even when `gl_SubgroupSize == 64` (`128 / 64 == 2`),
+        // which dropped subgroup 1 (`tid 64..127` = half of every 512-px tile).
+        uint n_sg = (gl_WorkGroupSize.x + gl_SubgroupSize - 1u) / gl_SubgroupSize;
         uint row_lo = s_dirty_lo[0];
         uint row_hi = s_dirty_hi[0];
         uint row_best_acc = s_best_packed[0];
-        for (uint sg = 1u; sg < gl_NumSubgroups; ++sg) {
+        for (uint sg = 1u; sg < n_sg; ++sg) {
             row_lo = min(row_lo, s_dirty_lo[sg]);
             row_hi = max(row_hi, s_dirty_hi[sg]);
             row_best_acc = max(row_best_acc, s_best_packed[sg]);

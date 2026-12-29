@@ -280,6 +280,18 @@ void backendWorkerLoop(VioState *st) {
       std::unordered_map<int, Eigen::Vector3d> solved_world_pts_tmp;
       std::vector<Eigen::Vector3d> obs_rays_scratch;
       obs_rays_scratch.reserve(WINDOW_SIZE + 1);
+      // Narrow eigensolver/ranking gate: keep `solved_world_pts_snapshot`, `q_live`,
+      // `updateBackendTrack3DGate`, and `st->stable_landmarks` running unconditionally at 60 Hz,
+      // and run `q_strict` + `SelfAdjointEigenSolver` + top-N export at 60 Hz when actively queried
+      // (Pre-Scan, Guided Plane Refit, Tap-to-Lock, VIO overlay) or at 5 Hz warm heartbeat otherwise.
+      const int64_t now_lm_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+      const int64_t last_lm_q_ns = st->last_landmarks_query_ns.load(std::memory_order_relaxed);
+      const bool want_live_landmarks =
+          (st->processed_frames < 90u) ||
+          ((st->processed_frames % 12u) == 0u) ||
+          (last_lm_q_ns > 0 && (now_lm_ns - last_lm_q_ns) < 2000000000LL);
+      bool updated_live_landmarks = false;
       if (is_init && R_WI_cur.allFinite() && p_IinW_cur.allFinite() &&
           R_IC_cur.allFinite() && t_IC_cur.allFinite()) {
         Eigen::Matrix3d R_align = Eigen::Matrix3d::Identity();
@@ -366,7 +378,7 @@ void backendWorkerLoop(VioState *st) {
           }
 
           supervins::LandmarkQualityResult q_strict;
-          if (n_obs >= lm_cfg.min_obs_high_parallax) {
+          if (want_live_landmarks && n_obs >= lm_cfg.min_obs_high_parallax) {
             q_strict = supervins::evaluateMultiViewLandmark(
                 sf, idx, f.estimated_depth, obs_rays_scratch,
                 st->est->Rs, st->est->Ps, R_IC_cur, t_IC_cur, lm_cfg);
@@ -409,6 +421,8 @@ void backendWorkerLoop(VioState *st) {
           }
 
           solved_world_pts_tmp[f.feature_id] = sl.p_w_locked;
+          if (!want_live_landmarks) continue;
+
           const Eigen::Vector3d p_w_disp = has_drift ? (R_align * sl.p_w_locked + t_align) : sl.p_w_locked;
           if (!p_w_disp.allFinite()) continue;
 
@@ -437,34 +451,37 @@ void backendWorkerLoop(VioState *st) {
         }
 
         supervins::updateBackendTrack3DGate(std::move(backend_gate_entries), box3d.active);
-        constexpr size_t MAX_LANDMARKS = 256;
-        constexpr size_t MAX_LIVE_LANDMARKS = 300;
-        if (scored.size() > MAX_LANDMARKS) {
-          std::partial_sort(
-              scored.begin(), scored.begin() + MAX_LANDMARKS, scored.end(),
-              [](const ScoredLandmark &a, const ScoredLandmark &b) { return a.score > b.score; });
-          scored.resize(MAX_LANDMARKS);
-        }
-        landmarks_world_tmp.reserve(scored.size() * 3);
-        landmarks_world_cov6_tmp.reserve(scored.size() * 6);
-        for (const auto &s : scored) {
-          landmarks_world_tmp.push_back(s.p_w.x());
-          landmarks_world_tmp.push_back(s.p_w.y());
-          landmarks_world_tmp.push_back(s.p_w.z());
-          for (int c = 0; c < 6; ++c) landmarks_world_cov6_tmp.push_back(s.cov6[static_cast<size_t>(c)]);
-        }
+        if (want_live_landmarks) {
+          updated_live_landmarks = true;
+          constexpr size_t MAX_LANDMARKS = 256;
+          constexpr size_t MAX_LIVE_LANDMARKS = 300;
+          if (scored.size() > MAX_LANDMARKS) {
+            std::partial_sort(
+                scored.begin(), scored.begin() + MAX_LANDMARKS, scored.end(),
+                [](const ScoredLandmark &a, const ScoredLandmark &b) { return a.score > b.score; });
+            scored.resize(MAX_LANDMARKS);
+          }
+          landmarks_world_tmp.reserve(scored.size() * 3);
+          landmarks_world_cov6_tmp.reserve(scored.size() * 6);
+          for (const auto &s : scored) {
+            landmarks_world_tmp.push_back(s.p_w.x());
+            landmarks_world_tmp.push_back(s.p_w.y());
+            landmarks_world_tmp.push_back(s.p_w.z());
+            for (int c = 0; c < 6; ++c) landmarks_world_cov6_tmp.push_back(s.cov6[static_cast<size_t>(c)]);
+          }
 
-        if (live_scored.size() > MAX_LIVE_LANDMARKS) {
-          std::partial_sort(
-              live_scored.begin(), live_scored.begin() + MAX_LIVE_LANDMARKS, live_scored.end(),
-              [](const ScoredLandmark &a, const ScoredLandmark &b) { return a.score > b.score; });
-          live_scored.resize(MAX_LIVE_LANDMARKS);
-        }
-        live_landmarks_world_tmp.reserve(live_scored.size() * 3);
-        for (const auto &s : live_scored) {
-          live_landmarks_world_tmp.push_back(s.p_w.x());
-          live_landmarks_world_tmp.push_back(s.p_w.y());
-          live_landmarks_world_tmp.push_back(s.p_w.z());
+          if (live_scored.size() > MAX_LIVE_LANDMARKS) {
+            std::partial_sort(
+                live_scored.begin(), live_scored.begin() + MAX_LIVE_LANDMARKS, live_scored.end(),
+                [](const ScoredLandmark &a, const ScoredLandmark &b) { return a.score > b.score; });
+            live_scored.resize(MAX_LIVE_LANDMARKS);
+          }
+          live_landmarks_world_tmp.reserve(live_scored.size() * 3);
+          for (const auto &s : live_scored) {
+            live_landmarks_world_tmp.push_back(s.p_w.x());
+            live_landmarks_world_tmp.push_back(s.p_w.y());
+            live_landmarks_world_tmp.push_back(s.p_w.z());
+          }
         }
       }
 
@@ -493,9 +510,11 @@ void backendWorkerLoop(VioState *st) {
         st->t_IC = t_IC_cur;
         st->grav_cam0 = grav_cam0_cur;
         st->stereo_obs_snapshot = job.stereo_obs;
-        st->landmarks_world_xyz.swap(landmarks_world_tmp);
-        st->landmarks_world_cov6.swap(landmarks_world_cov6_tmp);
-        st->live_landmarks_world_xyz.swap(live_landmarks_world_tmp);
+        if (updated_live_landmarks || !is_init) {
+          st->landmarks_world_xyz.swap(landmarks_world_tmp);
+          st->landmarks_world_cov6.swap(landmarks_world_cov6_tmp);
+          st->live_landmarks_world_xyz.swap(live_landmarks_world_tmp);
+        }
         if (is_init) {
           if (!st->state_history.empty() && job.ts <= st->state_history.back().pose_cam_ts) {
             st->state_history.clear();
@@ -775,13 +794,14 @@ void backendWorkerLoop(VioState *st) {
           kf.p3d_cam.reserve((size_t)supervins::LOOP_MAX_KF_KP);
           kf.p3d_cov_cam.reserve((size_t)supervins::LOOP_MAX_KF_KP);
 
-          const size_t nt = std::min({job.t_ids.size(), job.t_kp.size(), job.t_desc.size()});
+          const size_t n_td_avail = job.t_desc.size() / static_cast<size_t>(DESC_DIM);
+          const size_t nt = std::min({job.t_ids.size(), job.t_kp.size(), n_td_avail});
           std::vector<int> kf_tracked_fids;
           kf_tracked_fids.reserve(nt);
           for (size_t i = 0; i < nt && kf.n_kp < supervins::LOOP_MAX_KF_KP; ++i) {
             auto it3 = fid_to_p3d.find(job.t_ids[i]);
             if (it3 == fid_to_p3d.end()) continue;
-            if (job.t_desc[i].size() != (size_t)DESC_DIM) continue;
+            if (i < job.t_desc_valid.size() && job.t_desc_valid[i] == 0u) continue;
             cv::Point2f proj;
             if (!cam.project(it3->second.p_cam.cast<double>(), proj)) continue;
             const float du = proj.x - job.t_kp[i].x;
@@ -800,7 +820,8 @@ void backendWorkerLoop(VioState *st) {
             } else {
               kf.cov.push_back(0.0f); kf.cov.push_back(0.0f); kf.cov.push_back(0.0f);
             }
-            kf.desc.insert(kf.desc.end(), job.t_desc[i].begin(), job.t_desc[i].end());
+            const float *td_ptr = job.t_desc.data() + i * static_cast<size_t>(DESC_DIM);
+            kf.desc.insert(kf.desc.end(), td_ptr, td_ptr + DESC_DIM);
             uint8_t in_r_flag = 0u;
             if (box3d_kf.active) {
               const Eigen::Vector3d pw_d = R_WC_disp_kf * it3->second.p_cam.cast<double>() + p_CinW_disp_kf;
@@ -944,39 +965,41 @@ void backendWorkerLoop(VioState *st) {
                   kf.wide_luma_h = job.gray1_full.rows;
                   kf.wide_luma_scale = wscale;
                 }
-                const supervins::CameraModel cam1_frame = makeCam1Model(
-                    st->cfg, job.st_cam1_fx_sc, job.st_cam1_fy_sc, job.st_cam1_dcx, job.st_cam1_dcy);
-                constexpr size_t kWA = static_cast<size_t>(supervins::OfflineGlobalRacoBa::kWidePatchArea);
-                kf.wide_patch_idx.assign(static_cast<size_t>(kf.n_kp), static_cast<int16_t>(-1));
-                kf.wide_seed_uv.reserve(static_cast<size_t>(kf.n_3d) * 2);
-                kf.wide_patches.reserve(static_cast<size_t>(kf.n_3d) * kWA);
-                uint8_t wp_buf[supervins::OfflineGlobalRacoBa::kWidePatchArea];
                 int n_wide_saved = 0;
-                for (int k = 0; k < kf.n_kp; ++k) {
-                  bool have_seed = false;
-                  cv::Point2f uv1_seed(0.0f, 0.0f);
-                  if (k < static_cast<int>(kf_tracked_fids.size()) && !job.st_cam1_raw_uv.empty()) {
-                    auto it_uv = job.st_cam1_raw_uv.find(kf_tracked_fids[static_cast<size_t>(k)]);
-                    if (it_uv != job.st_cam1_raw_uv.end() &&
-                        std::isfinite(it_uv->second.x) && std::isfinite(it_uv->second.y)) {
-                      uv1_seed = it_uv->second;
-                      have_seed = true;
+                if (!st->loop_closer->skipLiveWidePatches()) {
+                  const supervins::CameraModel cam1_frame = makeCam1Model(
+                      st->cfg, job.st_cam1_fx_sc, job.st_cam1_fy_sc, job.st_cam1_dcx, job.st_cam1_dcy);
+                  constexpr size_t kWA = static_cast<size_t>(supervins::OfflineGlobalRacoBa::kWidePatchArea);
+                  kf.wide_patch_idx.assign(static_cast<size_t>(kf.n_kp), static_cast<int16_t>(-1));
+                  kf.wide_seed_uv.reserve(static_cast<size_t>(kf.n_3d) * 2);
+                  kf.wide_patches.reserve(static_cast<size_t>(kf.n_3d) * kWA);
+                  uint8_t wp_buf[supervins::OfflineGlobalRacoBa::kWidePatchArea];
+                  for (int k = 0; k < kf.n_kp; ++k) {
+                    bool have_seed = false;
+                    cv::Point2f uv1_seed(0.0f, 0.0f);
+                    if (k < static_cast<int>(kf_tracked_fids.size()) && !job.st_cam1_raw_uv.empty()) {
+                      auto it_uv = job.st_cam1_raw_uv.find(kf_tracked_fids[static_cast<size_t>(k)]);
+                      if (it_uv != job.st_cam1_raw_uv.end() &&
+                          std::isfinite(it_uv->second.x) && std::isfinite(it_uv->second.y)) {
+                        uv1_seed = it_uv->second;
+                        have_seed = true;
+                      }
                     }
-                  }
-                  if (!have_seed && k < static_cast<int>(kf.has_3d.size()) && kf.has_3d[k] != 0 &&
-                      k < static_cast<int>(kf.p3d_cam.size()) && kf.p3d_cam[k].allFinite()) {
-                    const Eigen::Vector3d p_c1 = wide_R_10 * kf.p3d_cam[k].cast<double>() + wide_t_10;
-                    if (p_c1.allFinite() && p_c1.z() >= 0.08 && p_c1.z() <= 3.5 &&
-                        cam1_frame.project(p_c1, uv1_seed)) {
-                      have_seed = true;
+                    if (!have_seed && k < static_cast<int>(kf.has_3d.size()) && kf.has_3d[k] != 0 &&
+                        k < static_cast<int>(kf.p3d_cam.size()) && kf.p3d_cam[k].allFinite()) {
+                      const Eigen::Vector3d p_c1 = wide_R_10 * kf.p3d_cam[k].cast<double>() + wide_t_10;
+                      if (p_c1.allFinite() && p_c1.z() >= 0.08 && p_c1.z() <= 3.5 &&
+                          cam1_frame.project(p_c1, uv1_seed)) {
+                        have_seed = true;
+                      }
                     }
-                  }
-                  if (!have_seed) continue;
-                  if (extractPatch21x21(job.gray1_full, uv1_seed.x, uv1_seed.y, wscale, wp_buf)) {
-                    kf.wide_patch_idx[static_cast<size_t>(k)] = static_cast<int16_t>(n_wide_saved++);
-                    kf.wide_seed_uv.push_back(uv1_seed.x);
-                    kf.wide_seed_uv.push_back(uv1_seed.y);
-                    kf.wide_patches.insert(kf.wide_patches.end(), wp_buf, wp_buf + kWA);
+                    if (!have_seed) continue;
+                    if (extractPatch21x21(job.gray1_full, uv1_seed.x, uv1_seed.y, wscale, wp_buf)) {
+                      kf.wide_patch_idx[static_cast<size_t>(k)] = static_cast<int16_t>(n_wide_saved++);
+                      kf.wide_seed_uv.push_back(uv1_seed.x);
+                      kf.wide_seed_uv.push_back(uv1_seed.y);
+                      kf.wide_patches.insert(kf.wide_patches.end(), wp_buf, wp_buf + kWA);
+                    }
                   }
                 }
                 const bool have_full_wide = (kf.wide_luma && !kf.wide_luma->empty());

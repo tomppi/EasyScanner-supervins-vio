@@ -125,8 +125,20 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
         refitAfPlane = refitAfStereoPlane.lockedPlane,
     )
     val skipStereoDuringVioRefit = showPlaneRefitMarks && vr != null && vr.initialized && !needRefitAfStereoSeed
+    // During active recording with any locked calibrated laser plane (Board `laser_plane.json` or
+    // Guided 6-DoF BA / VIO `auto_laser_plane.json`), skip periodic 4-15 ms epipolar stereo
+    // triangulation spikes on es-proc (never skipped while uncalibrated, stereo-fallback, or
+    // refitting; Signal A cross-pass 3D drift & 60 Hz <0.3 ms UwPlaneGate remain active).
+    val hasLockedCalibratedPlane = useBoardPlane || (
+        !stereoLaserDirect && prevPlane != null && (
+            prevPlane.source == AutoLaserPlane.SOURCE_VIO_GUIDED_BA ||
+                prevPlane.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
+                prevPlane.source == AutoLaserPlane.SOURCE_VIO_ORBIT
+            )
+        )
+    val skipEpipolarDuringCalibRec = recordingActive && !showPlaneRefitMarks && hasLockedCalibratedPlane
     val runEpipolarStereo = when {
-        skipStereoDuringVioRefit -> false
+        skipStereoDuringVioRefit || skipEpipolarDuringCalibRec -> false
         needRefitAfStereoSeed -> true
         hardLocked -> (stereoLaserCheckCounter++ % (if (targetFps >= 50) 30 else 15)) == 0
         softStereoLocked -> (stereoLaserCheckCounter++ % (if (targetFps >= 50) 6 else 3)) == 0
@@ -884,7 +896,12 @@ internal fun FrameProcessor.triangulateCalibPlaneIfNeeded(out: FrameResult, wide
     }
 }
 
-internal fun FrameProcessor.loadCalibPlaneCached(): DoubleArray? {
+internal fun FrameProcessor.loadCalibPlaneCached(force: Boolean = false): DoubleArray? {
+    val nowNs = System.nanoTime()
+    if (!force && lastCalibPlaneStatNs != 0L && (nowNs - lastCalibPlaneStatNs) < 2_000_000_000L) {
+        return calibPlaneND
+    }
+    lastCalibPlaneStatNs = nowNs
     if (!calibLaserPlaneFile.isFile) {
         calibPlaneMtime = -1L
         calibPlaneND = null

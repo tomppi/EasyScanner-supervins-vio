@@ -102,7 +102,19 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     internal var planeTriangulateScratch = FloatArray(0)
     internal var focusSweepPtsScratch = FloatArray(0)
     internal var laserQualUvScratch = FloatArray(0)
+    internal var targetCamPtsScratch = FloatArray(0)
+    internal val laserAfDetectScratch = LaserAfSpotTracker.DetectScratch()
+    internal var driftFrameCounter = 0
+    internal val lastVioPose16Ring = Array(4) { DoubleArray(16) }
+    internal var lastVioPose16Slot = 0
+    internal val lastVioOmegaRing = Array(4) { FloatArray(3) }
+    internal var lastVioOmegaSlot = 0
     internal var calibQualScratch = ByteArray(0)
+    /** Invoked whenever [recordingActive] toggles so MainActivity can pause/resume live preview cleanly. */
+    @Volatile var onRecordingActiveChanged: ((Boolean) -> Unit)? = null
+    /** Sensor timestamp (ns) of the most recently processed Wide YUV frame (used by overlay when preview is skipped). */
+    @Volatile var lastProcessedWideTsNs: Long = 0L
+        private set
     /** True while an active Fusion / Laser-Only scan is unpaused by the user (manual Pause sets false). */
     @Volatile var recordingActive = false
         set(value) {
@@ -111,6 +123,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 if (!value) {
                     liveLaserDriftMonitor.reset()
                 }
+                onRecordingActiveChanged?.invoke(value)
             }
         }
     /** Read-only live laser-plane drift & cross-pass 3D consistency monitor active during recording. */
@@ -129,10 +142,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** Live CNN is disabled (QNN Laser CNN runs only as full-res 960x720 post-processing). */
     @Volatile var liveLaserCnnEnabled: Boolean = false
     /** Always false in post-processing-only mode; kept for telemetry compatibility. */
-    val isLiveLaserCnnActive: Boolean
-        get() = liveLaserCnnEnabled && laserRidgeFilterEnabled &&
-            LaserCnnNpu.isLiveHardwareReady() && !laserColor.equals("auto", ignoreCase = true)
-    /** Live NPU CNN telemetry for HUD and perf logging. */
+    val isLiveLaserCnnActive: Boolean get() = false
+    /** Live NPU CNN telemetry for HUD and perf logging (always inactive on live hot path). */
     @Volatile var lastLaserCnnActive: Boolean = false
         private set
     @Volatile var lastLaserCnnMs: Double = 0.0
@@ -145,19 +156,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         private set
     @Volatile var lastLaserCnnRecovered: Int = 0
         private set
-    internal val cnnExecutorLazy = lazy {
-        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-            Thread({
-                runCatching {
-                    if (NativeLib.hasSuperVins) {
-                        NativeLib.nativePinCurrentThreadToLaserPrime("es-laser-cnn-npu", 2)
-                    }
-                }
-                r.run()
-            }, "es-laser-cnn-npu").apply { priority = Thread.NORM_PRIORITY }
-        }
-    }
-    internal val cnnExecutor by cnnExecutorLazy
     internal val autoPlaneSaveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread({
             runCatching {
@@ -179,22 +177,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     internal var lastGuidedCalibDiagLogNs = 0L
     internal var lastGuidedAncFetchNs = 0L
     internal var cachedGuidedLoopAnc = FloatArray(0)
-    internal val liveCnnProb by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
-    internal val liveCnnExcess by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
-    internal val liveCnnRecoverProb by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
-    /** `[minU, minV, maxU, maxV, maxProbX10000]` written by GPU CNN before `cnnFuture.get()` returns. */
-    internal val liveCnnRoi5 = IntArray(5)
-    internal val curCnnRect = IntArray(4)
     internal val boxLaserRect = IntArray(4)
     internal var lastPreScanLaserNs = 0L
-    internal var prevCnnHadLaser = false
-    internal var prevCnnRoiX0 = 0
-    internal var prevCnnRoiY0 = 0
-    internal var prevCnnRoiX1 = 0
-    internal var prevCnnRoiY1 = 0
     @Volatile internal var lastAutoPlaneSaveNs = 0L
     internal val calibLaserPlaneFile: File = File(filesDir, "laser_plane.json")
+    internal val liveIntrinsicsFile: File = File(filesDir, "live_intrinsics.json")
     internal var calibPlaneMtime: Long = -1L
+    internal var lastCalibPlaneStatNs: Long = 0L
+    internal var lastArDistStatNs: Long = 0L
     internal var calibPlaneND: DoubleArray? = null
     internal var calibPlaneEngineOk: Boolean = true
     internal var lastLoggedPlaneKey: String = ""
@@ -412,6 +402,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             )
         } else loaded
         focusIntrinsicsModel = model
+        lastArDistStatNs = 0L
         focusSweep.focusDistanceMap = model.focusDistanceMap
         laserAfTracker.focusDistanceMap = model.focusDistanceMap
         if (effectiveRef.isFinite()) {
@@ -952,11 +943,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             yDup.get(yBuf)
             val vr = vio
             vr?.setCalibrationRaCoActive(showPlaneRefitMarks && !usingCalibratedPlane)
-            val sde = stereoDepthEngine
             val needUwChroma = rigCalibFrameHook != null ||
                 uwPreviewHook != null ||
                 (!laserSuppressed && stereoLaserEnabled && stereoRig != null) ||
-                (stereoDepthEnabled && sde != null && sde.enabled) ||
                 (vr != null && vr.stereoVioCamera != null && vr.needsUwChromaForFrame(img.timestamp))
             val uBuf: ByteArray
             val vBuf: ByteArray
@@ -1161,6 +1150,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         try {
             NativeLib.nativeConfigure(handle, json)
             calibPlaneMtime = -1L
+            lastCalibPlaneStatNs = 0L
+            lastArDistStatNs = 0L
             calibPlaneEngineOk = true
             lastLoggedPlaneKey = ""
             pullMessages()
@@ -1267,7 +1258,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     }
 
     internal fun processWideImage(img: android.media.Image) {
-        var cnnFuture: java.util.concurrent.Future<Double>? = null
         try {
             val p = img.planes
             val rigHook = rigCalibFrameHook
@@ -1283,23 +1273,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             }
             if (handle == 0L) return
             val cycle0 = System.nanoTime()
-            if (!laserSuppressed && isLiveLaserCnnActive) {
-                // Pipeline Hexagon HTP NPU inference (~4.3 ms) concurrently while CPU runs VIO + TagTracker + laser.rs.
-                // Safe: DirectByteBuffer reads are read-only and `finally` awaits completion before `img.close()`.
-                val isGreenCnn = laserColor.equals("green", ignoreCase = true)
-                val yP = p[0]; val uP = p[1]; val vP = p[2]
-                val yBuf = yP.buffer; val uBuf = uP.buffer; val vBuf = vP.buffer
-                val yStr = yP.rowStride; val uvStr = uP.rowStride; val uvPix = uP.pixelStride
-                val wCnn = img.width; val hCnn = img.height
-                cnnFuture = runCatching {
-                    cnnExecutor.submit(java.util.concurrent.Callable {
-                        LaserCnnNpu.segmentYuv(
-                            yBuf, uBuf, vBuf, yStr, uvStr, uvPix, wCnn, hCnn,
-                            isGreenCnn, liveCnnProb, liveCnnExcess, liveCnnRoi5,
-                        )
-                    })
-                }.getOrNull()
-            }
             if (img.width != loggedW || img.height != loggedH) {
                 loggedW = img.width
                 loggedH = img.height
@@ -1342,12 +1315,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         frameVioPose = vr.getPoseAndTwistAtFrame(img.timestamp, frameOmegaCam, frameVelCam)
                         haveVioTwist = frameVioPose != null
                     }
-                    if (haveVioTwist && frameOmegaCam.all(Double::isFinite)) {
-                        lastVioOmegaCam = floatArrayOf(
-                            frameOmegaCam[0].toFloat(),
-                            frameOmegaCam[1].toFloat(),
-                            frameOmegaCam[2].toFloat(),
-                        )
+                    if (haveVioTwist && frameOmegaCam[0].isFinite() && frameOmegaCam[1].isFinite() && frameOmegaCam[2].isFinite()) {
+                        val slot = lastVioOmegaSlot
+                        lastVioOmegaSlot = (slot + 1) and 3
+                        val oBuf = lastVioOmegaRing[slot]
+                        oBuf[0] = frameOmegaCam[0].toFloat()
+                        oBuf[1] = frameOmegaCam[1].toFloat()
+                        oBuf[2] = frameOmegaCam[2].toFloat()
+                        lastVioOmegaCam = oBuf
                     }
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "VIO pose query failed", e)
@@ -1436,7 +1411,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val tdSnapNs = ((vr?.stereoUwMinusWideTdSec ?: 0.0) * 1e9).toLong()
             val uwCandidate = findClosestUwFrameReadOnly(img.timestamp, tdSnapNs, 45_000_000L)
                 ?: latestUwFrame?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= 45_000_000L }
-            val sdeEarly = stereoDepthEngine
             val needRefitAfStereoSeedEarly = shouldRunRefitAfStereoSeed(
                 showPlaneRefitMarks = showPlaneRefitMarks && !usingCalibratedPlane,
                 activeAutoPlane = autoLaserPlane.lockedPlane,
@@ -1447,7 +1421,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 vr != null && vr.initialized && !needRefitAfStereoSeedEarly
             val needEsProcUwPixels = (tt != null && tt.enabled && rig != null) ||
                 (!laserSuppressed && stereoLaserEnabled && rig != null && !skipUwForRefit) ||
-                (stereoDepthEnabled && sdeEarly != null && sdeEarly.enabled && rig != null) ||
                 wideVioPausedByBoxLaser
             // Zero-copy pin of the 8-slot UW ring buffer slot for the duration of this es-proc frame
             // (uwImageListener skips `esProcPinnedUwSlot`, eliminating a 4.15 MB memcpy every laser frame!).
@@ -1598,16 +1571,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 clearOnlinePlaneRing()
             }
             if (activePose16 != null) {
-                val frameOmegaCamFloat3 = if (haveVioTwist && frameOmegaCam.all(Double::isFinite)) {
-                    floatArrayOf(
-                        frameOmegaCam[0].toFloat(),
-                        frameOmegaCam[1].toFloat(),
-                        frameOmegaCam[2].toFloat(),
-                    )
-                } else {
-                    floatArrayOf(0f, 0f, 0f)
-                }
-                poseOmegaRing.record(img.timestamp, activePose16, frameOmegaCamFloat3)
+                val oxF = if (haveVioTwist && frameOmegaCam[0].isFinite()) frameOmegaCam[0].toFloat() else 0f
+                val oyF = if (haveVioTwist && frameOmegaCam[1].isFinite()) frameOmegaCam[1].toFloat() else 0f
+                val ozF = if (haveVioTwist && frameOmegaCam[2].isFinite()) frameOmegaCam[2].toFloat() else 0f
+                poseOmegaRing.record(img.timestamp, activePose16, oxF, oyF, ozF)
             }
             if (arLane) {
                 arPose = activePose16?.let(::buildArPose)
@@ -1686,163 +1653,77 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 }
             }
 
-            fun cnnRoiToFullRes(outRect: IntArray): Boolean {
-                if (liveCnnRoi5[4] < 1600 || liveCnnRoi5[2] < liveCnnRoi5[0] || liveCnnRoi5[3] < liveCnnRoi5[1]) {
-                    return false
-                }
-                val sxFull = img.width.toFloat() / LaserCnnNpu.CNN_W.toFloat()
-                val syFull = img.height.toFloat() / LaserCnnNpu.CNN_H.toFloat()
-                val padX = maxOf(48, (sxFull * 8f).toInt())
-                val padY = maxOf(48, (syFull * 8f).toInt())
-                val x0 = ((liveCnnRoi5[0] * sxFull).toInt() - padX).coerceIn(0, img.width)
-                val y0 = ((liveCnnRoi5[1] * syFull).toInt() - padY).coerceIn(0, img.height)
-                val x1 = (((liveCnnRoi5[2] + 1) * sxFull).toInt() + padX).coerceIn(x0, img.width)
-                val y1 = (((liveCnnRoi5[3] + 1) * syFull).toInt() + padY).coerceIn(y0, img.height)
-                outRect[0] = x0; outRect[1] = y0; outRect[2] = x1; outRect[3] = y1
-                return x1 > x0 && y1 > y0
-            }
-
-            var cnnMsPreAwaited = Double.NaN
-            // Honor GPU CNN laser ROI in BOTH freehand mode AND Board Laser Calibration so board
-            // mode doesn't spend 20-26 ms scanning full 1920x1440 CPU pixels for the stripe.
-            val useCnnGuidedRoi = !laserSuppressed && cnnFuture != null
+            val activePoseRigid = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
             var engTotalNs = 0L
             var boxRoiCode = -1
             var skipForPreScanHeat = false
-            var n = if (useCnnGuidedRoi && !prevCnnHadLaser) {
-                // Laser was absent on the previous frame: let Adreno GPU finish the 384x288 CNN first
-                // (~8-10 ms) so idle/laser-off frames skip full-frame 1920x1440 CPU laser.rs completely
-                // (0.0 ms CPU!) while still running laser.rs on the exact same frame the instant a laser appears.
-                cnnMsPreAwaited = cnnFuture?.let { fut ->
-                    cnnFuture = null
-                    runCatching { fut.get() }.getOrDefault(-1.0)
-                } ?: -1.0
-                val tEng0 = System.nanoTime()
-                val res = if (cnnMsPreAwaited >= 0.0) {
-                    if (cnnRoiToFullRes(curCnnRect)) {
-                        prevCnnHadLaser = true
-                        prevCnnRoiX0 = curCnnRect[0]; prevCnnRoiY0 = curCnnRect[1]
-                        prevCnnRoiX1 = curCnnRect[2]; prevCnnRoiY1 = curCnnRect[3]
-                        runNativeEngine(curCnnRect[0], curCnnRect[1], curCnnRect[2], curCnnRect[3])
-                    } else {
-                        prevCnnHadLaser = false
-                        runNativeEngine(0, 0, 0, 0)
-                    }
-                } else {
-                    prevCnnHadLaser = false
-                    runNativeEngine(-1, 0, 0, 0)
-                }
-                engTotalNs = System.nanoTime() - tEng0
-                res
-            } else if (useCnnGuidedRoi && prevCnnHadLaser) {
-                // Laser was active on the previous frame: overlap tight padded-ROI CPU laser.rs (~2-3 ms)
-                // (and board ChArUco detection when active!) concurrently with Adreno GPU CNN (~8-10 ms).
-                // In freehand mode, re-run exact ROI on rare >96 px whip-pans; in board mode, use a wider
-                // 144 px motion pad and never re-run board detection twice on the same frame.
-                val motionPad = if (desiredSkipBoard) 96 else 112
-                val mx0 = (prevCnnRoiX0 - motionPad).coerceIn(0, img.width)
-                val my0 = (prevCnnRoiY0 - motionPad).coerceIn(0, img.height)
-                val mx1 = (prevCnnRoiX1 + motionPad).coerceIn(mx0, img.width)
-                val my1 = (prevCnnRoiY1 + motionPad).coerceIn(my0, img.height)
-                val tEng0 = System.nanoTime()
-                var res = runNativeEngine(mx0, my0, mx1, my1)
-                engTotalNs = System.nanoTime() - tEng0
-                cnnMsPreAwaited = cnnFuture?.let { fut ->
-                    cnnFuture = null
-                    runCatching { fut.get() }.getOrDefault(-1.0)
-                } ?: -1.0
-                if (cnnMsPreAwaited >= 0.0) {
-                    if (cnnRoiToFullRes(curCnnRect)) {
-                        prevCnnHadLaser = true
-                        prevCnnRoiX0 = curCnnRect[0]; prevCnnRoiY0 = curCnnRect[1]
-                        prevCnnRoiX1 = curCnnRect[2]; prevCnnRoiY1 = curCnnRect[3]
-                        val covered = curCnnRect[0] >= mx0 && curCnnRect[1] >= my0 &&
-                            curCnnRect[2] <= mx1 && curCnnRect[3] <= my1
-                        if (!covered && desiredSkipBoard) {
-                            if (res < 0) out.data = FloatArray(-res * 2)
-                            val tEng1 = System.nanoTime()
-                            res = runNativeEngine(curCnnRect[0], curCnnRect[1], curCnnRect[2], curCnnRect[3])
-                            engTotalNs += System.nanoTime() - tEng1
-                        }
-                    } else {
-                        prevCnnHadLaser = false
-                    }
-                } else {
-                    prevCnnHadLaser = false
-                }
-                res
-            } else {
-                prevCnnHadLaser = false
-                // Compute a zero-loss 3D Scan Box laser ROI (+15 mm 3D / +48 px 2D margin on top of
-                // the already-padded 3D Scan Box), which engine.rs intersects with the live tracked
-                // laser-stripe corridor to scan only ~8-15% of pixels at full 1920x1440 resolution.
-                val planeReady = wantCalibPlane || injectedAutoPlane != null
-                val hasPendingTap = pendingTargetTap != null
-                if (!laserSuppressed && desiredSkipBoard && !showPlaneRefitMarks && planeReady && !hasPendingTap && !laserBoxMarker.active) {
-                    val anc = targetTracker.anchor
-                    val poseNow = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
-                    if (anc != null && poseNow != null) {
-                        val useArK = arPose != null && arK[0] > 10.0 && arK[1] > 10.0 && arK[4] > 1.0 && arK[5] > 1.0
-                        val hasEngK = lastEngineK[0] > 10.0 && lastEngineK[1] > 10.0 && lastEngineKW > 0 && lastEngineKH > 0
-                        if (useArK || hasEngK) {
-                            val kFx = if (useArK) arK[0] else lastEngineK[0]
-                            val kFy = if (useArK) arK[1] else lastEngineK[1]
-                            val kCx = if (useArK) arK[2] else lastEngineK[2]
-                            val kCy = if (useArK) arK[3] else lastEngineK[3]
-                            val kRefW = if (useArK) arK[4] else lastEngineKW.toDouble()
-                            val kRefH = if (useArK) arK[5] else lastEngineKH.toDouble()
-                            val sx = img.width.toDouble() / kRefW
-                            val sy = img.height.toDouble() / kRefH
-                            val fxBox = kFx * sx * frameFc.fxScale
-                            val fyBox = kFy * sy * frameFc.fyScale
-                            val cxBox = kCx * sx + frameFc.dCxPx
-                            val cyBox = kCy * sy + frameFc.dCyPx
-                            refreshArDist()
-                            boxRoiCode = TargetTracker3D.projectPaddedBoxBounds(
-                                a = anc,
-                                pose = poseNow,
-                                fx = fxBox,
-                                fy = fyBox,
-                                cx = cxBox,
-                                cy = cyBox,
-                                dist = arDist,
-                                w = img.width,
-                                h = img.height,
-                                pad3dM = 0.015,
-                                padPx = (48 * img.width / 1920).coerceAtLeast(48),
-                                outRect4 = boxLaserRect,
-                            )
-                        }
+            // Compute a zero-loss 3D Scan Box laser ROI (+15 mm 3D / +48 px 2D margin on top of
+            // the already-padded 3D Scan Box), which engine.rs intersects with the live tracked
+            // laser-stripe corridor to scan only ~8-15% of pixels at full 1920x1440 resolution.
+            val planeReady = wantCalibPlane || injectedAutoPlane != null
+            val hasPendingTap = pendingTargetTap != null
+            if (!laserSuppressed && desiredSkipBoard && !showPlaneRefitMarks && planeReady && !hasPendingTap && !laserBoxMarker.active) {
+                val anc = targetTracker.anchor
+                if (anc != null && activePoseRigid != null) {
+                    val useArK = arPose != null && arK[0] > 10.0 && arK[1] > 10.0 && arK[4] > 1.0 && arK[5] > 1.0
+                    val hasEngK = lastEngineK[0] > 10.0 && lastEngineK[1] > 10.0 && lastEngineKW > 0 && lastEngineKH > 0
+                    if (useArK || hasEngK) {
+                        val kFx = if (useArK) arK[0] else lastEngineK[0]
+                        val kFy = if (useArK) arK[1] else lastEngineK[1]
+                        val kCx = if (useArK) arK[2] else lastEngineK[2]
+                        val kCy = if (useArK) arK[3] else lastEngineK[3]
+                        val kRefW = if (useArK) arK[4] else lastEngineKW.toDouble()
+                        val kRefH = if (useArK) arK[5] else lastEngineKH.toDouble()
+                        val sx = img.width.toDouble() / kRefW
+                        val sy = img.height.toDouble() / kRefH
+                        val fxBox = kFx * sx * frameFc.fxScale
+                        val fyBox = kFy * sy * frameFc.fyScale
+                        val cxBox = kCx * sx + frameFc.dCxPx
+                        val cyBox = kCy * sy + frameFc.dCyPx
+                        refreshArDist()
+                        boxRoiCode = TargetTracker3D.projectPaddedBoxBounds(
+                            a = anc,
+                            pose = activePoseRigid,
+                            fx = fxBox,
+                            fy = fyBox,
+                            cx = cxBox,
+                            cy = cyBox,
+                            dist = arDist,
+                            w = img.width,
+                            h = img.height,
+                            pad3dM = 0.015,
+                            padPx = (48 * img.width / 1920).coerceAtLeast(48),
+                            outRect4 = boxLaserRect,
+                        )
                     }
                 }
-                // During Pre-Scan VIO Orbit (0 laser points saved), pace CPU laser detection (~20 Hz inside
-                // 3D Box ROI or ~10 Hz boxless) so BIG_LASER stays cool (<40 C) entering BA Lock & scan.
-                // Under Vulkan GPU laser offload (`laserGpuAccel == true`), Pass 1 runs on Adreno GPU, so
-                // 3D-Box pre-scan runs unthrottled (60 Hz) and boxless full-frame uses a gentle 30 Hz cap.
-                // Full 60 Hz always runs unconditionally as soon as Start laser (`recordingActive == true`) is tapped!
-                val preScanMinPeriodNs = preScanLaserMinPeriodNs(laserGpuAccel, boxRoiCode)
-                skipForPreScanHeat = preScanMinPeriodNs > 0L &&
-                    !laserSuppressed && !hasPendingTap && !laserBoxMarker.active && preScanVioActive && !recordingActive &&
-                    desiredSkipBoard && !showPlaneRefitMarks && planeReady && run {
-                        val nowNs = System.nanoTime()
-                        if (nowNs - lastPreScanLaserNs >= preScanMinPeriodNs) {
-                            lastPreScanLaserNs = nowNs
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                val tEng0 = System.nanoTime()
-                val res = when {
-                    laserSuppressed -> runNativeEngine(0, 0, 0, 0)
-                    skipForPreScanHeat -> runNativeEngine(-2, 0, 0, 0)
-                    boxRoiCode == 0 -> runNativeEngine(0, 0, 0, 0)
-                    boxRoiCode == 1 -> runNativeEngine(boxLaserRect[0], boxLaserRect[1], boxLaserRect[2], boxLaserRect[3])
-                    else -> runNativeEngine(-1, 0, 0, 0)
-                }
-                engTotalNs = System.nanoTime() - tEng0
-                res
             }
+            // During Pre-Scan VIO Orbit (0 laser points saved), pace CPU laser detection (~20 Hz inside
+            // 3D Box ROI or ~10 Hz boxless) so BIG_LASER stays cool (<40 C) entering BA Lock & scan.
+            // Under Vulkan GPU laser offload (`laserGpuAccel == true`), Pass 1 runs on Adreno GPU, so
+            // 3D-Box pre-scan runs unthrottled (60 Hz) and boxless full-frame uses a gentle 30 Hz cap.
+            // Full 60 Hz always runs unconditionally as soon as Start laser (`recordingActive == true`) is tapped!
+            val preScanMinPeriodNs = preScanLaserMinPeriodNs(laserGpuAccel, boxRoiCode)
+            skipForPreScanHeat = preScanMinPeriodNs > 0L &&
+                !laserSuppressed && !hasPendingTap && !laserBoxMarker.active && preScanVioActive && !recordingActive &&
+                desiredSkipBoard && !showPlaneRefitMarks && planeReady && run {
+                    val nowNs = System.nanoTime()
+                    if (nowNs - lastPreScanLaserNs >= preScanMinPeriodNs) {
+                        lastPreScanLaserNs = nowNs
+                        false
+                    } else {
+                        true
+                    }
+                }
+            val tEng0 = System.nanoTime()
+            var n = when {
+                laserSuppressed -> runNativeEngine(0, 0, 0, 0)
+                skipForPreScanHeat -> runNativeEngine(-2, 0, 0, 0)
+                boxRoiCode == 0 -> runNativeEngine(0, 0, 0, 0)
+                boxRoiCode == 1 -> runNativeEngine(boxLaserRect[0], boxLaserRect[1], boxLaserRect[2], boxLaserRect[3])
+                else -> runNativeEngine(-1, 0, 0, 0)
+            }
+            engTotalNs = System.nanoTime() - tEng0
             out.procMs = vioCallMs + engTotalNs / 1e6
             lastVioMs = if (vr != null && vr.tracking) vioCallMs else 0.0
             if (n < 0) {
@@ -1852,6 +1733,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             }
             out.length = n
             out.timestampNs = img.timestamp
+            lastProcessedWideTsNs = img.timestamp
             if (n == 0) return
             // Rust Engine already applied `nativeSetLiveIntrinsics` atop `k_base.for_frame(w, h)` into
             // `out[FrameResult.H.FX..CY]` when `liveKInjected == true`, so every downstream consumer
@@ -1873,8 +1755,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 lastEngineKW = img.width
                 lastEngineKH = img.height
             }
-            val vioRigidForStereo = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
-            val vioOnlyRigidForStereo = frameVioPose?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            val vioRigidForStereo = activePoseRigid
+            val vioOnlyRigidForStereo = if (frameVioPose === activePose16) {
+                activePoseRigid
+            } else {
+                frameVioPose?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            }
             val suppressLaser = laserSuppressed
             var frameYuvPlanes: LaserStripeFilter.YuvPlanes? = null
             var preFilterRawCount = 0
@@ -1927,65 +1813,24 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         }
                     }
                 }
-                val cnnMs = if (!cnnMsPreAwaited.isNaN()) {
-                    cnnMsPreAwaited
-                } else {
-                    cnnFuture?.let { fut ->
-                        cnnFuture = null
-                        runCatching { fut.get() }.getOrDefault(-1.0)
-                    } ?: -1.0
-                }
-                var cnnRecoveredCount = 0
-                if (cnnMs >= 0.0) {
-                    val roughSlice = targetTracker.latestMeshSlice
-                    val roughSlicePx = if (roughSlice != null && roughSlice.valid && roughSlice.sliceCount >= 4) {
-                        roughSlice.slicePtsPx
-                    } else null
-                    val roughSliceCount = if (roughSlicePx != null) roughSlice!!.sliceCount else 0
-                    val v = LiveLaserCnnFilter.applyInPlace(
-                        result = out,
-                        planes = yuvPlanes,
-                        color = laserColor,
-                        gateProb = liveCnnProb,
-                        excessMap = liveCnnExcess,
-                        recoverProbScratch = liveCnnRecoverProb,
+                val cnnRecoveredCount = 0
+                if (laserRidgeFilterEnabled) {
+                    val tFlt0 = System.nanoTime()
+                    LaserStripeFilter.filterInPlace(
+                        out,
+                        yuvPlanes,
+                        laserColor,
                         skipSpatialBand = targetTracker.anchor != null,
-                        cnnRoi5 = liveCnnRoi5,
-                        roughSlicePx = roughSlicePx,
-                        roughSliceCount = roughSliceCount,
                         dist = arDist,
                     )
-                    lastLaserCnnActive = true
-                    lastLaserCnnMs = cnnMs
-                    lastLaserCnnBackend = LaserCnnNpu.backend()
-                    lastLaserCnnKept = v.keptPoints
-                    lastLaserCnnDropped = v.droppedPoints
-                    lastLaserCnnRecovered = v.recoveredPoints
-                    cnnRecoveredCount = v.recoveredPoints
-                } else {
-                    lastLaserCnnActive = false
-                    lastLaserCnnMs = 0.0
-                    lastLaserCnnKept = 0
-                    lastLaserCnnDropped = 0
-                    lastLaserCnnRecovered = 0
-                    if (laserRidgeFilterEnabled) {
-                        val tFlt0 = System.nanoTime()
-                        LaserStripeFilter.filterInPlace(
-                            out,
-                            yuvPlanes,
-                            laserColor,
-                            skipSpatialBand = targetTracker.anchor != null,
-                            dist = arDist,
-                        )
-                        if (LaserStripeFilter.lastGpuFailed) {
-                            lastRidgeGpuFailMs = android.os.SystemClock.elapsedRealtime()
-                        } else {
-                            lastRidgeGpuFailMs = 0L
-                        }
-                        lastFilterMs = (System.nanoTime() - tFlt0) / 1e6
+                    if (LaserStripeFilter.lastGpuFailed) {
+                        lastRidgeGpuFailMs = android.os.SystemClock.elapsedRealtime()
                     } else {
-                        lastFilterMs = 0.0
+                        lastRidgeGpuFailMs = 0L
                     }
+                    lastFilterMs = (System.nanoTime() - tFlt0) / 1e6
+                } else {
+                    lastFilterMs = 0.0
                 }
                 if (!tagUsedUw && tt != null && tt.enabled && tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
                     TagTracker.maskLaserInPlace(out, tagSnap.tags)
@@ -2113,24 +1958,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 // Rolling-shutter compensation: un-skew every triangulated LASER_CAM point from its
                 // sensor row time back to the frame midpoint pose using 480 Hz bias-corrected IMU twist.
                 if (haveVioTwist && wideSkewSec > 0.0) {
-                    val unskewed = LaserRollingShutter.unskewLaserCamInPlace(
+                    frameRsTwist = LaserRollingShutter.unskewLaserCamWithTwist(
                         out, wideSkewSec, frameOmegaCam, frameVelCam, img.height, arDist,
                     )
-                    if (unskewed > 0) {
-                        frameRsTwist = LaserRollingShutter.FrameTwist.create(
-                            skewSec = wideSkewSec,
-                            omegaX = frameOmegaCam[0],
-                            omegaY = frameOmegaCam[1],
-                            omegaZ = frameOmegaCam[2],
-                            velX = frameVelCam[0],
-                            velY = frameVelCam[1],
-                            velZ = frameVelCam[2],
-                            fy = out[FrameResult.H.FY].toDouble(),
-                            cy = out[FrameResult.H.CY].toDouble(),
-                            frameHeight = img.height,
-                            dist = arDist,
-                        )
-                    }
                 }
             }
             // Feed unified Guided Board-Free Flat-Surface + 6-DoF BA calibrator on every live frame
@@ -2280,68 +2110,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             } else if (vioMemoryOverlay.latest != null) {
                 vioMemoryOverlay.clear()
             }
-            val sde = stereoDepthEngine
-            // Non-blocking half-res (160x120) CREStereo dispatch: reuse 2-slot YUV pool (zero 4.1 MB GC
-            // allocations!) and pace to ~5 Hz (well inside the 700 ms foreground-mask freshness window)
-            // so CREStereo never stalls the 60 Hz laser/VIO pipeline or triggers STW GC pauses.
-            val nowStereoNs = System.nanoTime()
-            if (stereoDepthEnabled && sde != null && sde.enabled && sde.ready && !sde.isBusy() &&
-                rig != null && uwSnap != null &&
-                (nowStereoNs - lastStereoDepthSubmitNs) >= STEREO_DEPTH_MIN_INTERVAL_NS
-            ) {
-                lastStereoDepthSubmitNs = nowStereoNs
-                // Zero-copy direct-ByteBuffer 320x240 rectification staging on es-proc (~0.15 ms,
-                // eliminates 11.06 MB YUV ByteArray copy!); falls back to pooled copy only if declined.
-                val wyDirect = p[0].buffer.duplicate().also { it.rewind() }
-                val wuDirect = p[1].buffer.duplicate().also { it.rewind() }
-                val wvDirect = p[2].buffer.duplicate().also { it.rewind() }
-                val stagedDirect = wyDirect.isDirect && wuDirect.isDirect && wvDirect.isDirect &&
-                    sde.tryStageAndSubmitDirect(
-                        wyDirect, wuDirect, wvDirect,
-                        p[0].rowStride, p[1].rowStride, p[1].pixelStride,
-                        img.timestamp,
-                        uwSnap,
-                        vioRigidForStereo,
-                        accumulateSeedCloud = stereoAccumulateSeedCloud,
-                    )
-                if (!stagedDirect) {
-                    val slot = stereoDepthPoolSlot
-                    stereoDepthPoolSlot = 1 - slot
-                    val yLen = wyDirect.remaining()
-                    val uLen = wuDirect.remaining()
-                    val vLen = wvDirect.remaining()
-                    var wyBytes = stereoDepthYPool[slot]
-                    if (wyBytes == null || wyBytes.size != yLen) {
-                        wyBytes = ByteArray(yLen)
-                        stereoDepthYPool[slot] = wyBytes
-                    }
-                    var wuBytes = stereoDepthUPool[slot]
-                    if (wuBytes == null || wuBytes.size != uLen) {
-                        wuBytes = ByteArray(uLen)
-                        stereoDepthUPool[slot] = wuBytes
-                    }
-                    var wvBytes = stereoDepthVPool[slot]
-                    if (wvBytes == null || wvBytes.size != vLen) {
-                        wvBytes = ByteArray(vLen)
-                        stereoDepthVPool[slot] = wvBytes
-                    }
-                    wyDirect.get(wyBytes)
-                    wuDirect.get(wuBytes)
-                    wvDirect.get(wvBytes)
-                    val uwSafe = cloneUwIntoPool(uwSnap, stereoDepthUwYPool, stereoDepthUwUPool, stereoDepthUwVPool, slot)
-                    sde.submitPair(
-                        wyBytes, wuBytes, wvBytes,
-                        p[0].rowStride, p[1].rowStride, p[1].pixelStride,
-                        img.timestamp,
-                        uwSafe,
-                        vioRigidForStereo,
-                        accumulateSeedCloud = stereoAccumulateSeedCloud,
-                    )
-                }
-            }
-            // Straight-line break object AF reading + stereo foreground/ghost/3D-volume gating BEFORE VIO, TSDF, and recording.
+            // Straight-line break object AF reading (skipped during active recording when Live Laser AF is inactive).
             var frameSpotLaserReading: LaserAfSpotTracker.SpotReading? = null
-            run {
+            val skipLaserAfDuringRec = recordingActive && (!liveLaserAfEnabled || boxAutofocusEnabled || focusSweep.enabled)
+            if (!skipLaserAfDuringRec) {
                 var rawCamPts: FloatArray? = null
                 var rawCamCount = 0
                 out.forEachLayer { kind, stride, count, offset ->
@@ -2381,6 +2153,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         preScanTable = activeTableForAf,
                         onlinePlane = if (activeBoxForAf == null && !laserBoxMarker.active) laserAfTracker.onlineBackgroundPlane else null,
                         allowFlatFallbackWhenBoxEmpty = laserAfTracker.shouldAllowFlatBoxFallback(afNowMs),
+                        scratchBuf = laserAfDetectScratch,
                     )
                     frameSpotLaserReading = spot
                     if (!liveLaserAfEnabled) {
@@ -2394,45 +2167,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                             ).toFloat()
                         }
                     }
-                    var curCount = rawCamCount
-                    if (stereoLaserMaskEnabled && sde != null) {
-                        val liveSnap = sde.freshSnapshot(maxAgeMs = 700L)
-                        val lockedVol = sde.lockedVolume
-                        if (liveSnap != null || lockedVol != null) {
-                            val stats = StereoDepthEngine.filterLaserPoints(
-                                pointsCamMm = pts,
-                                pointCount = curCount,
-                                wideFx = out[FrameResult.H.FX].toDouble(),
-                                wideFy = out[FrameResult.H.FY].toDouble(),
-                                wideCx = out[FrameResult.H.CX].toDouble(),
-                                wideCy = out[FrameResult.H.CY].toDouble(),
-                                wideW = img.width,
-                                wideH = img.height,
-                                liveFrame = liveSnap,
-                                lockedVolume = lockedVol,
-                                worldFromCamPose = vioRigidForStereo,
-                            )
-                            lastStereoMaskStats = stats
-                            if (stats.kept < stats.total) {
-                                curCount = stats.kept
-                                laserCamDroppedAfterRaw = true
-                                StereoLaserTriangulator.replaceLaserCamInResult(out, pts, curCount)
-                            }
-                        } else {
-                            lastStereoMaskStats = StereoDepthEngine.FilterStats(curCount, curCount, 0, 0)
-                        }
-                    }
-                } else {
-                    lastStereoMaskStats = StereoDepthEngine.FilterStats(0, 0, 0, 0)
-                }
-            }
-            // Markerless Turntable mode: suppress stationary room-background VIO features using live stereo mask.
-            vr?.let { v ->
-                if (stereoTurntableMaskEnabled && sde != null) {
-                    val fg = sde.freshSnapshot(maxAgeMs = 700L)?.foreground
-                    v.setForegroundKeepMask(fg?.mask, StereoDepthEngine.W, StereoDepthEngine.H)
-                } else {
-                    v.setForegroundKeepMask(null, 0, 0)
                 }
             }
             updateAnchor(
@@ -2444,8 +2178,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 var px: FloatArray? = null
                 var camPts: FloatArray? = null
                 var camCount = 0
+                val needWideRawPxForVio = !(vioIsUw && rig != null)
                 out.forEachLayer { kind, stride, count, offset ->
-                    if ((kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
+                    if (needWideRawPxForVio &&
+                        (kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
                         stride == 2 && count > 0 && px == null
                     ) {
                         px = FloatArray(count * 2)
@@ -2589,6 +2325,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             lastLaserMs = out[FrameResult.H.T_LASER_MS].toDouble()
             lastEngMs = out.procMs - (if (arPose != null || vio != null) 0.0 else 0.0)
             val ev = out.events()
+            if (ev and FrameResult.Ev.INTRINSICS_SAVED != 0) lastArDistStatNs = 0L
+            if (ev and FrameResult.Ev.PLANE_SAVED != 0) lastCalibPlaneStatNs = 0L
             val frameHook = frameListener
             if (frameHook != null) {
                 try {
@@ -2597,7 +2335,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     Log.w(TAG, "frame listener failed", t)
                 }
             }
-            val vioRigid = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            val vioRigid = activePoseRigid
             // One-shot Wide snapshot for 2-Angle (Long + Wide) 3D Scan Box capture (zero overhead when idle).
             maybeEmitAutoBoxSnapshot(img, p, out, vioRigid, vr, rig, vioIsUw, wideVioQueryTsNs, tagPoseWide16)
             // Process any tap-to-lock target and update live tracking (works immediately even pre-VIO!).
@@ -2605,8 +2343,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 img, out, vioRigid, vr, tt, rig, vioIsUw, wideVioQueryTsNs, tagPoseWide16,
             )
             val meshSlice = targetTracker.latestMeshSlice
-            val stereoFallbackMm = stereoDepthEngine?.freshSnapshot(maxAgeMs = 700L)
-                ?.foreground?.zMeanM?.let { it * 1000.0 } ?: Double.NaN
             val rangeEval = if (meshSlice != null && meshSlice.valid && meshSlice.surfaceDepthM.isFinite()) {
                 val src = when {
                     meshSlice.liveLaserTrimmed -> "mesh-laser"
@@ -2618,7 +2354,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 val src = if (targetUpdate.laserInTarget) "laser-target" else "target"
                 rangeGate.evaluateDistance(targetUpdate.distanceM * 1000.0, src, rangeGateEnabled, rangeMinMm, rangeMaxMm)
             } else {
-                rangeGate.evaluate(out, rangeGateEnabled, rangeMinMm, rangeMaxMm, stereoFallbackMm, "stereo")
+                rangeGate.evaluate(out, rangeGateEnabled, rangeMinMm, rangeMaxMm, Double.NaN, "stereo")
             }
             lastRangeEval = rangeEval
             // Hard 3D box laser capture clip intentionally removed: small VIO orbit drift must
@@ -2710,14 +2446,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     rangeSkippedFrames++
                 }
             }
-            // Read-only live cross-pass 3D laser drift monitor (Signal A, Mono + Stereo, < 0.3 ms/frame).
-            if (recordingActive && !suppressLaser && vioRigid != null &&
-                (!rangeGateEnabled || rangeEval.allowCapture)
-            ) {
-                liveLaserDriftMonitor.feedFrameResult(out, vioRigid, img.timestamp, targetTracker.anchor)
-            }
             if (activePose16 != null) {
-                lastVioPose16 = activePose16.copyOf()
+                val pSlot = lastVioPose16Slot
+                lastVioPose16Slot = (pSlot + 1) and 3
+                val pBuf = lastVioPose16Ring[pSlot]
+                System.arraycopy(activePose16, 0, pBuf, 0, 16)
+                lastVioPose16 = pBuf
             }
             val splatImgHook = splatLiveImageHook
             if (splatImgHook != null) {
@@ -2744,16 +2478,32 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     Log.w(TAG, "splat auto-capture hook failed", t)
                 }
             }
+            // Fused single-JNI world-projection + 20 Hz Signal A cross-pass 3D drift monitor.
             val previewHook = fusionPreviewListener
-            if (previewHook != null && vioRigid != null) {
-                val worldLaser = extractWorldLaserMeters(out, vioRigid)
-                val accumulatePreview = recordedThisFrame || laserBoxMarker.active || preScanVioActive
-                previewHook(
-                    if (accumulatePreview) worldLaser else null,
-                    worldLaser,
-                    vioRigid,
-                    keyframeThisFrame,
-                )
+            if (vioRigid != null) {
+                val wantDrift = recordingActive && !suppressLaser &&
+                    (!rangeGateEnabled || rangeEval.allowCapture) &&
+                    (driftFrameCounter++ % 3 == 0)
+                val wantWorld = previewHook != null
+                if (wantDrift || wantWorld) {
+                    val worldLaser = liveLaserDriftMonitor.projectLaserWorldAndOptionallyFeedDrift(
+                        result = out,
+                        poseWorldToCam = vioRigid,
+                        timestampNs = img.timestamp,
+                        scanBox = targetTracker.anchor,
+                        feedDrift = wantDrift,
+                        wantWorldMeters = wantWorld,
+                    )
+                    if (previewHook != null) {
+                        val accumulatePreview = recordedThisFrame || laserBoxMarker.active || preScanVioActive
+                        previewHook(
+                            if (accumulatePreview) worldLaser else null,
+                            worldLaser,
+                            vioRigid,
+                            keyframeThisFrame,
+                        )
+                    }
+                }
             }
             lastSnapMs = (System.nanoTime() - tSnap0) / 1e6
             results.publish()
@@ -2893,11 +2643,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             synchronized(uwSlotLock) {
                 esProcPinnedUwSlot = -1
             }
-            // CRITICAL: Always wait for any in-flight Hexagon HTP NPU read on `img.planes` before `img.close()`.
-            val pendingCnn = cnnFuture
-            if (pendingCnn != null) {
-                runCatching { pendingCnn.get() }
-            }
             img.close()
         }
     }
@@ -2992,13 +2737,15 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         var camCnt = 0
         var rawOff = -1
         var rawCnt = 0
+        val needRawForTarget = tap != null || targetTracker.anchor == null
         if (tap != null || targetTracker.isLocked || laserBoxMarker.active) {
             refreshArDist()
             out.forEachLayer { kind, stride, count, offset ->
                 if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
                     camOff = offset
                     camCnt = count
-                } else if ((kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
+                } else if (needRawForTarget &&
+                    (kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
                     stride == 2 && count > 0 && rawOff < 0
                 ) {
                     rawOff = offset
@@ -3007,9 +2754,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             }
         }
         val camSlice = if (camOff >= 0 && camCnt > 0) {
-            FloatArray(camCnt * 3).also { System.arraycopy(out.data, camOff, it, 0, camCnt * 3) }
+            val need = camCnt * 3
+            if (targetCamPtsScratch.size < need) {
+                targetCamPtsScratch = FloatArray(maxOf(need, 4096 * 3))
+            }
+            System.arraycopy(out.data, camOff, targetCamPtsScratch, 0, need)
+            targetCamPtsScratch
         } else null
-        val rawSlice = if (rawOff >= 0 && rawCnt > 0) {
+        val rawSlice = if (needRawForTarget && rawOff >= 0 && rawCnt > 0) {
             FloatArray(rawCnt * 2).also { System.arraycopy(out.data, rawOff, it, 0, rawCnt * 2) }
         } else null
         var boxPose = vioRigid
@@ -3075,6 +2827,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 img.width, img.height, fx, fy, cx, cy, boxPose,
                 camSlice, camCnt, rawSlice, rawCnt,
                 dist = arDist,
+                skipGizmoProjection = recordingActive,
             )
         } else null
         targetTracker.latestMeshSlice = null
@@ -3215,8 +2968,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     internal var lastEngineKW = 0
     internal var lastEngineKH = 0
 
-    internal fun refreshArDist() {
-        val f = java.io.File(filesDir, "live_intrinsics.json")
+    internal fun refreshArDist(force: Boolean = false) {
+        val nowNs = System.nanoTime()
+        if (!force && lastArDistStatNs != 0L && (nowNs - lastArDistStatNs) < 2_000_000_000L) return
+        lastArDistStatNs = nowNs
+        val f = liveIntrinsicsFile
         if (!f.isFile) {
             if (arDistMtime != -1L) {
                 arDist.fill(0.0)
@@ -3309,7 +3065,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         baseCy: Double,
     ) {
         updateArK(out, w, h, staticKValid, baseFx, baseFy, baseCx, baseCy)
-        if (arLane) return
+        if (!allowAutoArLane || arLane) return
         if (frameVioPose == null || !out.flag(FrameResult.H.DETECTED) || !out.flag(FrameResult.H.PLANE_OK) ||
             !out.flag(FrameResult.H.K_OK) || out.flag(FrameResult.H.SCAN_ON)) return
         val roll = Math.toRadians(out[FrameResult.H.ROLL].toDouble())
@@ -3417,7 +3173,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         leftover?.close()
         handler.post {
             clearOnlinePlaneRing()
-            if (cnnExecutorLazy.isInitialized()) cnnExecutor.shutdown()
             autoPlaneSaveExecutor.shutdown()
             guidedPlaneSolveExecutor.shutdown()
             vioOrbitCalibrator.close()
@@ -3831,6 +3586,36 @@ object LaserRollingShutter {
             frameHeight = frameHeight,
             dist = dist,
         ) ?: return 0
+        return applyUnskewWithTwist(r, tw)
+    }
+
+    /** Un-skews `LASER_CAM` in place and returns the already-constructed [FrameTwist] if any points moved. */
+    fun unskewLaserCamWithTwist(
+        r: FrameResult,
+        skewSec: Double,
+        omegaCam: DoubleArray,
+        velCam: DoubleArray,
+        frameHeight: Int,
+        dist: DoubleArray? = null,
+    ): FrameTwist? {
+        if (omegaCam.size < 3 || velCam.size < 3) return null
+        val tw = FrameTwist.create(
+            skewSec = skewSec,
+            omegaX = omegaCam[0],
+            omegaY = omegaCam[1],
+            omegaZ = omegaCam[2],
+            velX = velCam[0],
+            velY = velCam[1],
+            velZ = velCam[2],
+            fy = r[FrameResult.H.FY].toDouble(),
+            cy = r[FrameResult.H.CY].toDouble(),
+            frameHeight = frameHeight,
+            dist = dist,
+        ) ?: return null
+        return if (applyUnskewWithTwist(r, tw) > 0) tw else null
+    }
+
+    private fun applyUnskewWithTwist(r: FrameResult, tw: FrameTwist): Int {
         val data = r.data
         val tmp = DoubleArray(3)
         var adjusted = 0
@@ -3969,24 +3754,30 @@ private object AnchorMath {
  */
 internal class PoseOmegaRing(private val capacity: Int = 64) {
     internal val timestamps = LongArray(capacity)
-    internal val poses = arrayOfNulls<DoubleArray>(capacity)
-    internal val omegas = arrayOfNulls<FloatArray>(capacity)
+    internal val poses = Array(capacity) { DoubleArray(16) }
+    internal val omegas = Array(capacity) { FloatArray(3) }
+    internal val slotValid = BooleanArray(capacity)
     internal var count = 0
     internal var head = 0
 
     @Synchronized
     fun record(timestampNs: Long, pose16: DoubleArray, omegaCam3: FloatArray) {
-        if (timestampNs <= 0L || pose16.size < 16 || omegaCam3.size < 3) return
+        if (omegaCam3.size < 3) return
+        record(timestampNs, pose16, omegaCam3[0], omegaCam3[1], omegaCam3[2])
+    }
+
+    @Synchronized
+    fun record(timestampNs: Long, pose16: DoubleArray, ox: Float, oy: Float, oz: Float) {
+        if (timestampNs <= 0L || pose16.size < 16) return
         for (i in 0 until 12) if (!pose16[i].isFinite()) return
-        val poseCopy = pose16.copyOf(16)
-        val omegaCopy = floatArrayOf(
-            if (omegaCam3[0].isFinite()) omegaCam3[0] else 0f,
-            if (omegaCam3[1].isFinite()) omegaCam3[1] else 0f,
-            if (omegaCam3[2].isFinite()) omegaCam3[2] else 0f,
-        )
+        val dstPose = poses[head]
+        System.arraycopy(pose16, 0, dstPose, 0, 16)
+        val dstOmega = omegas[head]
+        dstOmega[0] = if (ox.isFinite()) ox else 0f
+        dstOmega[1] = if (oy.isFinite()) oy else 0f
+        dstOmega[2] = if (oz.isFinite()) oz else 0f
         timestamps[head] = timestampNs
-        poses[head] = poseCopy
-        omegas[head] = omegaCopy
+        slotValid[head] = true
         head = (head + 1) % capacity
         if (count < capacity) count++
     }
@@ -3995,8 +3786,7 @@ internal class PoseOmegaRing(private val capacity: Int = 64) {
     fun clear() {
         count = 0
         head = 0
-        poses.fill(null)
-        omegas.fill(null)
+        slotValid.fill(false)
     }
 
     @Synchronized
@@ -4012,7 +3802,7 @@ internal class PoseOmegaRing(private val capacity: Int = 64) {
         var nearestDiff = Long.MAX_VALUE
 
         for (k in 0 until count) {
-            if (poses[k] == null || omegas[k] == null) continue
+            if (!slotValid[k]) continue
             val ts = timestamps[k]
             val diff = kotlin.math.abs(ts - tsNs)
             if (diff < nearestDiff) {
@@ -4034,7 +3824,7 @@ internal class PoseOmegaRing(private val capacity: Int = 64) {
         }
 
         if (exactIdx >= 0) {
-            return poses[exactIdx]!!.copyOf() to omegas[exactIdx]!!.copyOf()
+            return poses[exactIdx].copyOf() to omegas[exactIdx].copyOf()
         }
 
         if (beforeIdx >= 0 && afterIdx >= 0 && beforeIdx != afterIdx) {
@@ -4043,10 +3833,10 @@ internal class PoseOmegaRing(private val capacity: Int = 64) {
             val span = afterTs - beforeTs
             if (span > 0L && dtBefore <= MAX_INTERP_GAP_NS && dtAfter <= MAX_INTERP_GAP_NS) {
                 val alpha = dtBefore.toDouble() / span.toDouble()
-                val p0 = poses[beforeIdx]!!
-                val p1 = poses[afterIdx]!!
-                val o0 = omegas[beforeIdx]!!
-                val o1 = omegas[afterIdx]!!
+                val p0 = poses[beforeIdx]
+                val p1 = poses[afterIdx]
+                val o0 = omegas[beforeIdx]
+                val o1 = omegas[afterIdx]
                 val pInterp = interpolatePose16Se3(p0, p1, alpha)
                 val oInterp = floatArrayOf(
                     (o0[0] + alpha * (o1[0] - o0[0])).toFloat(),
@@ -4058,7 +3848,7 @@ internal class PoseOmegaRing(private val capacity: Int = 64) {
         }
 
         if (nearestIdx >= 0 && nearestDiff <= MAX_NEAREST_GAP_NS) {
-            return poses[nearestIdx]!!.copyOf() to omegas[nearestIdx]!!.copyOf()
+            return poses[nearestIdx].copyOf() to omegas[nearestIdx].copyOf()
         }
         return null
     }

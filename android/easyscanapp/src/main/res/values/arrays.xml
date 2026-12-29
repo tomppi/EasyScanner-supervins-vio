@@ -45,6 +45,19 @@
         <item>640</item>
     </string-array>
 
+    <string-array name="uw_long_side_labels">
+        <item>960 px (Fast 60 Hz VIO · Recommended)</item>
+        <item>Match Wide (up to 1920 px)</item>
+        <item>1440 px</item>
+        <item>1920 px (Heavy VIO)</item>
+    </string-array>
+    <string-array name="uw_long_side_values">
+        <item>960</item>
+        <item>0</item>
+        <item>1440</item>
+        <item>1920</item>
+    </string-array>
+
     <string-array name="photo_trigger_labels">
         <item>Interval or movement, whichever first</item>
         <item>Every N seconds</item>

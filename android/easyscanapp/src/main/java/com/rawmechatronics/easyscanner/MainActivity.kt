@@ -229,6 +229,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     internal var syncingCalibControls = false
     internal var cachedBoardPlaneMtime = -1L
     internal var cachedBoardPlaneSummary: Pair<Double, Double>? = null
+    // Dirty-state keys to prevent 10 Hz HUD ticks from triggering full-Activity relayouts & Drawable storms.
+    internal var lastFusionLayoutKey: String = ""
+    internal var lastCleanModeTabsKey: String = ""
+    internal var lastTorchUiState: Int = -1
+    internal var lastUsbLaserUiKey: String = ""
+    internal var lastTrackRoiBtnState: Int = -1
+    internal var lastKfPillUiKey: String = ""
+    internal var lastSplatSyncKey: String = ""
+    @Volatile internal var lastOverlayPostNs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -319,14 +328,27 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.uwRollingShutterSkewNsProvider = { camera.uwRollingShutterSkewNs }
         processor.wideIsoProvider = { camera.wideIso }
         processor.uwIsoProvider = { camera.uwIso }
+        processor.onRecordingActiveChanged = {
+            main.post { if (!isFinishing && !isDestroyed) syncScanPreviewStreaming() }
+        }
         // Stereo rig discovery + wideFactoryGuess + VIO startup run once in startCamera() on resume.
         b.overlay.source = processor.results
         b.overlay.targetTracker = processor.targetTracker
         b.overlay.liveBoxPoseProvider = { k4, d5, wh2 ->
-            processor.queryLiveWidePoseForBox(k4, d5, wh2, b.texture.surfaceTexture?.timestamp ?: 0L)
+            val liveTs = if (camera.isPreviewStreaming) {
+                b.texture.surfaceTexture?.timestamp ?: 0L
+            } else {
+                processor.lastProcessedWideTsNs
+            }
+            processor.queryLiveWidePoseForBox(k4, d5, wh2, liveTs)
         }
         b.fusionPreviewView.arPoseProvider = { k4, d5, wh2 ->
-            processor.queryLiveWidePoseForBox(k4, d5, wh2, b.texture.surfaceTexture?.timestamp ?: 0L)
+            val liveTs = if (camera.isPreviewStreaming) {
+                b.texture.surfaceTexture?.timestamp ?: 0L
+            } else {
+                processor.lastProcessedWideTsNs
+            }
+            processor.queryLiveWidePoseForBox(k4, d5, wh2, liveTs)
         }
         b.fusionPreviewView.arCalibrationProvider = { k4, d5, wh2 ->
             processor.copyLiveWideCalibration(k4, d5, wh2)
@@ -987,21 +1009,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     internal fun syncCleanModeTabs() {
         if (!::b.isInitialized) return
-        val dp = resources.displayMetrics.density
         val rd = currentReadiness()
+        val calibDone = rd.done(Step.CALIBRATE)
         val isCalib = rd.isCalibStep(wizard.step)
         val isScan = wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY
         val isSplat = wizard.step == Step.SPLAT
+        val key = "$calibDone|$isCalib|$isScan|$isSplat"
+        if (key == lastCleanModeTabsKey) return
+        lastCleanModeTabsKey = key
+        val dp = resources.displayMetrics.density
         val activeBg = android.graphics.drawable.GradientDrawable().apply {
             shape = android.graphics.drawable.GradientDrawable.RECTANGLE
             cornerRadius = 999f * dp
             setColor(0x22FFFFFF)
         }
-        b.cleanModeCalib.setIfChanged(if (rd.done(Step.CALIBRATE)) "✓ Calibrate" else "Calibrate")
+        b.cleanModeCalib.setIfChanged(if (calibDone) "✓ Calibrate" else "Calibrate")
         b.cleanModeCalib.setTextColor(
             when {
                 isCalib -> Color.WHITE
-                rd.done(Step.CALIBRATE) -> 0xFF4ADE80.toInt()
+                calibDone -> 0xFF4ADE80.toInt()
                 else -> 0xFF94A3B8.toInt()
             },
         )
@@ -1526,8 +1552,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     internal fun syncTorchUi() {
         if (!::b.isInitialized) return
-        val dp = resources.displayMetrics.density
         val on = torchEnabled
+        val state = if (on) 1 else 0
+        if (state == lastTorchUiState) return
+        lastTorchUiState = state
+        val dp = resources.displayMetrics.density
         b.torchButton.text = if (on) "TORCH: ON" else "TORCH: OFF"
         b.torchButton.setTextColor(if (on) 0xFFFEF3C7.toInt() else 0xFFCBD5E1.toInt())
         b.torchButton.background = android.graphics.drawable.GradientDrawable().apply {
@@ -2114,6 +2143,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 preferredPairKey = st.stereoRigPair.takeIf { it.isNotBlank() },
                 filesDir = filesDir,
                 userBaselineOverrideMm = st.stereoBaselineOverrideMm,
+                uwMaxLongSide = st.uwMaxLongSide,
             )?.withCalibratedUwIntrinsics(filesDir)
         } else null
         stereoRig = rig
@@ -2122,14 +2152,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             "CAMERA",
             ScanFlightLog.State.OK,
             if (rig != null) {
-                "Stereo ${rig.summary} target=${st.targetFps}fps longSide=${st.maxLongSide}"
+                "Stereo ${rig.summary} target=${st.targetFps}fps wideLong=${st.maxLongSide} uw=${rig.uwAnalysisSize.width}x${rig.uwAnalysisSize.height}"
             } else {
                 "Mono cam=${st.cameraId.ifBlank { ids.first() }} target=${st.targetFps}fps longSide=${st.maxLongSide}"
             },
         )
         processor.stereoRig = rig
         processor.updateTargetFps(st.targetFps)
-        b.fusionPreviewView.targetArFps = st.targetFps
+        b.fusionPreviewView.targetArFps = st.targetFps.coerceAtMost(30)
         val suppressLaser = shouldSuppressLaser()
         processor.laserSuppressed = suppressLaser
         processor.laserGpuAccel = st.laserGpuAccel
@@ -2197,6 +2227,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             stereoDualStills = stereoDualStillsActive,
             stereoUwYuv = wantUwYuv,
         )
+        syncScanPreviewStreaming()
         syncDualCamUi(forceRefit = true)
         startTrackerRecorder(st, inf, sizes.first())
         renderButtons()
@@ -2353,7 +2384,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.boardFreePlaneMode = st.boardFreePlaneMode
         syncFocusModeToPipeline(st)
         processor.updateTargetFps(st.targetFps)
-        b.fusionPreviewView.targetArFps = st.targetFps
+        b.fusionPreviewView.targetArFps = st.targetFps.coerceAtMost(30)
         syncRangeSettings()
         camera.applySettings(effectiveCameraSettings(st, suppressLaser))
         processor.configure(nativeConfigForCurrentStep(st, suppressLaser))
@@ -2361,6 +2392,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncLaserStraightnessOverlay()
         applyCleanChromeVisibility()
         syncLaserSwitchUi()
+        syncScanPreviewStreaming()
+    }
+
+    /**
+     * Omits the Wide preview surface from Camera2 repeating requests during active laser scanning
+     * (zero session teardown, zero VIO gap) and reveals a pure-black canvas under the live laser
+     * stripe, 3D Scan Box, and live point cloud overlay when `skipPreviewDuringScan` is enabled.
+     */
+    internal fun syncScanPreviewStreaming() {
+        val st = settings
+        val inLaserCapture = processor.recordingActive &&
+            (lastCaptureKind == Step.LASER_ONLY || fusionPass == FusionPass.LASER_FILL)
+        val shouldSkip = (st?.skipPreviewDuringScan == true) && inLaserCapture && !captureBoard
+        camera.setPreviewStreaming(!shouldSkip)
+        val targetAlpha = if (shouldSkip) 0f else 1f
+        if (b.texture.alpha != targetAlpha) {
+            b.texture.alpha = targetAlpha
+        }
     }
 
     internal fun nativeConfigForCurrentStep(st: AppSettings, suppressLaser: Boolean): String {
@@ -2389,21 +2438,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     override fun onResult(r: FrameResult) {
         fps.tick(r.timestampNs)
         zuptGtSampleHook?.invoke(r)
-        governor?.let { g ->
-            val photos = r[H.PHOTO_STATE].toInt()
-            // one size per calibration solve, and per photo session (its stills share one K)
-            g.frozen = r.flag(H.CALIB_ACTIVE) || r[H.CALIB_STATE].toInt() == Calib.SOLVING ||
-                (photos != Photo.OFF && photos != Photo.NO_PHOTOS)
-            val from = g.size
-            // frames still in flight from before a switch say nothing about the new size
-            if (r[H.FRAME_W].toInt() != from.width || r[H.FRAME_H].toInt() != from.height) return@let
-            g.onFrame(r.procMs, System.nanoTime())?.let { idx ->
-                info?.analysisSizes?.getOrNull(idx)?.let { size ->
-                    Log.i(TAG, "resolution $from -> ${size.width}x${size.height}")
-                    camera.setAnalysisSize(size)
-                }
-            }
-        }
         val ev = r.events()
         if (ev and (Ev.INTRINSICS_SAVED or Ev.PLANE_SAVED) != 0) {
             main.post {
@@ -2473,7 +2507,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 b.overlay.domeGuide = null
             }
         }
-        b.overlay.postInvalidateOnAnimation()
+        val headlessScan = processor.recordingActive && (settings?.skipPreviewDuringScan == true) && !captureBoard
+        if (!headlessScan) {
+            b.overlay.postInvalidateOnAnimation()
+        } else {
+            val nowOvNs = System.nanoTime()
+            if (nowOvNs - lastOverlayPostNs >= 33_000_000L) {
+                lastOverlayPostNs = nowOvNs
+                b.overlay.postInvalidateOnAnimation()
+            }
+        }
         if (hudPending.compareAndSet(false, true)) {
             main.postDelayed({
                 hudPending.set(false)

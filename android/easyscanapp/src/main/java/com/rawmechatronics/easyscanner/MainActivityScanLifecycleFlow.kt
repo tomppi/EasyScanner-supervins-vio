@@ -358,6 +358,7 @@ internal fun MainActivity.switchFusionPass(next: FusionPass) {
         processor.recordingActive = true
         status("Pass 1/2: Turn laser OFF for clean HD Splat photos")
     }
+    syncScanPreviewStreaming()
     renderWizard()
 }
 
@@ -781,9 +782,6 @@ internal fun MainActivity.finishLaserOnlyScan() {
     val targetStlVoxelMm = stNow.resolvedLaserStlVoxelMm(wideLongSideAtExport)
     val useCnnPost = stNow.laserCnnPostProcess
     val usePostBaPlaneRefine = stNow.postBaPlaneRefine
-    val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
-    val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
-    val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
     val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
     val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
     val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
@@ -873,26 +871,29 @@ internal fun MainActivity.finishLaserOnlyScan() {
                     File(dir, PcOffloadClient.JOB_META_FILE).writeText(jobJson.toString(2))
                 }
 
-                // 2. Build an instant (< 1 s) raw VIO preview cloud on-phone so the user can inspect
-                //    coverage immediately while the CUDA GPU box runs full-accuracy Global BA + P2Pl.
-                val previewRes = runCatching {
-                    LaserOnlyExporter.export(
-                        dir,
-                        filesDir,
-                        preferredVoxelMm = targetStlVoxelMm,
-                        loopClosureEnabled = false,
-                        context = null,
-                        cnnPostProcessEnabled = false,
-                        planeRefinementEnabled = false,
-                        usingBoardCalibratedPlane = usedBoardPlane,
-                        globalBaAccepted = false,
-                        generateStl = false,
-                        plyFileName = "raw-preview.ply",
-                        splatPrefix = "raw-preview",
-                    )
-                }.onFailure { err ->
-                    Log.w(TAG, "Instant raw VIO preview failed (${dir.name})", err)
-                }.getOrNull()
+                // 2. When PC auto-send is OFF, build an instant raw VIO preview cloud on-phone so the
+                //    user can inspect coverage locally. When pcWorkerAutoSend == true, skip it so PC
+                //    CUDA upload begins immediately (raw-preview.ply is excluded from PC bundles).
+                val previewRes = if (!stNow.pcWorkerAutoSend) {
+                    runCatching {
+                        LaserOnlyExporter.export(
+                            dir,
+                            filesDir,
+                            preferredVoxelMm = targetStlVoxelMm,
+                            loopClosureEnabled = false,
+                            context = null,
+                            cnnPostProcessEnabled = false,
+                            planeRefinementEnabled = false,
+                            usingBoardCalibratedPlane = usedBoardPlane,
+                            globalBaAccepted = false,
+                            generateStl = false,
+                            plyFileName = "raw-preview.ply",
+                            splatPrefix = "raw-preview",
+                        )
+                    }.onFailure { err ->
+                        Log.w(TAG, "Instant raw VIO preview failed (${dir.name})", err)
+                    }.getOrNull()
+                } else null
 
                 if (previewRes != null) {
                     ScanFlightLog.ok("EXPORT", "Instant raw preview ready (${dir.name}): ${previewRes.points} pts, ${previewRes.frames} sweeps, baSnap=$baSnapSaved")

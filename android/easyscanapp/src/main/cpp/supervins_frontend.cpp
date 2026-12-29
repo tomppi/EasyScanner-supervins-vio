@@ -339,7 +339,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     int n_det,
     const std::map<int, Eigen::Vector3d> &predicted_pts_cam,
     const float *kp_cov,
-    const std::function<bool(std::vector<cv::Mat> &)> &await_cam0_pyr,
+    const std::function<bool(VioPyr &)> &await_cam0_pyr,
     const Eigen::Vector3d *omega_cam0,
     const Eigen::Vector3d *vel_cam0,
     double med_depth_m,
@@ -454,17 +454,14 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   const int min_req_pyr_level = (use_lg && !klt_bridge_on && !is_async_det) ? 1 : cur_pyr_max_level;
   const int cur_pyr_win = kLkWin;
   int built_pyr_level = cur_pyr_max_level;
-  std::vector<cv::Mat> cur_pyr;
+  VioPyr cur_pyr;
   double lg_ms = 0.0, pyr_wait_ms = 0.0, lk_ms = 0.0, pl_ms = 0.0;
   auto ensureCurPyr = [&]() {
     if (!cur_pyr.empty()) return;
     const auto t_pyr0 = std::chrono::steady_clock::now();
     if (await_cam0_pyr && await_cam0_pyr(cur_pyr) && !cur_pyr.empty() &&
-        cur_pyr[0].cols == pyrW && cur_pyr[0].rows == pyrH) {
-      const bool has_deriv = (cur_pyr.size() >= 2 && cur_pyr[1].type() == CV_16SC2);
-      const int avail_levels = has_deriv
-          ? (static_cast<int>(cur_pyr.size()) / 2 - 1)
-          : (static_cast<int>(cur_pyr.size()) - 1);
+        cur_pyr.width() == pyrW && cur_pyr.height() == pyrH) {
+      const int avail_levels = cur_pyr.maxLevel();
       if (avail_levels >= min_req_pyr_level) {
         built_pyr_level = std::min(avail_levels, cur_pyr_max_level);
         pyr_wait_ms += std::chrono::duration<double, std::milli>(
@@ -495,10 +492,10 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       build_win = std::max(cur_pyr_win, rect_cam0_.lk_win);
     }
     built_pyr_level = ParallelPyrBuilder::instance().buildFromCpuMat(
-        pyr_src, cur_pyr_max_level, build_win, cur_pyr);
+        pyr_src, cur_pyr_max_level, build_win, cur_pyr.cpu);
     if (built_pyr_level < 0) {
       built_pyr_level = cv::buildOpticalFlowPyramid(
-          pyr_src, cur_pyr, cv::Size(build_win, build_win), cur_pyr_max_level, true);
+          pyr_src, cur_pyr.cpu, cv::Size(build_win, build_win), cur_pyr_max_level, true);
     }
     pyr_wait_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_pyr0).count();

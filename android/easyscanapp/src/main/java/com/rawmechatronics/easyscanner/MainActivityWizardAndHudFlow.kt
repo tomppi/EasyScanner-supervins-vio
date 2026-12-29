@@ -63,76 +63,9 @@ internal fun MainActivity.renderHud() {
     val r = processor.results.latest() ?: return
     fun f(slot: Int) = r[slot]
     fun has(slot: Int) = !f(slot).isNaN()
-    val sb = StringBuilder()
-    sb.append("%.0fx%.0f  %.1f fps  proc %.1f ms (board %.1f, laser %.1f)\n".format(
-        f(H.FRAME_W), f(H.FRAME_H), fps.fps, r.procMs, f(H.T_BOARD_MS), f(H.T_LASER_MS)))
-    sb.append(governor?.let { "auto: ${it.status}" } ?: "fixed resolution").append('\n')
-    if (r.flag(H.DETECTED)) {
-        sb.append("board %d pts  rms %.2f px  margin %s  focus %s\n".format(
-            f(H.N_CORNERS).toInt(), f(H.REPROJ_RMS),
-            if (has(H.POSE_MARGIN)) "%.1fx".format(f(H.POSE_MARGIN)) else "-",
-            if (has(H.FOCUS_PCT)) "%.0f%%".format(f(H.FOCUS_PCT)) else "-"))
-        sb.append("cam X %.1f  Y %.1f  Z %.1f mm  d %.0f\n".format(
-            f(H.CAM_X), f(H.CAM_Y), f(H.CAM_Z), f(H.DISTANCE)))
-        sb.append("    roll %.1f  pitch %.1f  yaw %.1f deg\n".format(f(H.ROLL), f(H.PITCH), f(H.YAW)))
-    } else {
-        sb.append("board: not found (%d corners, %d markers)\n".format(f(H.N_CORNERS).toInt(), f(H.N_MARKERS).toInt()))
-    }
-    sb.append("K: %s  fx %.0f cx %.0f cy %.0f\n".format(
-        messages.optString("intrinsics", "?"), f(H.FX), f(H.CX), f(H.CY)))
-    when (f(H.LASER_STATE).toInt()) {
-        0 -> sb.append("laser: off")
-        1 -> sb.append("laser: none (peak %.0f)".format(f(H.LASER_PEAK)))
-        else -> {
-            sb.append("laser: %d pts  peak %.0f".format(f(H.LASER_POINTS).toInt(), f(H.LASER_PEAK)))
-            if (has(H.LASER_LENGTH)) sb.append("  on board %.0f mm @ %.0f deg".format(f(H.LASER_LENGTH), f(H.LASER_ANGLE)))
-            if (f(H.IN_VOLUME) > 0f) sb.append("  in volume %d".format(f(H.IN_VOLUME).toInt()))
-        }
-    }
-    if (processor.lastLaserCnnActive) {
-        sb.append("  NPU:%s %.1fms (-%d/+%d)".format(
-            Locale.US, processor.lastLaserCnnBackend, processor.lastLaserCnnMs,
-            processor.lastLaserCnnDropped, processor.lastLaserCnnRecovered,
-        ))
-    }
-    sb.append('\n')
-    val plane = when {
-        r.flag(H.PLANE_OK) && processor.usingCalibratedPlane -> "ok (BOARD active)"
-        r.flag(H.PLANE_OK) -> "ok (stereo override)"
-        r.flag(H.PLANE_STALE) -> "STALE (camera re-calibrated)"
-        else -> "none"
-    }
-    sb.append("plane: %s  cloud %d pts %.1f MB".format(plane, f(H.CLOUD_POINTS).toInt(), f(H.CLOUD_MB)))
-    val rig = stereoRig
-    val zuptTag = if (cachedZuptEnabled) "ON" else "OFF"
-    if (rig != null) {
-        val vioSrc = if (vio?.stereoVioCamera != null) "UW-120°" else "Wide"
-        sb.append("\nstereo: %.1fmm  UW=%d  VIO=%s  ZUPT=%s".format(Locale.US, rig.baselineMm, processor.uwDeliveredFrames, vioSrc, zuptTag))
-        processor.lastStereoLaser?.let { sl ->
-            sb.append("  slaser=%d/%d (%.1fms)".format(Locale.US, sl.pointCount, sl.attemptedCount, sl.syncGapMs))
-            if (sl.planeDeltaMedianMm.isFinite()) {
-                sb.append(" Δplane=%+.1f±%.1fmm".format(Locale.US, sl.planeDeltaMedianMm, sl.planeDeltaMadMm))
-            }
-        }
-    } else {
-        sb.append("  ZUPT=%s".format(Locale.US, zuptTag))
-    }
     val photoState = f(H.PHOTO_STATE).toInt()
-    if (photoState != Photo.OFF) {
-        sb.append("\nphotos %d  %s".format(f(H.PHOTO_COUNT).toInt(), photoStateLabel(photoState)))
-        if (has(H.CAM_SPEED)) sb.append("  moving %.0f mm/s %.1f deg/s".format(f(H.CAM_SPEED), f(H.CAM_TURN)))
-    }
     // the core closed our session (board, camera or calibration changed, the laser plane re-fitted)
     val closedByCore = photoState == Photo.OFF && photoDir != null && f(H.PHOTO_SERIAL).toInt() == photoSerial
-    if (expert) when (mode) {
-        Mode.CAMERA -> sb.append("\ncalib %d/%d views  last rms %s".format(
-            f(H.CALIB_COUNT).toInt(), f(H.CALIB_TARGET).toInt(),
-            if (has(H.CALIB_RMS)) "%.2f px".format(f(H.CALIB_RMS)) else "-"))
-        Mode.LASER -> sb.append("\nlines %d/%d  spread %.2f  last fit %s".format(
-            f(H.PLANE_LINES).toInt(), f(H.PLANE_TARGET).toInt(), f(H.PLANE_SPREAD),
-            if (has(H.PLANE_RMS)) "%.2f mm".format(f(H.PLANE_RMS)) else "-"))
-        else -> {}
-    }
     val th = if (isThermalMonitorReady) thermalMonitor.sample() else null
     val targetFpsNow = settings?.targetFps ?: 30
     val thCompact = th?.compactTag(fps.fps, targetFpsNow).orEmpty()
@@ -187,6 +120,67 @@ internal fun MainActivity.renderHud() {
             )
         }
     } else {
+        val sb = StringBuilder(384)
+        sb.append("%.0fx%.0f  %.1f fps  proc %.1f ms (board %.1f, laser %.1f)\n".format(
+            f(H.FRAME_W), f(H.FRAME_H), fps.fps, r.procMs, f(H.T_BOARD_MS), f(H.T_LASER_MS)))
+        sb.append(governor?.let { "auto: ${it.status}" } ?: "fixed resolution").append('\n')
+        if (r.flag(H.DETECTED)) {
+            sb.append("board %d pts  rms %.2f px  margin %s  focus %s\n".format(
+                f(H.N_CORNERS).toInt(), f(H.REPROJ_RMS),
+                if (has(H.POSE_MARGIN)) "%.1fx".format(f(H.POSE_MARGIN)) else "-",
+                if (has(H.FOCUS_PCT)) "%.0f%%".format(f(H.FOCUS_PCT)) else "-"))
+            sb.append("cam X %.1f  Y %.1f  Z %.1f mm  d %.0f\n".format(
+                f(H.CAM_X), f(H.CAM_Y), f(H.CAM_Z), f(H.DISTANCE)))
+            sb.append("    roll %.1f  pitch %.1f  yaw %.1f deg\n".format(f(H.ROLL), f(H.PITCH), f(H.YAW)))
+        } else {
+            sb.append("board: not found (%d corners, %d markers)\n".format(f(H.N_CORNERS).toInt(), f(H.N_MARKERS).toInt()))
+        }
+        sb.append("K: %s  fx %.0f cx %.0f cy %.0f\n".format(
+            messages.optString("intrinsics", "?"), f(H.FX), f(H.CX), f(H.CY)))
+        when (f(H.LASER_STATE).toInt()) {
+            0 -> sb.append("laser: off")
+            1 -> sb.append("laser: none (peak %.0f)".format(f(H.LASER_PEAK)))
+            else -> {
+                sb.append("laser: %d pts  peak %.0f".format(f(H.LASER_POINTS).toInt(), f(H.LASER_PEAK)))
+                if (has(H.LASER_LENGTH)) sb.append("  on board %.0f mm @ %.0f deg".format(f(H.LASER_LENGTH), f(H.LASER_ANGLE)))
+                if (f(H.IN_VOLUME) > 0f) sb.append("  in volume %d".format(f(H.IN_VOLUME).toInt()))
+            }
+        }
+        sb.append('\n')
+        val plane = when {
+            r.flag(H.PLANE_OK) && processor.usingCalibratedPlane -> "ok (BOARD active)"
+            r.flag(H.PLANE_OK) -> "ok (stereo override)"
+            r.flag(H.PLANE_STALE) -> "STALE (camera re-calibrated)"
+            else -> "none"
+        }
+        sb.append("plane: %s  cloud %d pts %.1f MB".format(plane, f(H.CLOUD_POINTS).toInt(), f(H.CLOUD_MB)))
+        val rig = stereoRig
+        val zuptTag = if (cachedZuptEnabled) "ON" else "OFF"
+        if (rig != null) {
+            val vioSrc = if (vio?.stereoVioCamera != null) "UW-120°" else "Wide"
+            sb.append("\nstereo: %.1fmm  UW=%d  VIO=%s  ZUPT=%s".format(Locale.US, rig.baselineMm, processor.uwDeliveredFrames, vioSrc, zuptTag))
+            processor.lastStereoLaser?.let { sl ->
+                sb.append("  slaser=%d/%d (%.1fms)".format(Locale.US, sl.pointCount, sl.attemptedCount, sl.syncGapMs))
+                if (sl.planeDeltaMedianMm.isFinite()) {
+                    sb.append(" Δplane=%+.1f±%.1fmm".format(Locale.US, sl.planeDeltaMedianMm, sl.planeDeltaMadMm))
+                }
+            }
+        } else {
+            sb.append("  ZUPT=%s".format(Locale.US, zuptTag))
+        }
+        if (photoState != Photo.OFF) {
+            sb.append("\nphotos %d  %s".format(f(H.PHOTO_COUNT).toInt(), photoStateLabel(photoState)))
+            if (has(H.CAM_SPEED)) sb.append("  moving %.0f mm/s %.1f deg/s".format(f(H.CAM_SPEED), f(H.CAM_TURN)))
+        }
+        if (expert) when (mode) {
+            Mode.CAMERA -> sb.append("\ncalib %d/%d views  last rms %s".format(
+                f(H.CALIB_COUNT).toInt(), f(H.CALIB_TARGET).toInt(),
+                if (has(H.CALIB_RMS)) "%.2f px".format(f(H.CALIB_RMS)) else "-"))
+            Mode.LASER -> sb.append("\nlines %d/%d  spread %.2f  last fit %s".format(
+                f(H.PLANE_LINES).toInt(), f(H.PLANE_TARGET).toInt(), f(H.PLANE_SPREAD),
+                if (has(H.PLANE_RMS)) "%.2f mm".format(f(H.PLANE_RMS)) else "-"))
+            else -> {}
+        }
         if (th != null && (th.tempC.isFinite() || th.thermalStatus > 0)) {
             val thLbl = when (th.level) {
                 DeviceThermalMonitor.Level.HOT -> "HOT (info only)"
@@ -596,8 +590,26 @@ internal fun MainActivity.openStepConfirmed(s: Step) {
 internal fun MainActivity.shouldForceSplatAutofocus(inSplat: Boolean): Boolean =
     CaptureModePolicy.evaluate(captureModeState(inSplat = inSplat)).forceSplatAutofocus
 
-internal fun MainActivity.syncSplatCameraMode() {
+internal fun MainActivity.syncSplatCameraMode(force: Boolean = true) {
     val st = settings ?: return
+    val lockedAutoPlane = processor.autoLaserPlane.lockedPlane
+    val liveMeshOn = isLiveMeshReady && liveMesh.active
+    val inBoardFreeCheck = !expert && readiness.isCalibStep(wizard.step) && st.calibWorkflow == AppSettings.CalibWorkflow.BOARD_FREE
+    if (!force && !inBoardFreeCheck) {
+        val key = "${wizard.step.ordinal}|$expert|$captureBoard|${photoDir != null}|${splatSession != null}|" +
+            "${fusionPass.ordinal}|$preScanVioActive|$planeRefitMarksRequested|${processor.usingCalibratedPlane}|" +
+            "${lockedAutoPlane?.source}|${processor.hasUnsavedAutoPlane}|${processor.targetTracker.isLocked}|" +
+            "$liveMeshOn|${livePoseMode.ordinal}|${zuptCalibDialog?.isShowing == true}|" +
+            "${imuTrustCalibDialog?.isShowing == true}|$pdafCalibActive|$fullRigCalibActive|$focusCurveActive|" +
+            "${st.focusMode.ordinal}|${st.manualFocus}|${st.calibWorkflow.ordinal}|${st.stereoLaserEnabled}|" +
+            "${laserEnabled()}|${stereoRig != null}|${vio?.tracking == true}|${focusTargetMm()?.toInt() ?: -1}|" +
+            "${st.captureRangeEnabled}|${st.captureToleranceCm}|${st.laserMaxDepthCm}|${st.laserColor}|" +
+            "${kFocusDiopters.toBits()}|${autoBoxStage.ordinal}"
+        if (key == lastSplatSyncKey) return
+        lastSplatSyncKey = key
+    } else {
+        lastSplatSyncKey = ""
+    }
     val decision = CaptureModePolicy.evaluate(captureModeState(st))
     val suppressLaser = decision.suppressLaser
     val wantAf = decision.forceSplatAutofocus
@@ -692,7 +704,7 @@ internal fun MainActivity.renderWizard() {
     val rd = r?.let { readinessOf(it) } ?: readiness
     readiness = rd
     val step = wizard.update(rd)
-    syncSplatCameraMode()
+    syncSplatCameraMode(force = false)
     if (modeFor(step) != mode) {
         // setMode renders the panel itself, from a newer frame than r
         setMode(modeFor(step), keepSession = true)
@@ -1617,7 +1629,7 @@ internal fun MainActivity.renderWizard() {
                 )
                 pcRes != null -> listOf(
                     if (!pcRes.isGaussianSplat) {
-                        Act("Tune Mesh (PC)") { openPcMeshStudio(pcRes.jobId, offloadDir) }
+                        Act("Live Studio (PC)") { openPcMeshStudio(pcRes.jobId, offloadDir) }
                     } else {
                         Act("Open Splat") { openResultFile(pcRes.viewerFile, true) }
                     },
@@ -1977,7 +1989,7 @@ internal fun MainActivity.renderDoneStatusCard(titleResId: Int, body: String) {
     when {
         pcRes != null -> {
             if (!pcRes.isGaussianSplat) {
-                primaryLabel = "Tune Mesh (PC)"
+                primaryLabel = "Live Studio (PC)"
                 primaryIsCloud = true
                 primaryAct = { openPcMeshStudio(pcRes.jobId, offloadDir) }
                 secList += (if (pcRes.objectFile != null) "Object Only" else "Open Cloud") to {

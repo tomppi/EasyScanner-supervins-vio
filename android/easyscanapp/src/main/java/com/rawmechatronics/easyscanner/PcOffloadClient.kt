@@ -130,12 +130,16 @@ object PcOffloadClient {
         val minVoxelHits: Int = 1,
         val antiKnot: Boolean = true,
         val mlsPasses: Int = 2,
-        val mlsRadiusMm: Float = 2.5f,
-        val sorSigma: Float = 1.5f,
-        val albedoStepFilter: Boolean = true,
+        val mlsRadiusMm: Float = 2.2f,
+        val sorSigma: Float = 0.0f,
+        val albedoStepFilter: Boolean = false,
         val taubinIters: Int = 1,
         val sssCompMm: Float = 0.0f,
-        val sssWallOnly: Boolean = true,
+        val sssWallOnly: Boolean = false,
+        val quadMls: Boolean = true,
+        val quadFlatSnr: Float = 1.6f,
+        val floaterCullMm: Float = 0.0f,
+        val previewStride: Int = 1,
         val colorize: Boolean = false,
         val saveAs: String = "",
     ) {
@@ -156,9 +160,31 @@ object PcOffloadClient {
             .put("taubin_iters", taubinIters)
             .put("sss_comp_mm", sssCompMm.toDouble())
             .put("sss_wall_only", sssWallOnly)
+            .put("quad_mls", quadMls)
+            .put("quad_flat_snr", quadFlatSnr.toDouble())
+            .put("floater_cull_mm", floaterCullMm.toDouble())
+            .put("preview_stride", previewStride.coerceIn(1, 6))
             .put("colorize", colorize)
             .put("save_as", saveAs)
     }
+
+    data class CloudCleanResult(
+        val plyBytes: ByteArray,
+        val points: Int,
+        val inputPoints: Int,
+        val floatersDropped: Int,
+        val solveMs: Long,
+        val cleanMs: Long,
+        val baseCacheHit: Boolean,
+        val cacheHit: Boolean,
+        val source: String,
+        val previewStride: Int = 1,
+        val superseded: Boolean = false,
+        val antiKnot: Boolean = true,
+        val sssCompMm: Float = 0f,
+        val flatSnr: Float = 1.6f,
+        val floaterCullMm: Float = 0f,
+    )
 
     data class RemeshResult(
         val plyBytes: ByteArray,
@@ -188,6 +214,8 @@ object PcOffloadClient {
         val cacheBytes: Long,
         val outputBytes: Long,
         val canLiveMesh: Boolean,
+        val canReprocess: Boolean = false,
+        val progressPct: Int = 0,
         val artifactsCount: Int,
     )
 
@@ -245,6 +273,8 @@ object PcOffloadClient {
                             cacheBytes = o.optLong("cache_bytes", 0L),
                             outputBytes = o.optLong("output_bytes", 0L),
                             canLiveMesh = o.optBoolean("can_live_mesh", false),
+                            canReprocess = o.optBoolean("can_reprocess", false),
+                            progressPct = o.optInt("progress_pct", 0),
                             artifactsCount = o.optInt("artifacts_count", 0),
                         ),
                     )
@@ -300,6 +330,38 @@ object PcOffloadClient {
     /** Trims heavy raw `input/` frames from a PC job (keeping `mesh_cache` & `output`) and returns freed bytes. */
     fun trimPcJobRaw(baseUrl: String, jobId: String): Long =
         postStorageAction(baseUrl, "/jobs/$jobId/trim_raw").optLong("freed_bytes", 0L)
+
+    /** Queues an in-place full GPU reprocess of an existing PC job using its saved raw `frames_raw.csv`. */
+    fun reprocessPcJob(baseUrl: String, jobId: String, modeOverride: String = ""): JobStatus {
+        val cleanBase = normalizeBaseUrl(baseUrl)
+        val payload = JSONObject()
+            .apply { if (modeOverride.isNotBlank()) put("mode", modeOverride) }
+            .toString()
+            .toByteArray(StandardCharsets.UTF_8)
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$cleanBase/jobs/$jobId/reprocess").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 5000
+                readTimeout = 30_000
+                setFixedLengthStreamingMode(payload.size)
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+            }
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                val err = runCatching { JSONObject(body).optString("error") }.getOrNull().orEmpty()
+                throw IOException(err.ifBlank { "PC reprocess HTTP $code: ${body.take(140)}" })
+            }
+            return parseJobStatus(body)
+        } finally {
+            conn?.disconnect()
+        }
+    }
 
     /** Purges all old calibration bundles under `work/calibrations/` on the PC and returns `(count, freedBytes)`. */
     fun purgePcCalibrations(baseUrl: String): Pair<Int, Long> {
@@ -450,6 +512,66 @@ object PcOffloadClient {
                 antiKnot = conn.getHeaderField("X-Mesh-Anti-Knot")?.let { it == "1" } ?: params.antiKnot,
                 cleanMs = conn.getHeaderField("X-Mesh-Clean-Ms")?.toLongOrNull() ?: 0L,
                 cellMm = conn.getHeaderField("X-Mesh-Cell-Mm")?.toFloatOrNull() ?: 0f,
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * Streams an interactive tuned point cloud `.ply` directly from `POST /jobs/{id}/reclean_cloud`.
+     * Returns `superseded = true` when the server skipped a stale drag request (`HTTP 409`).
+     */
+    fun requestLiveCloudClean(
+        baseUrl: String,
+        jobId: String,
+        params: RemeshParams,
+        timeoutMs: Int = 90_000,
+    ): CloudCleanResult {
+        val cleanBase = normalizeBaseUrl(baseUrl)
+        val payload = params.toJson().toString().toByteArray(StandardCharsets.UTF_8)
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$cleanBase/jobs/$jobId/reclean_cloud").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 5000
+                readTimeout = timeoutMs
+                setFixedLengthStreamingMode(payload.size)
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/octet-stream")
+            }
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            if (code == 409) {
+                return CloudCleanResult(
+                    plyBytes = ByteArray(0), points = 0, inputPoints = 0, floatersDropped = 0,
+                    solveMs = 0L, cleanMs = 0L, baseCacheHit = false, cacheHit = false,
+                    source = params.source, previewStride = params.previewStride, superseded = true,
+                )
+            }
+            if (code !in 200..299) {
+                val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val errMsg = runCatching { JSONObject(errBody).optString("error") }.getOrNull().orEmpty()
+                throw IOException(errMsg.ifBlank { "PC cloud clean HTTP $code" })
+            }
+            val bytes = conn.inputStream.use { it.readBytes() }
+            return CloudCleanResult(
+                plyBytes = bytes,
+                points = conn.getHeaderField("X-Cloud-Points")?.toIntOrNull() ?: 0,
+                inputPoints = conn.getHeaderField("X-Cloud-Input-Points")?.toIntOrNull() ?: 0,
+                floatersDropped = conn.getHeaderField("X-Cloud-Floaters-Dropped")?.toIntOrNull() ?: 0,
+                solveMs = conn.getHeaderField("X-Cloud-Solve-Ms")?.toLongOrNull() ?: 0L,
+                cleanMs = conn.getHeaderField("X-Cloud-Clean-Ms")?.toLongOrNull() ?: 0L,
+                baseCacheHit = conn.getHeaderField("X-Cloud-Base-Hit") == "1",
+                cacheHit = conn.getHeaderField("X-Cloud-Cache-Hit") == "1",
+                source = conn.getHeaderField("X-Cloud-Source") ?: params.source,
+                previewStride = conn.getHeaderField("X-Cloud-Preview-Stride")?.toIntOrNull() ?: params.previewStride,
+                superseded = false,
+                antiKnot = conn.getHeaderField("X-Cloud-Anti-Knot")?.let { it == "1" } ?: params.antiKnot,
+                sssCompMm = conn.getHeaderField("X-Cloud-Sss-Mm")?.toFloatOrNull() ?: params.sssCompMm,
+                flatSnr = conn.getHeaderField("X-Cloud-Flat-Snr")?.toFloatOrNull() ?: params.quadFlatSnr,
+                floaterCullMm = conn.getHeaderField("X-Cloud-Floater-Mm")?.toFloatOrNull() ?: params.floaterCullMm,
             )
         } finally {
             conn?.disconnect()
@@ -684,6 +806,7 @@ object PcOffloadClient {
             it.kind in DOWNLOADABLE_ARTIFACT_KINDS ||
                 it.name.equals("laser-mesh.ply", ignoreCase = true) ||
                 it.name.equals("object-only.ply", ignoreCase = true) ||
+                it.name.equals("object-clean.ply", ignoreCase = true) ||
                 it.name.equals("object-mesh.ply", ignoreCase = true)
         }
 
@@ -1026,9 +1149,10 @@ object PcOffloadClient {
             }
             downloaded += dstSessionFile
 
-            if (art.kind in setOf("ply", "mesh_ply", "object_ply", "object_mesh_ply", "splat_ply", "splat") ||
+            if (art.kind in setOf("ply", "mesh_ply", "object_ply", "object_clean_ply", "object_mesh_ply", "splat_ply", "splat") ||
                 art.name.equals("laser-mesh.ply", ignoreCase = true) ||
                 art.name.equals("object-only.ply", ignoreCase = true) ||
+                art.name.equals("object-clean.ply", ignoreCase = true) ||
                 art.name.equals("object-mesh.ply", ignoreCase = true)
             ) {
                 if (copyFileToDownloads(ctx, dstSessionFile, sessionDir.name)) {
@@ -1040,8 +1164,10 @@ object PcOffloadClient {
 
                 if (art.kind == "object_mesh_ply" || art.name.equals("object-mesh.ply", ignoreCase = true)) {
                     objectMeshFile = dstSessionFile
-                } else if (art.kind == "object_ply" || art.name.equals("object-only.ply", ignoreCase = true)) {
+                } else if (art.kind == "object_clean_ply" || art.name.equals("object-clean.ply", ignoreCase = true)) {
                     objectFile = dstSessionFile
+                } else if (art.kind == "object_ply" || art.name.equals("object-only.ply", ignoreCase = true)) {
+                    if (objectFile == null) objectFile = dstSessionFile
                 } else if (art.kind == "mesh_ply" || art.name.equals("laser-mesh.ply", ignoreCase = true)) {
                     meshFile = dstSessionFile
                 } else if (art.kind == "splat_ply") {
@@ -1207,18 +1333,26 @@ object PcOffloadClient {
         )
     }
 
-    private val DOWNLOADABLE_ARTIFACT_KINDS = setOf("ply", "mesh_ply", "object_ply", "object_mesh_ply", "splat_ply", "splat", "report")
+    private val DOWNLOADABLE_ARTIFACT_KINDS = setOf("ply", "mesh_ply", "object_ply", "object_clean_ply", "object_mesh_ply", "splat_ply", "splat", "report")
 
     private val DEFAULT_EXCLUDES = setOf(
         "raw-preview.ply",
         "laser-only.ply",
         "laser-mesh.ply",
+        "laser-tuned.ply",
+        "laser-tuned.stl",
+        "laser-cloud-tuned.ply",
         "object-only.ply",
+        "object-clean.ply",
         "object-mesh.ply",
+        "object-tuned.ply",
+        "object-tuned.stl",
+        "object-cloud-tuned.ply",
         "fusion-cloud.ply",
         "splat.ply",
         "scene.splat",
         "exported.json",
+        "pc_reconstruction_report.json",
         JOB_STATE_FILE,
     )
 }

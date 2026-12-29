@@ -18,6 +18,7 @@
 //! triangle filter (centred siting, weights 9/3/3/1) — the same smooth profile
 //! the desktop prototype got from its JPEG decoder.
 
+#[cfg(not(target_os = "android"))]
 use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +97,7 @@ impl YuvFrame<'_> {
 /// Zero-copy ROI view over either a full `YuvFrame` or `GpuPass1Output`'s `HOST_CACHED`
 /// `[y0..y1)` / `[cy_lo..=cy_hi]` staging buffers so CPU Phase 2 reads L1/L2-cached RAM
 /// with 0.000-bit difference and zero uncached Camera2 Gralloc DMA-BUF random loads.
+#[cfg(any(not(target_os = "android"), test))]
 #[derive(Clone, Copy)]
 struct CachedRoiYuv<'a> {
     width: usize,
@@ -110,6 +112,7 @@ struct CachedRoiYuv<'a> {
     uv_pixel_stride: usize,
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 impl<'a> CachedRoiYuv<'a> {
     #[inline(always)]
     fn from_frame(f: &YuvFrame<'a>) -> Self {
@@ -202,6 +205,7 @@ fn chroma_offsets_16(u16: i32, v16: i32) -> (i32, i32, i32) {
 
 /// 16-bit Q8.8 fixed-point `(R-Y, G-Y, B-Y)` from chroma in 1/16 units (1.0 RGB level = 256).
 /// Matches `laser_pass1.comp::eval_pixel` bit-for-bit with 256x finer precision than integer RGB.
+#[cfg(any(not(target_os = "android"), test))]
 #[inline(always)]
 fn chroma_offsets_16_q8(u16: i32, v16: i32) -> (i32, i32, i32) {
     let cb = u16 - 128 * 16;
@@ -217,6 +221,7 @@ fn chroma_offsets_16_q8(u16: i32, v16: i32) -> (i32, i32, i32) {
 /// high-ISO noise stays cleanly rejected, while bright surfaces (`mx = 165*256..240*256`, e.g. white
 /// PLA / AESUB spray / beige ceramic / sunlit paper) taper smoothly down to `min(min_sat, 22)` so
 /// real additive laser stripes on bright surfaces are never mathematically blocked by HSV wash-out.
+#[cfg(any(not(target_os = "android"), test))]
 #[inline(always)]
 fn response_q8(r: i32, g: i32, b: i32, color: LaserColor, min_sat: i32) -> u16 {
     let mx = r.max(g).max(b);
@@ -286,6 +291,7 @@ fn response(r: i32, g: i32, b: i32, color: LaserColor, min_sat: i32) -> u8 {
 /// blend `t*A + (1-t)*B` satisfies `dom <= max(dom_l, dom_r)`, `excess <= max(ex_l, ex_r)`, AND
 /// `Y <= max(Y_l, Y_r)`. A physical additive laser adds photons, raising luma above its shoulders
 /// even when the dominant channel clips at 255 and `R - G` dips on saturated white-hot / magenta cores.
+#[cfg(any(not(target_os = "android"), test))]
 #[inline(always)]
 fn is_chroma_blend_seam(
     center: [u8; 3],
@@ -332,6 +338,7 @@ fn is_chroma_blend_seam(
 /// laser line sitting *on top of* a bright red object pop out cleanly via bidirectional `R` / luma
 /// prominence. Returns `(ridge_ok, max_shoulder_resp)` so the caller can also subtract any
 /// underlying colored-object baseline from the centroid pedestal.
+#[cfg(any(not(target_os = "android"), test))]
 #[inline(always)]
 fn bidirectional_ridge_check(
     cand_v: u16,
@@ -376,6 +383,7 @@ fn bidirectional_ridge_check(
 /// Shared row-axis ridge peak extractor (Pass 1b) used identically by both CPU Pass 1 and
 /// Vulkan GPU Pass 1 so saturated white-core restoration, plateau expansion, bRCE ridge checks,
 /// FWHM/centroiding, chroma-blend seam rejection, and secondary peak selection are bit-exact.
+#[cfg(any(not(target_os = "android"), test))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn extract_row_peaks_from_resp(
@@ -798,85 +806,14 @@ impl CorridorPolicy {
 }
 
 /// Minimum ROI pixel area for automatic GPU dispatch (~1.1% of 1920x1440; small 3D Scan Boxes stay on GPU).
+#[cfg(not(target_os = "android"))]
 const GPU_MIN_ROI_AREA: usize = 30_000;
 
 const MAX_PEAKS_PER_LINE: usize = 6;
+#[cfg(not(target_os = "android"))]
 const MAX_SCAN_ATTEMPTS: usize = 8;
+#[cfg(not(target_os = "android"))]
 static INIT_LASER_RAYON: std::sync::Once = std::sync::Once::new();
-
-#[cfg(target_os = "android")]
-fn pin_laser_rayon_worker_to_big_laser() {
-    unsafe extern "C" {
-        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
-        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const usize) -> i32;
-    }
-    unsafe {
-        let _ = setpriority(0, 0, -4);
-    }
-    let read_sys = |path: &str| -> Option<u64> {
-        std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok().filter(|&v| v > 0)
-    };
-    let mut scores: Vec<(u64, usize)> = Vec::new();
-    for cpu in 0..16usize {
-        if let Some(s) = read_sys(&format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity"))
-            .or_else(|| read_sys(&format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq")))
-        {
-            scores.push((s, cpu));
-        }
-    }
-    if scores.len() < 4 {
-        return;
-    }
-    scores.sort_unstable();
-    let mut tiers: Vec<(u64, Vec<usize>)> = Vec::new();
-    for (s, cpu) in scores {
-        if let Some(last) = tiers.last_mut() {
-            if (s - last.0) * 20 <= last.0 {
-                last.1.push(cpu);
-                continue;
-            }
-        }
-        tiers.push((s, vec![cpu]));
-    }
-    if tiers.len() < 2 {
-        return;
-    }
-    // Pin Rayon's 2 laser workers 1:1 to dedicated `BIG_LASER` (lower half of BIG, e.g. cpu3..4)
-    // so `par_iter` barriers are never preempted by `vio-vis` (`PRIME`) or `vio-stlk` (`BIG_VIO`),
-    // with automatic fallback to `BIG` and per-core online `fast_all` probing if any core is gated.
-    let big: Vec<usize> = if tiers.len() >= 3 {
-        tiers[1..tiers.len() - 1].iter().flat_map(|t| t.1.iter().copied()).collect()
-    } else {
-        tiers[1].1.clone()
-    };
-    let fast_all: Vec<usize> = tiers[1..].iter().flat_map(|t| t.1.iter().copied()).collect();
-    if fast_all.is_empty() {
-        return;
-    }
-    let big_laser: &[usize] = if big.len() >= 2 { &big[..big.len() / 2] } else { &big[..] };
-    let bits_per_word = std::mem::size_of::<usize>() * 8;
-    let try_pin = |cpus: &[usize]| -> bool {
-        if cpus.is_empty() {
-            return false;
-        }
-        let mut mask = [0usize; 16];
-        let mut any = false;
-        for &cpu in cpus {
-            let word = cpu / bits_per_word;
-            let bit = cpu % bits_per_word;
-            if word < mask.len() {
-                mask[word] |= 1usize << bit;
-                any = true;
-            }
-        }
-        any && unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) == 0 }
-    };
-    if try_pin(big_laser) || try_pin(&big) || try_pin(&fast_all) {
-        return;
-    }
-    let allowed_fast: Vec<usize> = fast_all.into_iter().filter(|&c| try_pin(&[c])).collect();
-    let _ = try_pin(&allowed_fast);
-}
 
 /// Exact u64 / u32 -> f32 matching `laser_steger_1d.comp::peak_pos_at` bit-for-bit (0 ULP).
 #[inline(always)]
@@ -930,6 +867,7 @@ impl LinePeaks {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Default)]
 struct Band {
     col_val: Vec<u16>,
@@ -952,22 +890,32 @@ struct Band {
 /// allocates nothing once warmed up.
 #[derive(Default)]
 pub struct LaserDetector {
+    #[cfg(not(target_os = "android"))]
     resp: Vec<u16>,
+    #[cfg(not(target_os = "android"))]
     resp_w: usize,
+    #[cfg(not(target_os = "android"))]
     resp_h: usize,
     /// Per-row dirty `[lo, hi)` column span in `resp` from the previous frame,
     /// so we clear only pixels actually written rather than zeroing megabytes of DRAM.
+    #[cfg(not(target_os = "android"))]
     row_dirty: Vec<(u32, u32)>,
     /// Reusable coarse 64-bucket horizontal activity bitmask per 16-row strip (1.5 KB at 4080x3060)
     /// used on >3.5 MP frames to skip empty background regions before full-res chroma upsampling.
+    #[cfg(not(target_os = "android"))]
     coarse_raw: Vec<u64>,
+    #[cfg(not(target_os = "android"))]
     coarse_masks: Vec<u64>,
     row_peaks: Vec<LinePeaks>,
     col_peaks: Vec<LinePeaks>,
+    #[cfg(not(target_os = "android"))]
     bands: Vec<Band>,
     col_val: Vec<u16>,
+    #[cfg(not(target_os = "android"))]
     col_row: Vec<u32>,
+    #[cfg(not(target_os = "android"))]
     col_y_lo: Vec<u32>,
+    #[cfg(not(target_os = "android"))]
     col_y_hi: Vec<u32>,
     col_pts: Vec<[f32; 2]>,
     col_ref_pts: Vec<[f32; 2]>,
@@ -987,6 +935,7 @@ pub struct LaserDetector {
     gpu_s1_wall_sum_ms: f64,
     gpu_stg_wall_sum_ms: f64,
     gpu_stg_hits: u64,
+    gpu_hw_ts_samples: u64,
     gpu_fill_hw_sum_ms: f64,
     gpu_p1_hw_sum_ms: f64,
     gpu_rpk_hw_sum_ms: f64,
@@ -1088,7 +1037,9 @@ impl LaserDetector {
         let min_sep = (win * 2).max(8);
         let min_col_v_without_halo: u16 =
             ((low_min_mass * 256.0) / (2 * win + 1) as f32).floor().clamp(0.0, 65535.0) as u16;
+        #[cfg(not(target_os = "android"))]
         let cw = (w / 2).max(1);
+        #[cfg(not(target_os = "android"))]
         let ch = (h / 2).max(1);
         let is_red = color != LaserColor::Green;
         // Exact convex chroma fast-reject thresholds (in ×4 units of u4, v4):
@@ -1466,10 +1417,6 @@ impl LaserDetector {
             let _ = rayon::ThreadPoolBuilder::new()
                 .num_threads(2)
                 .thread_name(|i| format!("es-laser-{i}"))
-                .start_handler(|_| {
-                    #[cfg(target_os = "android")]
-                    pin_laser_rayon_worker_to_big_laser();
-                })
                 .build_global();
         });
         if self.resp_w != w || self.resp_h != h {
@@ -2603,30 +2550,34 @@ impl LaserDetector {
         if gpu.last_steger_ran {
             self.gpu_stg_hits += 1;
         }
-        self.gpu_fill_hw_sum_ms += gpu.last_fill_gpu_ms as f64;
-        self.gpu_p1_hw_sum_ms += gpu.last_pass1_gpu_ms as f64;
-        self.gpu_rpk_hw_sum_ms += gpu.last_row_pk_gpu_ms as f64;
-        self.gpu_cred_hw_sum_ms += gpu.last_col_red_gpu_ms as f64;
-        self.gpu_csf_hw_sum_ms += gpu.last_col_sf_gpu_ms as f64;
-        self.gpu_csat_hw_sum_ms += gpu.last_col_sat_gpu_ms as f64;
-        self.gpu_cpk_hw_sum_ms += gpu.last_col_pk_gpu_ms as f64;
-        self.gpu_stg_hw_sum_ms += gpu.last_steger_gpu_ms as f64;
+        if gpu.last_ts_sampled {
+            self.gpu_hw_ts_samples += 1;
+            self.gpu_fill_hw_sum_ms += gpu.last_fill_gpu_ms as f64;
+            self.gpu_p1_hw_sum_ms += gpu.last_pass1_gpu_ms as f64;
+            self.gpu_rpk_hw_sum_ms += gpu.last_row_pk_gpu_ms as f64;
+            self.gpu_cred_hw_sum_ms += gpu.last_col_red_gpu_ms as f64;
+            self.gpu_csf_hw_sum_ms += gpu.last_col_sf_gpu_ms as f64;
+            self.gpu_csat_hw_sum_ms += gpu.last_col_sat_gpu_ms as f64;
+            self.gpu_cpk_hw_sum_ms += gpu.last_col_pk_gpu_ms as f64;
+            self.gpu_stg_hw_sum_ms += gpu.last_steger_gpu_ms as f64;
+        }
         self.gpu_detect_sum_ms += detect_ms;
         const LOG_EVERY: u64 = 30;
         if self.gpu_frames == 1 || self.gpu_frames % LOG_EVERY == 0 {
             let denom = if self.gpu_frames == 1 { 1.0 } else { LOG_EVERY as f64 };
+            let hw_denom = self.gpu_hw_ts_samples.max(1) as f64;
             let up = self.gpu_up_sum_ms / denom;
             let wall = self.gpu_disp_sum_ms / denom;
             let s1_w = self.gpu_s1_wall_sum_ms / denom;
             let stg_w = self.gpu_stg_wall_sum_ms / denom;
-            let fill_hw = self.gpu_fill_hw_sum_ms / denom;
-            let p1_hw = self.gpu_p1_hw_sum_ms / denom;
-            let rpk_hw = self.gpu_rpk_hw_sum_ms / denom;
-            let cred_hw = self.gpu_cred_hw_sum_ms / denom;
-            let csf_hw = self.gpu_csf_hw_sum_ms / denom;
-            let csat_hw = self.gpu_csat_hw_sum_ms / denom;
-            let cpk_hw = self.gpu_cpk_hw_sum_ms / denom;
-            let stg_hw = self.gpu_stg_hw_sum_ms / denom;
+            let fill_hw = self.gpu_fill_hw_sum_ms / hw_denom;
+            let p1_hw = self.gpu_p1_hw_sum_ms / hw_denom;
+            let rpk_hw = self.gpu_rpk_hw_sum_ms / hw_denom;
+            let cred_hw = self.gpu_cred_hw_sum_ms / hw_denom;
+            let csf_hw = self.gpu_csf_hw_sum_ms / hw_denom;
+            let csat_hw = self.gpu_csat_hw_sum_ms / hw_denom;
+            let cpk_hw = self.gpu_cpk_hw_sum_ms / hw_denom;
+            let stg_hw = self.gpu_stg_hw_sum_ms / hw_denom;
             let hw_sum = fill_hw + p1_hw + rpk_hw + cred_hw + csf_hw + csat_hw + cpk_hw + stg_hw;
             let det = self.gpu_detect_sum_ms / denom;
             let cpu_rest = (det - up - wall).max(0.0);
@@ -2664,6 +2615,7 @@ impl LaserDetector {
             self.gpu_s1_wall_sum_ms = 0.0;
             self.gpu_stg_wall_sum_ms = 0.0;
             self.gpu_stg_hits = 0;
+            self.gpu_hw_ts_samples = 0;
             self.gpu_fill_hw_sum_ms = 0.0;
             self.gpu_p1_hw_sum_ms = 0.0;
             self.gpu_rpk_hw_sum_ms = 0.0;
@@ -6977,6 +6929,149 @@ mod tests {
         if gpu.stats.gpu_used {
             assert!(ok_g);
             assert_eq!(out_c, out_g, "blooming skirt CPU vs GPU mismatch");
+        }
+    }
+
+    #[test]
+    fn subgroup_boundaries_uniform_vs_tilted_roi_and_horiz_sat_match_gpu() {
+        // Guards against two Adreno 740 / 1920x1440 regressions:
+        //   1. Adreno Vulkan 1.3 drivers report `gl_NumSubgroups == 1` even for 128/256-thread
+        //      workgroups, silently dropping Subgroup 1 (`tile_tid 64..127`, second 256 px of
+        //      every 512-px tile) unless subgroup count is derived from `gl_WorkGroupSize.x`.
+        //   2. `laser_col_reduce.comp` `!is_halo_anchor` `has_y215` gating, `sub_min` flat-walk
+        //      skipping, and `uniform_rect_roi` (`uv_swap` bit 2) fast-path vs non-uniform tilted
+        //      ROIs must all stay bit-exact with CPU.
+        let (w, h) = (1920usize, 1440usize);
+        let full = Roi::full(w, h);
+        let p = LaserParams {
+            color: LaserColor::Green,
+            thresh: 20,
+            min_sat: 60,
+            ..LaserParams::default()
+        };
+
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+
+        let mut out_c = Vec::new();
+        let mut out_g = Vec::new();
+
+        // 1. Subgroup-boundary x-sweep covering both sg=0 (tile_tid < 64) and sg=1 (tile_tid >= 64)
+        for &cx in &[100.3f64, 256.3, 380.3, 800.3, 1250.3, 1340.3, 1800.3] {
+            let img = TestImage::new(w, h, |x, y| {
+                let d = (x as f64 - cx).abs();
+                let bg = [
+                    55.0 + ((x * 7 + y * 13) % 25) as f64,
+                    58.0 + ((x * 11 + y * 5) % 25) as f64,
+                    38.0 + ((x * 3 + y * 17) % 20) as f64,
+                ];
+                if d <= 4.0 {
+                    [if d < 2.0 { 45 } else { 2 }, 255, 255]
+                } else if d <= 10.0 {
+                    let k = (-((d - 4.0) * (d - 4.0)) / (2.0 * 2.5 * 2.5)).exp();
+                    [
+                        (bg[0] * (1.0 - k)).round() as u8,
+                        (bg[1] * (1.0 - k) + 254.0 * k).round().min(255.0) as u8,
+                        (bg[2] * (1.0 - k) + 230.0 * k).round().min(255.0) as u8,
+                    ]
+                } else {
+                    [bg[0] as u8, bg[1] as u8, bg[2] as u8]
+                }
+            });
+            out_c.clear();
+            assert!(cpu.detect(&img.frame(), &full, &p, &mut out_c), "CPU failed at cx={cx}");
+            assert_eq!(out_c.len(), h, "CPU expected {h} pts at cx={cx}");
+
+            out_g.clear();
+            let ok_g = gpu.detect(&img.frame(), &full, &p, &mut out_g);
+            if gpu.stats.gpu_used {
+                assert!(ok_g, "GPU failed at cx={cx}");
+                assert_eq!(out_c, out_g, "GPU vs CPU mismatch at cx={cx}");
+                assert_eq!(cpu.stats.peak, gpu.stats.peak, "peak mismatch at cx={cx}");
+            }
+        }
+
+        // 2. Blooming vertical laser with both uniform tracked ROI (`uv_swap & 4 != 0`) and
+        //    non-uniform tilted epipolar ROI (`uv_swap & 4 == 0`), exercising `sub_min` flat-walk
+        //    skipping and per-row `roi_spans` gating.
+        let img_bloom = TestImage::new(w, h, |x, y| {
+            let d = (x as f64 - 1375.4).abs();
+            let bg = [
+                65.0 + ((x * 7 + y * 13) % 30) as f64,
+                72.0 + ((x * 11 + y * 5) % 30) as f64,
+                42.0 + ((x * 3 + y * 17) % 25) as f64,
+            ];
+            if d <= 3.0 {
+                [238, 255, 255]
+            } else if d <= 7.0 {
+                let t = (d - 3.0) / 4.0;
+                [(238.0 * (1.0 - t) + 120.0 * t) as u8, 255, 255]
+            } else if d <= 14.0 {
+                let k = (-((d - 7.0) * (d - 7.0)) / (2.0 * 3.0 * 3.0)).exp();
+                [
+                    (bg[0] * (1.0 - k)).round() as u8,
+                    (bg[1] * (1.0 - k) + 220.0 * k).round().min(255.0) as u8,
+                    (bg[2] * (1.0 - k) + 190.0 * k).round().min(255.0) as u8,
+                ]
+            } else {
+                [bg[0] as u8, bg[1] as u8, bg[2] as u8]
+            }
+        });
+        let uniform_roi = Roi { y0: 0, spans: vec![(1247, 1503); h] };
+        let tilted_roi = Roi {
+            y0: 0,
+            spans: (0..h)
+                .map(|y| {
+                    let cx = 1280 + (y / 10);
+                    ((cx - 120) as u32, (cx + 120).min(w) as u32)
+                })
+                .collect(),
+        };
+        for (label, roi) in [("uniform_tracked", &uniform_roi), ("tilted_epipolar", &tilted_roi)] {
+            out_c.clear();
+            assert!(cpu.detect(&img_bloom.frame(), roi, &p, &mut out_c), "CPU failed on {label}");
+            out_g.clear();
+            let ok_g = gpu.detect(&img_bloom.frame(), roi, &p, &mut out_g);
+            if gpu.stats.gpu_used {
+                assert!(ok_g, "GPU failed on {label}");
+                assert_eq!(out_c, out_g, "GPU vs CPU mismatch on {label}");
+            }
+        }
+
+        // 3. Horizontal saturated white-core blooming laser: exercises `has_y215` `!is_halo_anchor`
+        //    gating + `col_sat_find` + `col_sat_apply` + `col_peaks` parity.
+        let img_horiz = TestImage::new(w, h, |x, y| {
+            let d = (y as f64 - 720.4).abs();
+            let bg = [
+                55.0 + ((x * 7 + y * 13) % 25) as f64,
+                58.0 + ((x * 11 + y * 5) % 25) as f64,
+                38.0 + ((x * 3 + y * 17) % 20) as f64,
+            ];
+            if d <= 2.5 {
+                [245, 255, 255]
+            } else if d <= 6.0 {
+                [110, 255, 255]
+            } else if d <= 12.0 {
+                let k = (-((d - 6.0) * (d - 6.0)) / (2.0 * 2.5 * 2.5)).exp();
+                [
+                    (bg[0] * (1.0 - k)).round() as u8,
+                    (bg[1] * (1.0 - k) + 230.0 * k).round().min(255.0) as u8,
+                    (bg[2] * (1.0 - k) + 200.0 * k).round().min(255.0) as u8,
+                ]
+            } else {
+                [bg[0] as u8, bg[1] as u8, bg[2] as u8]
+            }
+        });
+        out_c.clear();
+        assert!(cpu.detect(&img_horiz.frame(), &full, &p, &mut out_c));
+        assert!(out_c.len() >= 1880, "horiz sat stripe missed points: {}", out_c.len());
+        out_g.clear();
+        let ok_g = gpu.detect(&img_horiz.frame(), &full, &p, &mut out_g);
+        if gpu.stats.gpu_used {
+            assert!(ok_g);
+            assert_eq!(out_c, out_g, "horiz sat GPU vs CPU mismatch");
         }
     }
 }

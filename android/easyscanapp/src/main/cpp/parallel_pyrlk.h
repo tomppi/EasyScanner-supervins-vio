@@ -14,6 +14,7 @@
 
 #include "cpu_topology.h"
 #include "optical_flow_pyr_pool.h"
+#include "vk_compute_hub.h"
 
 namespace supervins {
 
@@ -313,6 +314,99 @@ inline void parallelCalcOpticalFlowPyrLKStereo(
     int flags = 0) {
   ParallelPyrLkPool::stereoInstance().calcOpticalFlowPyrLK(
       pyr0, pyr1, prevPts, nextPts, status, err, winSize, maxLevel, criteria, flags);
+}
+
+/// Hybrid GPU-resident / CPU fallback optical-flow pyramid handle.
+/// On Android with Vulkan 1.3 `pyr_lk`, only `gpu` is populated (zero CPU readback, zero
+/// `PyramidSlabPool` allocation); host builds and legacy fallback paths populate `cpu`.
+struct VioPyr {
+  VkComputeHub::GpuPyrPtr gpu;
+  std::vector<cv::Mat> cpu;
+
+  bool empty() const { return !gpu && cpu.empty(); }
+  void clear() {
+    gpu.reset();
+    cpu.clear();
+  }
+  int width() const {
+    if (gpu) return gpu->width;
+    return !cpu.empty() ? cpu[0].cols : 0;
+  }
+  int height() const {
+    if (gpu) return gpu->height;
+    return !cpu.empty() ? cpu[0].rows : 0;
+  }
+  int maxLevel() const {
+    if (gpu) return std::max(0, gpu->num_levels - 1);
+    if (cpu.empty()) return 0;
+    const bool has_deriv = (cpu.size() >= 2 && cpu[1].type() == CV_16SC2);
+    return has_deriv ? std::max(0, static_cast<int>(cpu.size()) / 2 - 1)
+                     : std::max(0, static_cast<int>(cpu.size()) - 1);
+  }
+};
+
+inline void parallelCalcOpticalFlowPyrLK(
+    const VioPyr &pyr0,
+    const VioPyr &pyr1,
+    const std::vector<cv::Point2f> &prevPts,
+    std::vector<cv::Point2f> &nextPts,
+    std::vector<uchar> &status,
+    std::vector<float> &err,
+    cv::Size winSize,
+    int maxLevel,
+    cv::TermCriteria criteria,
+    int flags = 0) {
+#if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
+  if (pyr0.gpu && pyr1.gpu) {
+    const bool useInit = (flags & cv::OPTFLOW_USE_INITIAL_FLOW) != 0;
+    const int maxIter = (criteria.type & cv::TermCriteria::COUNT) ? criteria.maxCount : 20;
+    const float eps = (criteria.type & cv::TermCriteria::EPS) ? static_cast<float>(criteria.epsilon) : 0.02f;
+    if (VkComputeHub::instance().calcOpticalFlowPyrLK(
+            pyr0.gpu, pyr1.gpu, prevPts, nextPts, status, err,
+            winSize.width, maxLevel, maxIter, eps, useInit)) {
+      return;
+    }
+    if (pyr0.cpu.empty() || pyr1.cpu.empty()) {
+      status.assign(prevPts.size(), 0);
+      err.assign(prevPts.size(), 0.0f);
+      return;
+    }
+  }
+#endif
+  ParallelPyrLkPool::instance().calcOpticalFlowPyrLK(
+      pyr0.cpu, pyr1.cpu, prevPts, nextPts, status, err, winSize, maxLevel, criteria, flags);
+}
+
+inline void parallelCalcOpticalFlowPyrLKStereo(
+    const VioPyr &pyr0,
+    const VioPyr &pyr1,
+    const std::vector<cv::Point2f> &prevPts,
+    std::vector<cv::Point2f> &nextPts,
+    std::vector<uchar> &status,
+    std::vector<float> &err,
+    cv::Size winSize,
+    int maxLevel,
+    cv::TermCriteria criteria,
+    int flags = 0) {
+#if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
+  if (pyr0.gpu && pyr1.gpu) {
+    const bool useInit = (flags & cv::OPTFLOW_USE_INITIAL_FLOW) != 0;
+    const int maxIter = (criteria.type & cv::TermCriteria::COUNT) ? criteria.maxCount : 20;
+    const float eps = (criteria.type & cv::TermCriteria::EPS) ? static_cast<float>(criteria.epsilon) : 0.02f;
+    if (VkComputeHub::instance().calcOpticalFlowPyrLK(
+            pyr0.gpu, pyr1.gpu, prevPts, nextPts, status, err,
+            winSize.width, maxLevel, maxIter, eps, useInit)) {
+      return;
+    }
+    if (pyr0.cpu.empty() || pyr1.cpu.empty()) {
+      status.assign(prevPts.size(), 0);
+      err.assign(prevPts.size(), 0.0f);
+      return;
+    }
+  }
+#endif
+  ParallelPyrLkPool::stereoInstance().calcOpticalFlowPyrLK(
+      pyr0.cpu, pyr1.cpu, prevPts, nextPts, status, err, winSize, maxLevel, criteria, flags);
 }
 
 }  // namespace supervins

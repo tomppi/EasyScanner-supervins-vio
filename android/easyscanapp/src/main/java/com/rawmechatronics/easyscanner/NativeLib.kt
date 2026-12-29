@@ -373,24 +373,6 @@ internal object NativeLib {
         outWideIdx: IntArray?,
     ): Int
 
-    // Native C++ parallel Ultrawide laser-plane epipolar reflection gate peak scan (in libsupervins_jni.so).
-    @JvmStatic external fun nativeUwPlaneGateScan(
-        widePx: FloatArray, wideOffset: Int, rawCount: Int,
-        wideCam19: DoubleArray,
-        uwY: ByteArray, uwU: ByteArray, uwV: ByteArray,
-        uwW: Int, uwH: Int, uwYStride: Int, uwUvStride: Int, uwUvPixStride: Int,
-        uwCam11: DoubleArray,
-        tUwFromWide16: DoubleArray,
-        planeNx: Double, planeNy: Double, planeNz: Double, planeDMm: Double,
-        mode: Int,
-        outPkCountByte: ByteArray,
-        outPkS: DoubleArray,
-        outPkU: DoubleArray,
-        outPkV: DoubleArray,
-        outPkSc: IntArray,
-        outPkParByte: ByteArray,
-    ): Boolean
-
     // Native C++ direct-buffer per-pixel LaserStripeFilter ridge classifier (in libsupervins_jni.so).
     @JvmStatic external fun nativeClassifyLaserRidgePoints(
         yBuf: ByteBuffer, uBuf: ByteBuffer, vBuf: ByteBuffer,
@@ -399,6 +381,17 @@ internal object NativeLib {
         coords: FloatArray, offset: Int, count: Int,
         mode: Int,
         outCodes: ByteArray,
+    ): Boolean
+
+    // Native C++ cached-Wide-YUV per-point laser stripe quality (Q8) scorer (in libsupervins_jni.so).
+    @JvmStatic external fun nativeComputeLaserQualityQ8(
+        yBuf: ByteBuffer, uBuf: ByteBuffer, vBuf: ByteBuffer,
+        yLimit: Int, uLimit: Int, vLimit: Int,
+        width: Int, height: Int, yStride: Int, uvStride: Int, uvPixelStride: Int,
+        coords: FloatArray, offset: Int, count: Int,
+        mode: Int,
+        uwFactor: Float,
+        outQ8: ByteArray,
     ): Boolean
 
     // ---------------- Native C++ Module 1: Live 30 fps Pipeline & HUD Projection ----------------

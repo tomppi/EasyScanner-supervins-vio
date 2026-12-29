@@ -71,26 +71,55 @@ void main() {
     uint y_wcol = wi >> 1;
     uint y_shift = (wi & 1u) << 4;
     uint max0 = 0u, max1 = 0u;
+    uint min0 = (ry0 < ry1) ? 0xFFFFu : 0u;
+    uint min1 = (ry0 < ry1) ? 0xFFFFu : 0u;
     uint ylo0 = pc.h, ylo1 = pc.h;
     uint yhi0 = 0u, yhi1 = 0u;
     uint has_y215_0 = 0u, has_y215_1 = 0u;
 
     for (uint ry = ry0; ry < ry1; ++ry) {
-        // Exact 4-pixel SWAR `y >= 215` check (0x80000000 bit in `yhi` -> lets `col_sat_find`
-        // skip Pass 2b halo scan completely on any sub-band with zero potential white-hot pixels).
+        // Exact 4-pixel SWAR `y >= 215` check gated on `resp < (y << 8)` (0x80000000 bit in `yhi`):
+        // `laser_col_sat_find` can only emit a pixel when `yv >= 215 && cur_r < (yv << 8)`. Since
+        // `laser_row_peaks` has already restored `resp = yv << 8` across saturated vertical cores,
+        // gating on `cur_r < (yv << 8)` lets `col_sat_find` skip already-filled vertical stripes
+        // with bit-exact parity.
         uint yw = y_u32[ry * pc.y_stride_u32 + y_wcol];
         uint y_hi = yw & ((yw & 0x7F7F7F7Fu) + 0x29292929u) & 0x80808080u;
-        if (y_hi != 0u) {
-            uint yp = y_hi >> y_shift;
-            has_y215_0 |= yp & 0x0080u;
-            has_y215_1 |= yp & 0x8000u;
-        }
         uvec4 meta = row_meta[ry];
         // Fast skip rows with no nonzero response or whose dirty span doesn't overlap [xbase..xbase+1].
         if (meta.z == 0u || xbase + 2u <= meta.x || xbase >= meta.y) {
+            min0 = 0u;
+            min1 = 0u;
+            if (y_hi != 0u) {
+                uint yp = y_hi >> y_shift;
+                has_y215_0 |= yp & 0x0080u;
+                has_y215_1 |= yp & 0x8000u;
+            }
             continue;
         }
         uint packed = resp_u32[ry * pc.resp_stride_u32 + wi];
+        uint v0 = packed & 0xFFFFu;
+        uint v1 = packed >> 16;
+        min0 = min(min0, v0);
+        min1 = min(min1, v1);
+        if (y_hi != 0u) {
+            uint yp = y_hi >> y_shift;
+            uint y_pair = yw >> y_shift;
+            if ((yp & 0x0080u) != 0u) {
+                uint y0_u8 = y_pair & 0xFFu;
+                // A pixel can only be filled by `col_sat_find` if `v < (y << 8)` AND it is not
+                // itself a halo anchor (`v >= halo_min && (v >= 17920 || y < 245)`).
+                if (v0 < (y0_u8 << 8) && (v0 < pc.halo_min || (v0 < 17920u && y0_u8 >= 245u))) {
+                    has_y215_0 = 1u;
+                }
+            }
+            if ((yp & 0x8000u) != 0u) {
+                uint y1_u8 = (y_pair >> 8) & 0xFFu;
+                if (v1 < (y1_u8 << 8) && (v1 < pc.halo_min || (v1 < 17920u && y1_u8 >= 245u))) {
+                    has_y215_1 = 1u;
+                }
+            }
+        }
         if (packed == 0u) {
             continue;
         }
@@ -98,13 +127,11 @@ void main() {
         uint y_inv = 0xFFFFu - y;
         uint yp1 = y + 1u;
 
-        uint v0 = packed & 0xFFFFu;
         if (v0 != 0u) {
             max0 = max(max0, (v0 << 16) | y_inv);
             ylo0 = min(ylo0, y);
             yhi0 = max(yhi0, yp1);
         }
-        uint v1 = packed >> 16;
         if (v1 != 0u) {
             max1 = max(max1, (v1 << 16) | y_inv);
             ylo1 = min(ylo1, y);
@@ -118,10 +145,12 @@ void main() {
         col_stats[base] = max0;
         col_stats[n_col + base] = ylo0;
         col_stats[2u * n_col + base] = yhi0 | ((has_y215_0 != 0u) ? 0x80000000u : 0u);
+        col_stats[3u * n_col + base] = min0;
     }
     if (xbase + 1u < pc.w) {
         col_stats[base + 1u] = max1;
         col_stats[n_col + base + 1u] = ylo1;
         col_stats[2u * n_col + base + 1u] = yhi1 | ((has_y215_1 != 0u) ? 0x80000000u : 0u);
+        col_stats[3u * n_col + base + 1u] = min1;
     }
 }

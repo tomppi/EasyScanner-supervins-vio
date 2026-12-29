@@ -14,6 +14,8 @@
 #include <Eigen/Dense>
 #include <opencv2/core/core.hpp>
 
+#include "parallel_pyrlk.h"
+
 namespace supervins {
 
 /// Calibrated pinhole + Brown-Conrady (radtan) camera model for 640x480 VIO frames.
@@ -165,7 +167,7 @@ public:
       int n_det,
       const std::map<int, Eigen::Vector3d> &predicted_pts_cam,
       const float *kp_cov = nullptr,
-      const std::function<bool(std::vector<cv::Mat> &)> &await_cam0_pyr = {},
+      const std::function<bool(VioPyr &)> &await_cam0_pyr = {},
       const Eigen::Vector3d *omega_cam0 = nullptr,
       const Eigen::Vector3d *vel_cam0 = nullptr,
       double med_depth_m = 0.45,
@@ -216,7 +218,7 @@ private:
   CameraModel base_cam_;
   CameraModel cam_;
   cv::Size prev_size_{0, 0};
-  std::vector<cv::Mat> prev_pyr_;
+  VioPyr prev_pyr_;
   int prev_pyr_max_level_ = 0;
   int prev_pyr_win_ = 0;
   double prev_ts_ = -1.0;
@@ -224,7 +226,7 @@ private:
   // Retained single pyramid slab for the in-flight async `vio-npu` detection frame (`T_det`).
   std::atomic<double> det_anchor_ts_{-1.0};
   cv::Size saved_det_size_{0, 0};
-  std::vector<cv::Mat> saved_det_pyr_;
+  VioPyr saved_det_pyr_;
   int saved_det_max_level_ = 0;
   int saved_det_win_ = 0;
   double saved_det_ts_ = -1.0;

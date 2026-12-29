@@ -181,6 +181,14 @@ bool buildSystem(VioState *st, const std::string &config_dir) {
       g_default_kf_dist_m.load(std::memory_order_relaxed),
       g_default_kf_angle_deg.load(std::memory_order_relaxed),
       g_default_kf_hb_sec.load(std::memory_order_relaxed));
+  {
+    bool skip_live_wide = false;
+    if (FILE *fp = std::fopen((config_dir + "/pc_offload_skip_wide_patches").c_str(), "rb")) {
+      std::fclose(fp);
+      skip_live_wide = true;
+    }
+    st->loop_closer->setSkipLiveWidePatches(skip_live_wide);
+  }
   supervins::setTrackCaps(cfg.max_cnt, (float)cfg.min_dist);
   supervins::setRansacThresholdPx((float)cfg.ransac_reproj_px);
   sp_lightglue_set_vio_threshold(cfg.matcher_threshold);
@@ -775,7 +783,7 @@ static jboolean feedFrameInternal(
     struct StereoPrepGuard {
       VioState *st;
       bool &kicked;
-      void await(std::vector<cv::Mat> *out_pyr0, std::vector<cv::Mat> *out_pyr1, int *out_levels = nullptr) {
+      void await(supervins::VioPyr *out_pyr0, supervins::VioPyr *out_pyr1, int *out_levels = nullptr) {
         if (!kicked) return;
         kicked = false;
         const bool want_out = (out_pyr0 != nullptr || out_pyr1 != nullptr);
@@ -783,7 +791,7 @@ static jboolean feedFrameInternal(
           st->stereo_cancel.store(true, std::memory_order_release);
         }
         std::unique_lock<std::mutex> slk(st->stereo_mtx);
-        if (want_out) {
+        if (want_out && !supervins::VkComputeHub::instance().isPyrLkAvailable()) {
           while (!st->stereo_req_done && !st->shutting_down.load(std::memory_order_relaxed)) {
             slk.unlock();
             const bool helped = supervins::ParallelPyrBuilder::instance().helpActiveTask();
@@ -816,18 +824,24 @@ static jboolean feedFrameInternal(
       ~StereoPrepGuard() { await(nullptr, nullptr); }
     } stereoPrepGuard{st, stereo_kicked};
 
-    auto awaitCam0Pyr = [&](std::vector<cv::Mat> &out_pyr) -> bool {
+    auto awaitCam0Pyr = [&](supervins::VioPyr &out_pyr) -> bool {
       if (!stereo_kicked) return false;
       std::unique_lock<std::mutex> slk(st->stereo_mtx);
-      while (!st->cam0_pyr_done && !st->shutting_down.load(std::memory_order_relaxed)) {
-        slk.unlock();
-        const bool helped = supervins::ParallelPyrBuilder::instance().helpActiveTask();
-        slk.lock();
-        if (st->cam0_pyr_done || st->shutting_down.load(std::memory_order_relaxed)) break;
-        if (!helped) {
-          st->stereo_cv.wait_for(slk, std::chrono::microseconds(250), [&] {
-            return st->cam0_pyr_done || st->shutting_down.load(std::memory_order_relaxed);
-          });
+      if (supervins::VkComputeHub::instance().isPyrLkAvailable()) {
+        st->stereo_cv.wait(slk, [&] {
+          return st->cam0_pyr_done || st->shutting_down.load(std::memory_order_relaxed);
+        });
+      } else {
+        while (!st->cam0_pyr_done && !st->shutting_down.load(std::memory_order_relaxed)) {
+          slk.unlock();
+          const bool helped = supervins::ParallelPyrBuilder::instance().helpActiveTask();
+          slk.lock();
+          if (st->cam0_pyr_done || st->shutting_down.load(std::memory_order_relaxed)) break;
+          if (!helped) {
+            st->stereo_cv.wait_for(slk, std::chrono::microseconds(250), [&] {
+              return st->cam0_pyr_done || st->shutting_down.load(std::memory_order_relaxed);
+            });
+          }
         }
       }
       if (st->shutting_down.load(std::memory_order_relaxed) || !st->cam0_pyr_done || st->cam0_pyr.empty()) {
@@ -1013,14 +1027,28 @@ static jboolean feedFrameInternal(
     if (is_init_now && st->loop_closer && st->loop_closer->isEnabled()) {
       job.t_ids = st->frontend.prevIds();
       job.t_kp = st->frontend.prevKp();
-      job.t_desc = st->frontend.prevDesc();
+      // Pack descriptors into one flat contiguous `N * DESC_DIM` vector (1 alloc instead of ~200
+      // small heap allocations/frame); copied unconditionally so KFs never drop 3D tracked anchors.
+      const auto &src_desc = st->frontend.prevDesc();
+      const size_t n_td = src_desc.size();
+      job.t_desc.assign(n_td * static_cast<size_t>(DESC_DIM), 0.0f);
+      job.t_desc_valid.assign(n_td, 0u);
+      for (size_t i = 0; i < n_td; ++i) {
+        if (src_desc[i].size() == static_cast<size_t>(DESC_DIM)) {
+          std::memcpy(job.t_desc.data() + i * static_cast<size_t>(DESC_DIM),
+                      src_desc[i].data(),
+                      static_cast<size_t>(DESC_DIM) * sizeof(float));
+          job.t_desc_valid[i] = 1u;
+        }
+      }
       job.t_cov = st->frontend.prevCov();
       // Zero-copy shallow cv::Mat ref (~5 ns): gray0 is freshly allocated & never mutated after fill.
       job.gray0_hi = gray0;
     }
-    if (eff_raw_n > 0) {
-      st->near_kf_snapshot_hint.store(false, std::memory_order_relaxed);
-    }
+    // Keep `near_kf_snapshot_hint` owned strictly by `vio-backend` (cleared right when a KF is
+    // actually submitted, instead of prematurely wiped on every `vio-vis` frame) so FrameProcessor
+    // keeps full 1920x1440 Wide luma throughout the KF approach window, AND keep the zero-copy
+    // `saved_g1_pre` fallback active whenever `g1FullW >= st->pyr_w` so 100% of KFs carry Wide luma.
     if (eff_raw_n > 0 &&
         (near_kf_snapshot ||
          (is_init_now && st->stereo_active && st->loop_closer && st->loop_closer->isEnabled() &&
@@ -1040,34 +1068,48 @@ static jboolean feedFrameInternal(
           // Zero-copy shallow ref (~5 ns) to the exact 1920x1440 gray1 already staged by precompute.
           job.gray1_full = saved_g1_pre;
         } else {
-        cv::Mat g1_full(g1FullH, g1FullW, CV_8UC1);
-        bool copy_ok = false;
-        if (g1FullStride == g1FullW) {
-          env->GetByteArrayRegion(
-              gray1FullJ, 0, g1FullW * g1FullH, reinterpret_cast<jbyte *>(g1_full.data));
-          copy_ok = !env->ExceptionCheck();
-          if (!copy_ok) env->ExceptionClear();
-        } else {
-          thread_local std::vector<uint8_t> fullScratch;
-          if (static_cast<int64_t>(fullScratch.size()) < req_len) {
-            fullScratch.resize(static_cast<size_t>(req_len));
-          }
-          env->GetByteArrayRegion(
-              gray1FullJ, 0, static_cast<jsize>(req_len), reinterpret_cast<jbyte *>(fullScratch.data()));
-          if (!env->ExceptionCheck()) {
-            const uint8_t *raw_ptr = fullScratch.data();
-            for (int r = 0; r < g1FullH; ++r) {
-              std::memcpy(g1_full.ptr<uint8_t>(r), raw_ptr + static_cast<size_t>(r) * g1FullStride,
-                          static_cast<size_t>(g1FullW));
+          // Reuse pooled 1920x1440 cv::Mat buffers on `vio-vis` (refcount == 1 means backend finished)
+          // to eliminate ~24/s 2.76 MB heap mmap/munmap churn.
+          thread_local std::vector<cv::Mat> full_g1_pool;
+          cv::Mat g1_full;
+          for (auto &m : full_g1_pool) {
+            if (m.rows == g1FullH && m.cols == g1FullW && m.type() == CV_8UC1 && m.u &&
+                __atomic_load_n(&m.u->refcount, __ATOMIC_ACQUIRE) == 1) {
+              g1_full = m;
+              break;
             }
-            copy_ok = true;
-          } else {
-            env->ExceptionClear();
           }
-        }
-        if (copy_ok) {
-          job.gray1_full = std::move(g1_full);
-        }
+          if (g1_full.empty()) {
+            g1_full.create(g1FullH, g1FullW, CV_8UC1);
+            if (full_g1_pool.size() < 3u) full_g1_pool.push_back(g1_full);
+          }
+          bool copy_ok = false;
+          if (g1FullStride == g1FullW) {
+            env->GetByteArrayRegion(
+                gray1FullJ, 0, g1FullW * g1FullH, reinterpret_cast<jbyte *>(g1_full.data));
+            copy_ok = !env->ExceptionCheck();
+            if (!copy_ok) env->ExceptionClear();
+          } else {
+            thread_local std::vector<uint8_t> fullScratch;
+            if (static_cast<int64_t>(fullScratch.size()) < req_len) {
+              fullScratch.resize(static_cast<size_t>(req_len));
+            }
+            env->GetByteArrayRegion(
+                gray1FullJ, 0, static_cast<jsize>(req_len), reinterpret_cast<jbyte *>(fullScratch.data()));
+            if (!env->ExceptionCheck()) {
+              const uint8_t *raw_ptr = fullScratch.data();
+              for (int r = 0; r < g1FullH; ++r) {
+                std::memcpy(g1_full.ptr<uint8_t>(r), raw_ptr + static_cast<size_t>(r) * g1FullStride,
+                            static_cast<size_t>(g1FullW));
+              }
+              copy_ok = true;
+            } else {
+              env->ExceptionClear();
+            }
+          }
+          if (copy_ok) {
+            job.gray1_full = std::move(g1_full);
+          }
         }
       }
     }
@@ -1370,6 +1412,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLandmarksWorld(
     JNIEnv *env, jclass, jlong h, jfloatArray outXyzJ, jint maxPts) {
   auto *st = reinterpret_cast<VioState *>(h);
   if (!st || !outXyzJ || maxPts <= 0) return 0;
+  st->last_landmarks_query_ns.store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count(),
+      std::memory_order_relaxed);
   const jsize arrLen = env->GetArrayLength(outXyzJ);
   const int cap = std::min<int>(static_cast<int>(maxPts), static_cast<int>(arrLen / 3));
   if (cap <= 0) return 0;
@@ -1393,6 +1439,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLandmarksWorldWithCov
     JNIEnv *env, jclass, jlong h, jfloatArray outXyzJ, jfloatArray outCov6J, jint maxPts) {
   auto *st = reinterpret_cast<VioState *>(h);
   if (!st || !outXyzJ || maxPts <= 0) return 0;
+  st->last_landmarks_query_ns.store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count(),
+      std::memory_order_relaxed);
   const jsize arrLen = env->GetArrayLength(outXyzJ);
   int cap = std::min<int>(static_cast<int>(maxPts), static_cast<int>(arrLen / 3));
   const bool wantCov = (outCov6J != nullptr);
@@ -1431,6 +1481,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLiveLandmarksWorld(
     JNIEnv *env, jclass, jlong h, jfloatArray outXyzJ, jint maxPts) {
   auto *st = reinterpret_cast<VioState *>(h);
   if (!st || !outXyzJ || maxPts <= 0) return 0;
+  st->last_landmarks_query_ns.store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count(),
+      std::memory_order_relaxed);
   const jsize arrLen = env->GetArrayLength(outXyzJ);
   const int cap = std::min<int>(static_cast<int>(maxPts), static_cast<int>(arrLen / 3));
   if (cap <= 0) return 0;

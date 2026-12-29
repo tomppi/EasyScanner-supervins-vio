@@ -11,8 +11,12 @@ data class AppSettings(
     /** Target SuperVINS visual-inertial update rate in Hz (`30` default or `60` when camera runs at 60 fps). */
     val vioTargetHz: Int = DEFAULT_VIO_TARGET_HZ,
     val autoResolution: Boolean,
-    /** Longest side of the analysis stream; 0 = the largest the camera offers. */
+    /** Longest side of the Wide (laser) analysis stream; 0 = the largest the camera offers. */
     val maxLongSide: Int,
+    /** Longest side of the Ultrawide / Stereo VIO stream (`960` locks VIO at 960×720 @ 60 Hz; `0` = match Wide up to 1920). */
+    val uwMaxLongSide: Int = DEFAULT_UW_MAX_LONG_SIDE,
+    /** Omit the Wide camera preview stream during active laser scanning (keeps live laser + 3D box on black). */
+    val skipPreviewDuringScan: Boolean = true,
     val cameraId: String,
     val manualFocus: Boolean,
     val focusDiopters: Float,
@@ -459,6 +463,18 @@ data class AppSettings(
                 }
                 ed.apply()
             }
+            // Decouple Wide laser resolution (1920x1440) from Ultrawide/VIO (locked at 960x720 @ 60 Hz):
+            // one-time upgrade for users who lowered Capture Resolution to 960 solely to keep VIO fast.
+            if (!p.getBoolean("wide_1920_decoupled_v1_migrated", false)) {
+                val ed = p.edit().putBoolean("wide_1920_decoupled_v1_migrated", true)
+                if (!p.contains("uw_max_long_side")) {
+                    ed.putString("uw_max_long_side", DEFAULT_UW_MAX_LONG_SIDE.toString())
+                }
+                if (p.getString("max_long_side", null) == "960") {
+                    ed.putString("max_long_side", "1920")
+                }
+                ed.apply()
+            }
             fun str(k: String, d: String) = p.getString(k, d) ?: d
             fun int(k: String, d: Int) = str(k, d.toString()).trim().toIntOrNull() ?: d
             fun dbl(k: String, d: Double) = str(k, d.toString()).trim().replace(',', '.').toDoubleOrNull() ?: d
@@ -481,6 +497,8 @@ data class AppSettings(
                 vioTargetHz = normalizeVioTargetHz(int("vio_target_hz", DEFAULT_VIO_TARGET_HZ)),
                 autoResolution = p.getBoolean("auto_resolution", true),
                 maxLongSide = int("max_long_side", 1920),
+                uwMaxLongSide = int("uw_max_long_side", DEFAULT_UW_MAX_LONG_SIDE),
+                skipPreviewDuringScan = p.getBoolean("skip_preview_during_scan", true),
                 cameraId = str("camera_id", ""),
                 manualFocus = manualFocusVal,
                 focusDiopters = p.getInt("focus_tenths", 30) / 10f,
@@ -608,6 +626,7 @@ data class AppSettings(
             )
         }
 
+        const val DEFAULT_UW_MAX_LONG_SIDE = 960
         const val DEFAULT_PC_WORKER_URL = "http://192.168.3.18:8785, http://100.67.93.61:8785"
 
         fun savePcWorkerUrl(ctx: Context, url: String) {

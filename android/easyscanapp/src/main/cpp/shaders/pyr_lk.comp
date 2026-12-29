@@ -1,0 +1,391 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Vulkan 1.3 Wave64 Pyramidal Lucas-Kanade Optical Flow Compute Shader (SPIR-V 1.6, Adreno 740).
+//
+// Adreno 740 (`qglc`) high-occupancy structured-CFG design:
+//   - 1 Wave64 (local_size_x = 64) per tracked keypoint with 1-instruction `subgroupAdd()`
+//     reductions (eliminating 6x shared-memory reduction barriers per Gauss-Newton iteration).
+//   - Compact `int16_t` template/derivative tiles (`s_I`, `s_dIx`, `s_dIy` matching OpenCV's
+//     exact `CV_16S` `IWinBuf` & `derivIWinBuf`) + `uint16_t s_halo`: ~5.4 KB total shared
+//     memory for 2x higher CU occupancy on Adreno 740.
+//   - Zero early returns before `barrier()`, zero `continue`/`break` across `barrier()`s,
+//     pure 16-byte-aligned single-array SSBOs (`uint[]` and `uvec4[]`).
+//   - Exact OpenCV 4.x `cv::calcOpticalFlowPyrLK` math: BORDER_REFLECT_101 intensity sampling,
+//     3x3 Scharr derivatives on [0, w) x [0, h) with zero exterior derivative border,
+//     FLT_SCALE = 1 / 2^20 Hessian & gradient scaling, minEigThreshold & FLT_EPSILON,
+//     per-point max_level / max_iter / OPTFLOW_USE_INITIAL_FLOW, oscillation damping, and
+//     level-0 final OOB check.
+//
+// Dispatch: (num_pts, 1, 1) workgroups of 64 threads. Supports windows up to 25x25.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float FLT_SCALE = 1.0 / 1048576.0;  // 1 / (1 << 20), exact OpenCV lkpyramid.cpp constant
+const float FLT_EPS   = 1.1920929e-7;
+
+// Binding 0: Packed 4-byte-per-uint32 grayscale pyramid ring buffer.
+layout(std430, binding = 0) readonly buffer PyrRingBuf {
+    uint pyr_words[];
+};
+
+// Binding 1: Pure uvec4[] input buffer:
+//   lk_in[0]  = (num_pts, win_size, floatBitsToUint(eps_sq), floatBitsToUint(min_eig_thr))
+//   lk_in[1]  = pyr0_w_03,  lk_in[2] = pyr0_h_03,  lk_in[3] = pyr0_st_03,  lk_in[4] = pyr0_off_03,  lk_in[5] = pyr0_l4
+//   lk_in[6]  = pyr1_w_03,  lk_in[7] = pyr1_h_03,  lk_in[8] = pyr1_st_03,  lk_in[9] = pyr1_off_03,  lk_in[10] = pyr1_l4
+//   Point p_idx at base = 11 + p_idx * 2:
+//     lk_in[base + 0] = (floatBits(prev_x), floatBits(prev_y), floatBits(init_x), floatBits(init_y))
+//     lk_in[base + 1] = (max_level, packed_cfg, 0, 0)
+layout(std430, binding = 1) readonly buffer LkInBuf {
+    uvec4 lk_in[];
+};
+
+// Binding 2: Pure uvec4[] output buffer:
+//   out_pts[p_idx] = (floatBits(next_x), floatBits(next_y), floatBits(err), status)
+layout(std430, binding = 2) writeonly buffer LkOutBuf {
+    uvec4 out_pts[];
+};
+
+layout(push_constant) uniform PushCfg {
+    uint num_pts_pc;
+    uint win_size_pc;
+    uint reserved0;
+    uint reserved1;
+} pc;
+
+shared int16_t  s_I[625];      // 1,250 B (exact OpenCV CV_16S IWinBuf: 32 * I)
+shared int16_t  s_dIx[625];    // 1,250 B (exact OpenCV CV_16S derivIWinBuf.x)
+shared int16_t  s_dIy[625];    // 1,250 B (exact OpenCV CV_16S derivIWinBuf.y)
+shared uint16_t s_halo[784];   // 1,568 B (max (25 + 3)^2 = 28*28)
+shared vec3     s_sg[8];       //    96 B (cross-subgroup fallback only when subgroupSize < 64)
+
+vec2 wgSum2(vec2 v) {
+    vec2 sg = subgroupAdd(v);
+    uint n_sg = (gl_WorkGroupSize.x + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+    if (n_sg <= 1u) return sg;
+    if (subgroupElect()) s_sg[gl_SubgroupID].xy = sg;
+    barrier();
+    vec2 tot = vec2(0.0);
+    for (uint i = 0u; i < n_sg; ++i) tot += s_sg[i].xy;
+    barrier();
+    return tot;
+}
+
+vec3 wgSum3(vec3 v) {
+    vec3 sg = subgroupAdd(v);
+    uint n_sg = (gl_WorkGroupSize.x + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+    if (n_sg <= 1u) return sg;
+    if (subgroupElect()) s_sg[gl_SubgroupID] = sg;
+    barrier();
+    vec3 tot = vec3(0.0);
+    for (uint i = 0u; i < n_sg; ++i) tot += s_sg[i];
+    barrier();
+    return tot;
+}
+
+bool isFiniteScalar(float v) {
+    return !isnan(v) && !isinf(v);
+}
+
+int reflect101(int i, int n) {
+    if (n <= 1) return 0;
+    if (i < 0) i = -i;
+    if (i >= n) i = 2 * n - 2 - i;
+    if (i < 0) i = -i;
+    return clamp(i, 0, n - 1);
+}
+
+uint16_t readPix(uint base_off, uint stride_u32, int w, int h, int gx, int gy) {
+    int sx = reflect101(gx, w);
+    int sy = reflect101(gy, h);
+    uint word = pyr_words[base_off + uint(sy) * stride_u32 + (uint(sx) >> 2u)];
+    return uint16_t((word >> ((uint(sx) & 3u) << 3u)) & 0xFFu);
+}
+
+void getPyrLevel(uint base_hdr, int lvl, out int w, out int h, out uint st, out uint off) {
+    uvec4 vw = lk_in[base_hdr + 0u];
+    uvec4 vh = lk_in[base_hdr + 1u];
+    uvec4 vs = lk_in[base_hdr + 2u];
+    uvec4 vo = lk_in[base_hdr + 3u];
+    uvec4 v4 = lk_in[base_hdr + 4u];
+    if (lvl == 0) {
+        w = int(vw.x); h = int(vh.x); st = vs.x; off = vo.x;
+    } else if (lvl == 1) {
+        w = int(vw.y); h = int(vh.y); st = vs.y; off = vo.y;
+    } else if (lvl == 2) {
+        w = int(vw.z); h = int(vh.z); st = vs.z; off = vo.z;
+    } else if (lvl == 3) {
+        w = int(vw.w); h = int(vh.w); st = vs.w; off = vo.w;
+    } else {
+        w = int(v4.x); h = int(v4.y); st = v4.z; off = v4.w;
+    }
+}
+
+void evalScharrCorner(int hx, int hy, int gx, int gy, int w0, int h0, uint hs,
+                      out float dx, out float dy) {
+    if (gx < 0 || gx >= w0 || gy < 0 || gy >= h0) {
+        dx = 0.0;
+        dy = 0.0;
+        return;
+    }
+    uint rm1 = uint(hy - 1) * hs;
+    uint r0  = uint(hy) * hs;
+    uint rp1 = uint(hy + 1) * hs;
+    uint xm1 = uint(hx - 1);
+    uint x0  = uint(hx);
+    uint xp1 = uint(hx + 1);
+
+    float p00 = float(s_halo[rm1 + xm1]);
+    float p01 = float(s_halo[rm1 + x0]);
+    float p02 = float(s_halo[rm1 + xp1]);
+    float p10 = float(s_halo[r0  + xm1]);
+    float p12 = float(s_halo[r0  + xp1]);
+    float p20 = float(s_halo[rp1 + xm1]);
+    float p21 = float(s_halo[rp1 + x0]);
+    float p22 = float(s_halo[rp1 + xp1]);
+
+    dx = 3.0 * (p02 - p00 + p22 - p20) + 10.0 * (p12 - p10);
+    dy = 3.0 * (p20 - p00 + p22 - p02) + 10.0 * (p21 - p01);
+}
+
+void main() {
+    uint p_idx = gl_WorkGroupID.x;
+    uint tid   = gl_LocalInvocationID.x;
+
+    uint win = clamp(pc.win_size_pc, 5u, 25u);
+    uint win_area = win * win;
+    vec2 halfWin = vec2(0.5 * float(win - 1u));
+
+    uvec4 hdr0 = lk_in[0u];
+    float eps_sq = uintBitsToFloat(hdr0.z);
+    float min_eig_thr = uintBitsToFloat(hdr0.w);
+
+    bool in_range = (p_idx < pc.num_pts_pc);
+    vec2 prev_pt = vec2(0.0);
+    vec2 init_pt = vec2(0.0);
+    uint max_iter = 1u;
+    int max_level = -1;
+    bool pt_valid = false;
+
+    if (in_range) {
+        uint base = 11u + (p_idx << 1u);
+        uvec4 pA = lk_in[base];
+        uvec4 pB = lk_in[base + 1u];
+        prev_pt = vec2(uintBitsToFloat(pA.x), uintBitsToFloat(pA.y));
+        bool use_init = (pB.y & 0x10000u) != 0u;
+        init_pt = use_init ? vec2(uintBitsToFloat(pA.z), uintBitsToFloat(pA.w)) : prev_pt;
+        max_iter = max(1u, pB.y & 0xFFFFu);
+        if (isFiniteScalar(prev_pt.x) && isFiniteScalar(prev_pt.y) &&
+            isFiniteScalar(init_pt.x) && isFiniteScalar(init_pt.y)) {
+            max_level = int(min(pB.x, 4u));
+            pt_valid = true;
+        }
+    }
+
+    vec2 next_pt = pt_valid ? (init_pt * (1.0 / float(1u << uint(max_level)))) : prev_pt;
+    vec2 next_tl = vec2(0.0);
+    bool status_ok = pt_valid;
+
+    uint hs = win + 3u;
+    uint hs_area = hs * hs;
+    uint js = win + 1u;
+    uint js_area = js * js;
+
+    int l0_w1 = 0;
+    int l0_h1 = 0;
+    uint l0_st1 = 0u;
+    uint l0_off1 = 0u;
+    getPyrLevel(6u, 0, l0_w1, l0_h1, l0_st1, l0_off1);
+
+    for (int level = max_level; level >= 0; --level) {
+        int w0, h0, w1, h1;
+        uint st0, off0, st1, off1;
+        getPyrLevel(1u, level, w0, h0, st0, off0);
+        getPyrLevel(6u, level, w1, h1, st1, off1);
+
+        if (level < max_level) {
+            next_pt *= 2.0;
+        }
+        next_tl = next_pt - halfWin;
+
+        float scale = 1.0 / float(1u << uint(level));
+        vec2 prev_pt_l = prev_pt * scale;
+        vec2 prev_tl = prev_pt_l - halfWin;
+        int ix0 = int(floor(prev_tl.x));
+        int iy0 = int(floor(prev_tl.y));
+
+        bool lvl_ok = (w0 > 0 && h0 > 0 && w1 > 0 && h1 > 0 &&
+                       ix0 >= -int(win) && ix0 < w0 &&
+                       iy0 >= -int(win) && iy0 < h0);
+        if (!lvl_ok && level == 0) {
+            status_ok = false;
+        }
+
+        // Stage 1: Load (win + 3) x (win + 3) BORDER_REFLECT_101 halo of template I.
+        if (lvl_ok) {
+            for (uint idx = tid; idx < hs_area; idx += 64u) {
+                uint hy = idx / hs;
+                uint hx = idx - hy * hs;
+                s_halo[idx] = readPix(off0, st0, w0, h0, ix0 - 1 + int(hx), iy0 - 1 + int(hy));
+            }
+        }
+        barrier();
+
+        // Stage 2: Sample template I (CV_16S x32) + Scharr derivatives (CV_16S) and build Hessian A.
+        float a11_acc = 0.0;
+        float a12_acc = 0.0;
+        float a22_acc = 0.0;
+        if (lvl_ok) {
+            float ax = prev_tl.x - float(ix0);
+            float ay = prev_tl.y - float(iy0);
+            float iw00 = (1.0 - ax) * (1.0 - ay);
+            float iw01 = ax * (1.0 - ay);
+            float iw10 = (1.0 - ax) * ay;
+            float iw11 = ax * ay;
+
+            for (uint k = tid; k < win_area; k += 64u) {
+                int ly = int(k / win);
+                int lx = int(k - uint(ly) * win);
+                int hx = lx + 1;
+                int hy = ly + 1;
+                int gx = ix0 + lx;
+                int gy = iy0 + ly;
+
+                uint r0 = uint(hy) * hs;
+                uint r1 = uint(hy + 1) * hs;
+                float i00 = float(s_halo[r0 + uint(hx)]);
+                float i01 = float(s_halo[r0 + uint(hx + 1)]);
+                float i10 = float(s_halo[r1 + uint(hx)]);
+                float i11 = float(s_halo[r1 + uint(hx + 1)]);
+                float i_val = floor(32.0 * (iw00 * i00 + iw01 * i01 + iw10 * i10 + iw11 * i11) + 0.5);
+                s_I[k] = int16_t(clamp(i_val, 0.0, 8160.0));
+
+                float dx00, dy00, dx01, dy01, dx10, dy10, dx11, dy11;
+                evalScharrCorner(hx,     hy,     gx,     gy,     w0, h0, hs, dx00, dy00);
+                evalScharrCorner(hx + 1, hy,     gx + 1, gy,     w0, h0, hs, dx01, dy01);
+                evalScharrCorner(hx,     hy + 1, gx,     gy + 1, w0, h0, hs, dx10, dy10);
+                evalScharrCorner(hx + 1, hy + 1, gx + 1, gy + 1, w0, h0, hs, dx11, dy11);
+
+                float dIx = floor((iw00 * dx00 + iw01 * dx01 + iw10 * dx10 + iw11 * dx11) + 0.5);
+                float dIy = floor((iw00 * dy00 + iw01 * dy01 + iw10 * dy10 + iw11 * dy11) + 0.5);
+                dIx = clamp(dIx, -32767.0, 32767.0);
+                dIy = clamp(dIy, -32767.0, 32767.0);
+                s_dIx[k] = int16_t(dIx);
+                s_dIy[k] = int16_t(dIy);
+
+                a11_acc += dIx * dIx;
+                a12_acc += dIx * dIy;
+                a22_acc += dIy * dIy;
+            }
+        }
+        // Ensure all s_I / s_dIx / s_dIy writes and s_halo reads finish before Stage 3 reuses s_halo.
+        barrier();
+
+        vec3 sumA = wgSum3(vec3(a11_acc, a12_acc, a22_acc));
+        float A11 = sumA.x * FLT_SCALE;
+        float A12 = sumA.y * FLT_SCALE;
+        float A22 = sumA.z * FLT_SCALE;
+        float D = A11 * A22 - A12 * A12;
+        float disc = max(0.0, (A11 - A22) * (A11 - A22) + 4.0 * A12 * A12);
+        float minEig = (A22 + A11 - sqrt(disc)) / (2.0 * float(win_area));
+
+        bool iter_active = lvl_ok && (minEig >= min_eig_thr) && (D >= FLT_EPS);
+        if (lvl_ok && !iter_active && level == 0) {
+            status_ok = false;
+        }
+        float invD = iter_active ? (1.0 / D) : 0.0;
+        vec2 prev_delta = vec2(0.0);
+
+        // Stage 3: Wave64 register-uniform Gauss-Newton refinement (2 barriers/iter, 1-op subgroupAdd).
+        uint iter = 0u;
+        while (iter < max_iter && iter_active) {
+            int jx0 = int(floor(next_tl.x));
+            int jy0 = int(floor(next_tl.y));
+            bool j_ok = (jx0 >= -int(win) && jx0 < w1 && jy0 >= -int(win) && jy0 < h1);
+
+            if (j_ok) {
+                for (uint idx = tid; idx < js_area; idx += 64u) {
+                    uint hy = idx / js;
+                    uint hx = idx - hy * js;
+                    s_halo[idx] = readPix(off1, st1, w1, h1, jx0 + int(hx), jy0 + int(hy));
+                }
+            }
+            barrier();
+
+            float b1_acc = 0.0;
+            float b2_acc = 0.0;
+            if (j_ok) {
+                float aj = next_tl.x - float(jx0);
+                float bj = next_tl.y - float(jy0);
+                float jw00 = (1.0 - aj) * (1.0 - bj);
+                float jw01 = aj * (1.0 - bj);
+                float jw10 = (1.0 - aj) * bj;
+                float jw11 = aj * bj;
+
+                for (uint k = tid; k < win_area; k += 64u) {
+                    uint ly = k / win;
+                    uint lx = k - ly * win;
+                    uint r0 = ly * js;
+                    uint r1 = (ly + 1u) * js;
+                    float j00 = float(s_halo[r0 + lx]);
+                    float j01 = float(s_halo[r0 + lx + 1u]);
+                    float j10 = float(s_halo[r1 + lx]);
+                    float j11 = float(s_halo[r1 + lx + 1u]);
+                    float J_val = floor(32.0 * (jw00 * j00 + jw01 * j01 + jw10 * j10 + jw11 * j11) + 0.5);
+                    float diff = J_val - float(s_I[k]);
+                    b1_acc += diff * float(s_dIx[k]);
+                    b2_acc += diff * float(s_dIy[k]);
+                }
+            }
+            // Wait for all lanes to finish reading s_halo before next iteration overwrites it.
+            barrier();
+
+            vec2 sumB = wgSum2(vec2(b1_acc, b2_acc));
+            if (!j_ok) {
+                if (level == 0) status_ok = false;
+                iter_active = false;
+            } else {
+                float b1 = sumB.x * FLT_SCALE;
+                float b2 = sumB.y * FLT_SCALE;
+                vec2 delta = vec2(
+                    (A12 * b2 - A22 * b1) * invD,
+                    (A12 * b1 - A11 * b2) * invD);
+                if (!isFiniteScalar(delta.x) || !isFiniteScalar(delta.y)) {
+                    if (level == 0) status_ok = false;
+                    iter_active = false;
+                } else {
+                    next_tl += delta;
+                    next_pt = next_tl + halfWin;
+                    if (dot(delta, delta) <= eps_sq) {
+                        iter_active = false;
+                    } else if (iter > 0u &&
+                               abs(delta.x + prev_delta.x) < 0.01 &&
+                               abs(delta.y + prev_delta.y) < 0.01) {
+                        next_tl -= 0.5 * delta;
+                        next_pt = next_tl + halfWin;
+                        iter_active = false;
+                    }
+                    prev_delta = delta;
+                }
+            }
+            ++iter;
+        }
+    }
+
+    // Final level-0 OOB check (exact match to OpenCV).
+    int fin_jx0 = int(floor(next_tl.x));
+    int fin_jy0 = int(floor(next_tl.y));
+    bool fin_in_bounds = (l0_w1 > 0 && l0_h1 > 0 &&
+                          fin_jx0 >= -int(win) && fin_jx0 < l0_w1 &&
+                          fin_jy0 >= -int(win) && fin_jy0 < l0_h1);
+    if (tid == 0u && in_range) {
+        uint out_st = (pt_valid && status_ok && fin_in_bounds) ? 1u : 0u;
+        out_pts[p_idx] = uvec4(
+            floatBitsToUint(next_pt.x),
+            floatBitsToUint(next_pt.y),
+            0u,
+            out_st);
+    }
+}

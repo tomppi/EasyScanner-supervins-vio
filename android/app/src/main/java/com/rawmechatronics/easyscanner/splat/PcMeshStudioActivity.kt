@@ -84,6 +84,11 @@ import kotlin.math.roundToInt
  */
 class PcMeshStudioActivity : ComponentActivity() {
 
+    enum class StudioMode(val label: String) {
+        CLOUD("Point Cloud"),
+        MESH("Poisson Mesh"),
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var liveMeshView: LiveMeshView? = null
     private val hasFramedOnce = AtomicBoolean(false)
@@ -98,17 +103,21 @@ class PcMeshStudioActivity : ComponentActivity() {
     private var localTitleArg: String = ""
 
     private var localViewMode by mutableStateOf(false)
+    private var studioMode by mutableStateOf(StudioMode.CLOUD)
     private var activeBaseUrl by mutableStateOf("")
     private var activeJobId by mutableStateOf("")
     private var meshInfo by mutableStateOf<PcOffloadClient.JobMeshInfo?>(null)
     private var connecting by mutableStateOf(true)
     private var errorText by mutableStateOf<String?>(null)
 
-    // Live tunable parameters (Keep-All-Points True-Radius Proxy-Plane Anti-Knot ON by default)
+    // Live tunable parameters (Keep-All-Points Quality-Weighted SNR-Gated QuadMLS ON by default)
     private var source by mutableStateOf("object")
     private var antiKnot by mutableStateOf(true)
     private var mlsPasses by mutableIntStateOf(2)
-    private var mlsRadiusMm by mutableFloatStateOf(2.5f)
+    private var mlsRadiusMm by mutableFloatStateOf(2.2f)
+    private var quadFlatSnr by mutableFloatStateOf(1.6f)
+    private var floaterCullMm by mutableFloatStateOf(0.60f)
+    private var cloudPointSizePx by mutableFloatStateOf(4.0f)
     private var minVoxelHits by mutableIntStateOf(1)
     private var lastAntiKnotMls: Int = 2
     private var lastAntiKnotHits: Int = 1
@@ -118,22 +127,25 @@ class PcMeshStudioActivity : ComponentActivity() {
     private var trimLevel by mutableFloatStateOf(0.55f)
     private var normalSmoothPasses by mutableIntStateOf(2)
     private var voxelFuseMm by mutableFloatStateOf(0.0f)
-    private var albedoStepFilter by mutableStateOf(true)
+    private var albedoStepFilter by mutableStateOf(false)
     private var sssCompMm by mutableFloatStateOf(0.0f)
-    private var sssWallOnly by mutableStateOf(true)
+    private var sssWallOnly by mutableStateOf(false)
     private var taubinIters by mutableIntStateOf(1)
     private var colorizePhotos by mutableStateOf(false)
     private var fastPreview by mutableStateOf(true)
     private var shadeMode by mutableStateOf(LiveMeshView.ShadeMode.CLAY)
 
-    // Live telemetry & latest mesh payload
+    // Live telemetry & latest mesh / cloud payload
     private var solvingLabel by mutableStateOf<String?>(null)
     private var statsBadge by mutableStateOf("Connecting to PC worker…")
     private var lastPoissonSig: String = ""
+    private var lastCloudBaseSig: String = ""
     private var lastMeshBytes: ByteArray? = null
+    private var lastCloudBytes: ByteArray? = null
     private var lastMeshWasFullQuality: Boolean = false
     private var saving by mutableStateOf(false)
     private var savedStlFile by mutableStateOf<File?>(null)
+    private var savedCloudFile by mutableStateOf<File?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -148,6 +160,8 @@ class PcMeshStudioActivity : ComponentActivity() {
         localTitleArg = intent.getStringExtra(EXTRA_LOCAL_TITLE).orEmpty().trim()
             .ifEmpty { localPlyFileArg?.name.orEmpty() }
         localViewMode = localPlyFileArg != null
+        val startModeArg = intent.getStringExtra(EXTRA_START_MODE).orEmpty().trim().lowercase()
+        studioMode = if (startModeArg == "mesh") StudioMode.MESH else StudioMode.CLOUD
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -309,13 +323,15 @@ class PcMeshStudioActivity : ComponentActivity() {
                     voxelFuseMm = info.autoAkVoxelMm.coerceIn(0.45f, 0.85f)
                     minVoxelHits = 2
                 }
-                mlsRadiusMm = 2.5f
-                albedoStepFilter = true
+                mlsRadiusMm = 2.2f
+                quadFlatSnr = 1.6f
+                floaterCullMm = 0.60f
+                albedoStepFilter = false
                 sssCompMm = info.autoSssCompMm.coerceIn(0.0f, 0.45f)
-                sssWallOnly = true
+                sssWallOnly = false
                 colorizePhotos = info.isFusion
                 hasFramedOnce.set(false)
-                triggerLiveRemesh(forceImmediate = true)
+                triggerLiveUpdate(forceImmediate = true)
             }.onFailure { err ->
                 errorText = err.message ?: "Could not connect to PC worker"
                 statsBadge = "Offline"
@@ -337,7 +353,7 @@ class PcMeshStudioActivity : ComponentActivity() {
             mlsPasses = 0
             minVoxelHits = 1
         }
-        triggerLiveRemesh(forceImmediate = true)
+        triggerLiveUpdate(forceImmediate = true)
     }
 
     private fun toggleKeepAllPoints(keepAll: Boolean) {
@@ -349,12 +365,13 @@ class PcMeshStudioActivity : ComponentActivity() {
             voxelFuseMm = (meshInfo?.autoAkVoxelMm ?: 0.55f).coerceIn(0.45f, 0.85f)
             minVoxelHits = 2
         }
-        triggerLiveRemesh(forceImmediate = true)
+        triggerLiveUpdate(forceImmediate = true)
     }
 
     private fun currentParams(
         depthOverride: Int = poissonDepth,
         voxelOverride: Float = voxelFuseMm,
+        previewStrideOverride: Int = 1,
         saveAs: String = "",
     ): PcOffloadClient.RemeshParams = PcOffloadClient.RemeshParams(
         source = source,
@@ -373,6 +390,9 @@ class PcMeshStudioActivity : ComponentActivity() {
         taubinIters = taubinIters,
         sssCompMm = sssCompMm,
         sssWallOnly = sssWallOnly,
+        quadFlatSnr = quadFlatSnr,
+        floaterCullMm = floaterCullMm,
+        previewStride = previewStrideOverride,
         colorize = colorizePhotos,
         saveAs = saveAs,
     )
@@ -381,7 +401,171 @@ class PcMeshStudioActivity : ComponentActivity() {
         "$source|$depth|${(samplesPerNode * 10).roundToInt()}|${(pointWeight * 10).roundToInt()}|" +
             "${(trimLevel * 100).roundToInt()}|$normalSmoothPasses|${(voxel * 100).roundToInt()}|" +
             "$minVoxelHits|$antiKnot|${if (antiKnot) mlsPasses else 0}|${(mlsRadiusMm * 10).roundToInt()}|" +
+            "${(quadFlatSnr * 10).roundToInt()}|${(floaterCullMm * 100).roundToInt()}|" +
             "$albedoStepFilter|${(sssCompMm * 100).roundToInt()}|$sssWallOnly|$colorizePhotos"
+
+    private fun cloudBaseSignature(voxel: Float): String =
+        "$source|${(voxel * 100).roundToInt()}|$minVoxelHits|$antiKnot|" +
+            "${if (antiKnot) mlsPasses else 0}|${(mlsRadiusMm * 10).roundToInt()}|" +
+            "${(quadFlatSnr * 10).roundToInt()}|$albedoStepFilter"
+
+    private fun triggerLiveUpdate(forceImmediate: Boolean = false) {
+        if (studioMode == StudioMode.CLOUD) {
+            triggerLiveCloud(forceImmediate)
+        } else {
+            triggerLiveRemesh(forceImmediate)
+        }
+    }
+
+    private fun switchStudioMode(target: StudioMode) {
+        if (studioMode == target) return
+        studioMode = target
+        // Keep orbit camera locked across Cloud <-> Mesh transitions!
+        triggerLiveUpdate(forceImmediate = true)
+    }
+
+    private fun triggerLiveCloud(forceImmediate: Boolean = false) {
+        val jid = activeJobId
+        val base = activeBaseUrl
+        if (jid.isEmpty() || base.isEmpty()) return
+
+        val myGen = requestGen.incrementAndGet()
+        remeshJob?.cancel()
+        savedCloudFile = null
+
+        val targetVoxel = voxelFuseMm
+        val targetBaseSig = cloudBaseSignature(targetVoxel)
+        val postOnly = (targetBaseSig == lastCloudBaseSig) && lastCloudBytes != null
+        val activePts = meshInfo?.let { if (source == "object") it.objectPoints else it.fullPoints } ?: 0
+        val wantTwoStage = !postOnly && fastPreview && antiKnot && mlsPasses > 0 && activePts > 120_000
+
+        remeshJob = scope.launch {
+            if (!forceImmediate) {
+                delay(if (postOnly) 120L else 220L)
+            }
+            if (requestGen.get() != myGen) return@launch
+
+            if (wantTwoStage) {
+                solvingLabel = "Fast Cloud Preview (50%)…"
+                val prevOk = runSingleCloudPass(
+                    myGen = myGen,
+                    baseUrl = base,
+                    jobId = jid,
+                    params = currentParams(voxelOverride = targetVoxel, previewStrideOverride = 2),
+                    isFullQuality = false,
+                )
+                if (!prevOk || requestGen.get() != myGen) return@launch
+                delay(650L)
+                if (requestGen.get() != myGen) return@launch
+            }
+
+            solvingLabel = when {
+                postOnly -> "Updating SSS / Floater Cull…"
+                !antiKnot || mlsPasses == 0 -> "Loading Raw Cloud…"
+                else -> "Denoising Cloud (100% pts)…"
+            }
+            runSingleCloudPass(
+                myGen = myGen,
+                baseUrl = base,
+                jobId = jid,
+                params = currentParams(voxelOverride = targetVoxel, previewStrideOverride = 1),
+                isFullQuality = true,
+            )
+            if (requestGen.get() == myGen) {
+                solvingLabel = null
+            }
+        }
+    }
+
+    private suspend fun runSingleCloudPass(
+        myGen: Long,
+        baseUrl: String,
+        jobId: String,
+        params: PcOffloadClient.RemeshParams,
+        isFullQuality: Boolean,
+    ): Boolean {
+        val outcome = withContext(Dispatchers.IO) {
+            runCatching {
+                val res = PcOffloadClient.requestLiveCloudClean(baseUrl, jobId, params)
+                if (res.superseded || res.plyBytes.isEmpty()) return@runCatching res to null
+                val cloudData = PlyMeshLoader.parseBinaryPlyToPointCloud(res.plyBytes)
+                    ?: throw IllegalStateException("Could not parse streamed cloud PLY (${res.plyBytes.size} B)")
+                res to cloudData
+            }
+        }
+        if (requestGen.get() != myGen) return false
+        var ok = false
+        outcome.onSuccess { (res, cloud) ->
+            if (res.superseded || cloud == null) return@onSuccess
+            val needReframe = !hasFramedOnce.getAndSet(true)
+            liveMeshView?.updatePointCloud(cloud, PlyMeshLoader.Z_UP_REF_POSE, reframe = needReframe)
+            lastCloudBytes = res.plyBytes
+            if (isFullQuality) {
+                lastCloudBaseSig = cloudBaseSignature(params.voxelFuseMm)
+            }
+            errorText = null
+            val ptsK = if (res.points >= 1000) String.format(Locale.US, "%.1fK", res.points / 1000.0) else "${res.points}"
+            val timeStr = if (res.solveMs >= 1000L) String.format(Locale.US, "%.1fs", res.solveMs / 1000.0) else "${res.solveMs}ms"
+            val tag = when {
+                !isFullQuality -> "Preview 50%"
+                res.cacheHit -> "Cached"
+                res.baseCacheHit -> "Instant post"
+                else -> "Full 100%"
+            }
+            val cullTag = if (res.floatersDropped > 0) " · -${res.floatersDropped} dust" else ""
+            statsBadge = "$tag · $ptsK pts$cullTag · $timeStr"
+            ok = true
+        }.onFailure { err ->
+            errorText = err.message ?: "Live cloud clean failed"
+            solvingLabel = null
+        }
+        return ok
+    }
+
+    private fun saveTunedCloud() {
+        val jid = activeJobId
+        val base = activeBaseUrl
+        if (jid.isEmpty() || base.isEmpty() || saving) return
+        saving = true
+        solvingLabel = "Exporting Tuned Cloud PLY…"
+        scope.launch {
+            val out = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stem = if (source == "object") "object-cloud-tuned" else "laser-cloud-tuned"
+                    val plyName = "$stem.ply"
+                    val res = PcOffloadClient.requestLiveCloudClean(
+                        baseUrl = base,
+                        jobId = jid,
+                        params = currentParams(previewStrideOverride = 1, saveAs = plyName),
+                    )
+                    val bytes = res.plyBytes
+                    if (bytes.size < 64) throw IllegalStateException("Empty point cloud returned on save")
+
+                    val sid = sessionIdArg.ifBlank { jid }
+                    val splatsDir = File(filesDir, "splats").apply { mkdirs() }
+                    val libPly = File(splatsDir, "$sid-$plyName")
+                    libPly.writeBytes(bytes)
+
+                    sessionDirArg?.takeIf { it.isDirectory }?.let { sdir ->
+                        runCatching { File(sdir, plyName).writeBytes(bytes) }
+                    }
+                    copyBytesToDownloads(bytes, sid, plyName, "application/octet-stream")
+                    libPly to res.points
+                }
+            }
+            saving = false
+            solvingLabel = null
+            out.onSuccess { (plyFile, pts) ->
+                savedCloudFile = plyFile
+                val ptsK = String.format(Locale.US, "%.1fK", pts / 1000.0)
+                val msg = "Saved ${plyFile.name} ($ptsK pts) to Downloads"
+                statsBadge = msg
+                Toast.makeText(this@PcMeshStudioActivity, msg, Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(this@PcMeshStudioActivity, "Cloud export failed: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     private fun triggerLiveRemesh(forceImmediate: Boolean = false) {
         val jid = activeJobId
@@ -585,11 +769,15 @@ class PcMeshStudioActivity : ComponentActivity() {
         nsmooth: Int,
         vfuse: Float,
         taubin: Int,
-        albedo: Boolean = useAntiKnot,
+        albedo: Boolean = false,
+        flatSnr: Float = quadFlatSnr,
+        floaterMm: Float = floaterCullMm,
     ) {
         antiKnot = useAntiKnot
         mlsPasses = if (useAntiKnot) mls else 0
         mlsRadiusMm = mlsRad
+        quadFlatSnr = flatSnr
+        floaterCullMm = floaterMm
         minVoxelHits = minHits
         albedoStepFilter = albedo
         if (useAntiKnot) {
@@ -603,7 +791,7 @@ class PcMeshStudioActivity : ComponentActivity() {
         normalSmoothPasses = nsmooth
         voxelFuseMm = vfuse
         taubinIters = taubin
-        triggerLiveRemesh(forceImmediate = true)
+        triggerLiveUpdate(forceImmediate = true)
     }
 
     @Composable
@@ -626,11 +814,13 @@ class PcMeshStudioActivity : ComponentActivity() {
                         LiveMeshView(ctx).apply {
                             viewMode = LiveMeshView.ViewMode.ORBIT
                             shadeMode = this@PcMeshStudioActivity.shadeMode
+                            cloudPointSizePx = this@PcMeshStudioActivity.cloudPointSizePx
                             liveMeshView = this
                         }
                     },
                     update = { v ->
                         v.shadeMode = shadeMode
+                        v.cloudPointSizePx = cloudPointSizePx
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -648,7 +838,11 @@ class PcMeshStudioActivity : ComponentActivity() {
                     ChipBtn("← Back", Color(0xFFCBD5E1)) { finish() }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (localViewMode) localTitleArg.ifEmpty { "3D Mesh Viewer" } else "Live Mesh Studio (PC)",
+                            text = when {
+                                localViewMode -> localTitleArg.ifEmpty { "3D Mesh Viewer" }
+                                studioMode == StudioMode.CLOUD -> "Live Cloud Studio (PC)"
+                                else -> "Live Mesh Studio (PC)"
+                            },
                             color = Color.White,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
@@ -663,8 +857,14 @@ class PcMeshStudioActivity : ComponentActivity() {
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    savedStlFile?.let { stl ->
-                        ChipBtn("Share STL", Color(0xFF7DD3FC)) { shareFile(stl, "model/stl") }
+                    if (studioMode == StudioMode.CLOUD && !localViewMode) {
+                        savedCloudFile?.let { ply ->
+                            ChipBtn("Share PLY", Color(0xFF7DD3FC)) { shareFile(ply, "application/octet-stream") }
+                        }
+                    } else {
+                        savedStlFile?.let { stl ->
+                            ChipBtn("Share STL", Color(0xFF7DD3FC)) { shareFile(stl, "model/stl") }
+                        }
                     }
                     if (localViewMode) {
                         if (jobIdArg.isNotEmpty() || sessionIdArg.isNotEmpty() || sessionDirArg != null) {
@@ -684,6 +884,20 @@ class PcMeshStudioActivity : ComponentActivity() {
                             modifier = Modifier.height(34.dp),
                         ) {
                             Text(if (saving) "Saving…" else "Save STL", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    } else if (studioMode == StudioMode.CLOUD) {
+                        Button(
+                            onClick = { saveTunedCloud() },
+                            enabled = !connecting && !saving && activeJobId.isNotEmpty(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF38BDF8),
+                                contentColor = Color(0xFF082F49),
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text(if (saving) "Saving…" else "Save Cloud PLY", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     } else {
                         Button(
@@ -734,28 +948,50 @@ class PcMeshStudioActivity : ComponentActivity() {
                     }
                 }
 
-                // Shading mode + Reframe pills (bottom-right of viewport)
+                // Shading / Point-size + Reframe pills (bottom-right of viewport)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(10.dp),
                 ) {
-                    LiveMeshView.ShadeMode.entries.forEach { mode ->
-                        val sel = shadeMode == mode
+                    if (!localViewMode && studioMode == StudioMode.CLOUD) {
+                        ChipBtn("●−", Color(0xFFCBD5E1), Color(0xCC111827)) {
+                            cloudPointSizePx = (cloudPointSizePx - 1.0f).coerceIn(1.5f, 10.0f)
+                        }
                         ChipBtn(
-                            label = mode.label,
-                            textColor = if (sel) Color(0xFF042F2E) else Color(0xFFCBD5E1),
-                            bgColor = if (sel) Color(0xFF34D399) else Color(0xCC111827),
-                        ) { shadeMode = mode }
+                            label = String.format(Locale.US, "%.0fpx", cloudPointSizePx),
+                            textColor = Color(0xFF7DD3FC),
+                            bgColor = Color(0xCC111827),
+                        ) { cloudPointSizePx = 4.0f }
+                        ChipBtn("●+", Color(0xFFCBD5E1), Color(0xCC111827)) {
+                            cloudPointSizePx = (cloudPointSizePx + 1.0f).coerceIn(1.5f, 10.0f)
+                        }
+                    } else {
+                        LiveMeshView.ShadeMode.entries.forEach { mode ->
+                            val sel = shadeMode == mode
+                            ChipBtn(
+                                label = mode.label,
+                                textColor = if (sel) Color(0xFF042F2E) else Color(0xFFCBD5E1),
+                                bgColor = if (sel) Color(0xFF34D399) else Color(0xCC111827),
+                            ) { shadeMode = mode }
+                        }
                     }
                     ChipBtn("⌖", Color(0xFF7DD3FC), Color(0xCC111827)) {
                         hasFramedOnce.set(false)
-                        val bytes = lastMeshBytes
-                        if (bytes != null) {
-                            PlyMeshLoader.parseBinaryPlyToMeshData(bytes)?.let { m ->
-                                hasFramedOnce.set(true)
-                                liveMeshView?.updateMesh(m, PlyMeshLoader.Z_UP_REF_POSE, reframe = true)
+                        if (!localViewMode && studioMode == StudioMode.CLOUD) {
+                            lastCloudBytes?.let { bytes ->
+                                PlyMeshLoader.parseBinaryPlyToPointCloud(bytes)?.let { c ->
+                                    hasFramedOnce.set(true)
+                                    liveMeshView?.updatePointCloud(c, PlyMeshLoader.Z_UP_REF_POSE, reframe = true)
+                                }
+                            }
+                        } else {
+                            lastMeshBytes?.let { bytes ->
+                                PlyMeshLoader.parseBinaryPlyToMeshData(bytes)?.let { m ->
+                                    hasFramedOnce.set(true)
+                                    liveMeshView?.updateMesh(m, PlyMeshLoader.Z_UP_REF_POSE, reframe = true)
+                                }
                             }
                         }
                     }
@@ -781,6 +1017,35 @@ class PcMeshStudioActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Retry PC Connection", fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    // Row 0: Live Mode Switch (Point Cloud vs Poisson Mesh — camera stays locked!)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        StudioMode.entries.forEach { m ->
+                            val sel = studioMode == m
+                            Surface(
+                                color = if (sel) (if (m == StudioMode.CLOUD) Color(0xFF38BDF8) else Color(0xFF10B981)) else Color(0xFF1E293B),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, if (sel) Color(0x55FFFFFF) else Color(0x22FFFFFF)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { switchStudioMode(m) },
+                            ) {
+                                Text(
+                                    text = if (m == StudioMode.CLOUD) "✦ Point Cloud (Live)" else "⬡ Poisson Mesh (Live)",
+                                    color = if (sel) Color(0xFF041F2E) else Color(0xFFCBD5E1),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                )
+                            }
                         }
                     }
 
@@ -810,7 +1075,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                                         minVoxelHits = 2
                                     }
                                     hasFramedOnce.set(false)
-                                    triggerLiveRemesh(forceImmediate = true)
+                                    triggerLiveUpdate(forceImmediate = true)
                                 }
                             }
                         }
@@ -832,13 +1097,13 @@ class PcMeshStudioActivity : ComponentActivity() {
                                         minVoxelHits = 2
                                     }
                                     hasFramedOnce.set(false)
-                                    triggerLiveRemesh(forceImmediate = true)
+                                    triggerLiveUpdate(forceImmediate = true)
                                 }
                             }
                         }
                         val keepAll = voxelFuseMm <= 0.02f
                         ChipBtn(
-                            label = if (antiKnot) "🛡 Anti-Knot ON" else "Anti-Knot OFF",
+                            label = if (antiKnot) "🛡 Denoise ON" else "Denoise OFF",
                             textColor = if (antiKnot) Color(0xFF042F2E) else Color(0xFFFCA5A5),
                             bgColor = if (antiKnot) Color(0xFF34D399) else Color(0x33F43F5E),
                         ) { toggleAntiKnot(!antiKnot) }
@@ -854,7 +1119,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                         ) { fastPreview = !fastPreview }
                     }
 
-                    // Row 2: One-tap Presets (Zero-Drop All-Points + Ultra-Fine + Classic Voxel)
+                    // Row 2: One-tap Presets
                     val baseD = defaultDepthForSource(source)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -862,26 +1127,44 @@ class PcMeshStudioActivity : ComponentActivity() {
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                     ) {
-                        ChipBtn("All-Pts Clean", Color(0xFF6EE7B7)) {
-                            applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.5f, minHits = 1, depth = baseD, spn = 2.0f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 1, albedo = true)
-                        }
-                        ChipBtn("Ultra-Fine (0.5mm)", Color(0xFF7DD3FC)) {
-                            applyPreset(useAntiKnot = true, mls = 2, mlsRad = 1.6f, minHits = 1, depth = 10, spn = 1.6f, pw = 6.0f, trim = 0.55f, nsmooth = 1, vfuse = 0.0f, taubin = 1, albedo = false)
-                        }
-                        ChipBtn("Fast Voxel", Color(0xFFC4B5FD)) {
-                            applyPreset(useAntiKnot = true, mls = 2, mlsRad = 3.0f, minHits = 2, depth = baseD, spn = 2.5f, pw = 4.5f, trim = 0.55f, nsmooth = 3, vfuse = 0.55f, taubin = 2, albedo = true)
-                        }
-                        ChipBtn("Watertight", Color(0xFFFDE68A)) {
-                            applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.5f, minHits = 1, depth = baseD, spn = 2.2f, pw = 4.5f, trim = 0.0f, nsmooth = 2, vfuse = 0.0f, taubin = 2, albedo = true)
-                        }
-                        ChipBtn("Raw (Off)", Color(0xFFFCA5A5)) {
-                            applyPreset(useAntiKnot = false, mls = 0, mlsRad = 2.5f, minHits = 1, depth = 10, spn = 1.8f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 0, albedo = false)
+                        if (studioMode == StudioMode.CLOUD) {
+                            ChipBtn("Crisp Flat", Color(0xFF6EE7B7)) {
+                                applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.2f, minHits = 1, depth = baseD, spn = 2.0f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 1, albedo = false, flatSnr = 1.8f, floaterMm = 0.60f)
+                            }
+                            ChipBtn("Max Detail", Color(0xFF7DD3FC)) {
+                                applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.0f, minHits = 1, depth = 10, spn = 1.6f, pw = 6.0f, trim = 0.55f, nsmooth = 1, vfuse = 0.0f, taubin = 1, albedo = false, flatSnr = 0.8f, floaterMm = 0.0f)
+                            }
+                            ChipBtn("Ultra-Flat", Color(0xFFFDE68A)) {
+                                applyPreset(useAntiKnot = true, mls = 2, mlsRad = 3.2f, minHits = 1, depth = baseD, spn = 2.2f, pw = 5.0f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 1, albedo = false, flatSnr = 3.5f, floaterMm = 0.50f)
+                            }
+                            ChipBtn("Uniform Voxel", Color(0xFFC4B5FD)) {
+                                applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.5f, minHits = 2, depth = baseD, spn = 2.2f, pw = 5.0f, trim = 0.55f, nsmooth = 2, vfuse = 0.35f, taubin = 1, albedo = false, flatSnr = 1.8f, floaterMm = 0.60f)
+                            }
+                            ChipBtn("Raw (Off)", Color(0xFFFCA5A5)) {
+                                applyPreset(useAntiKnot = false, mls = 0, mlsRad = 2.2f, minHits = 1, depth = 10, spn = 1.8f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 0, albedo = false, flatSnr = 0.0f, floaterMm = 0.0f)
+                            }
+                        } else {
+                            ChipBtn("All-Pts Clean", Color(0xFF6EE7B7)) {
+                                applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.2f, minHits = 1, depth = baseD, spn = 2.0f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 1, albedo = false, flatSnr = 1.8f, floaterMm = 0.60f)
+                            }
+                            ChipBtn("Ultra-Fine (0.5mm)", Color(0xFF7DD3FC)) {
+                                applyPreset(useAntiKnot = true, mls = 2, mlsRad = 1.8f, minHits = 1, depth = 10, spn = 1.6f, pw = 6.0f, trim = 0.55f, nsmooth = 1, vfuse = 0.0f, taubin = 1, albedo = false, flatSnr = 0.8f, floaterMm = 0.0f)
+                            }
+                            ChipBtn("Fast Voxel", Color(0xFFC4B5FD)) {
+                                applyPreset(useAntiKnot = true, mls = 2, mlsRad = 3.0f, minHits = 2, depth = baseD, spn = 2.5f, pw = 4.5f, trim = 0.55f, nsmooth = 3, vfuse = 0.55f, taubin = 2, albedo = false, flatSnr = 2.0f, floaterMm = 0.60f)
+                            }
+                            ChipBtn("Watertight", Color(0xFFFDE68A)) {
+                                applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.5f, minHits = 1, depth = baseD, spn = 2.2f, pw = 4.5f, trim = 0.0f, nsmooth = 2, vfuse = 0.0f, taubin = 2, albedo = false, flatSnr = 2.0f, floaterMm = 0.60f)
+                            }
+                            ChipBtn("Raw (Off)", Color(0xFFFCA5A5)) {
+                                applyPreset(useAntiKnot = false, mls = 0, mlsRad = 2.2f, minHits = 1, depth = 10, spn = 1.8f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 0, albedo = false, flatSnr = 0.0f, floaterMm = 0.0f)
+                            }
                         }
                     }
 
-                    // Live Sliders
+                    // Live Shared Point-Cloud Sliders
                     LiveSliderRow(
-                        label = "Wall Denoise (Proxy MLS)",
+                        label = "Wall Denoise (QuadMLS)",
                         valueLabel = if (!antiKnot || mlsPasses == 0) "OFF" else "$mlsPasses passes",
                         value = (if (antiKnot) mlsPasses else 0).toFloat(),
                         range = 0f..3f,
@@ -893,7 +1176,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                             antiKnot = next > 0
                             if (next > 0) lastAntiKnotMls = next
                         },
-                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                        onFinished = { triggerLiveUpdate(forceImmediate = false) },
                     )
                     if (antiKnot && mlsPasses > 0) {
                         LiveSliderRow(
@@ -904,18 +1187,45 @@ class PcMeshStudioActivity : ComponentActivity() {
                             steps = 22,
                             accent = Color(0xFF34D399),
                             onChange = { mlsRadiusMm = (it * 10f).roundToInt() / 10f },
-                            onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                            onFinished = { triggerLiveUpdate(forceImmediate = false) },
+                        )
+                        LiveSliderRow(
+                            label = "Orange-Peel Damping (Curved ↔ Flat)",
+                            valueLabel = when {
+                                quadFlatSnr <= 0.05f -> "OFF (Curved)"
+                                quadFlatSnr >= 3.2f -> String.format(Locale.US, "%.1f (Flat)", quadFlatSnr)
+                                else -> String.format(Locale.US, "%.1f (Auto)", quadFlatSnr)
+                            },
+                            value = quadFlatSnr,
+                            range = 0.0f..4.0f,
+                            steps = 39,
+                            accent = Color(0xFFFBBF24),
+                            onChange = { quadFlatSnr = (it * 10f).roundToInt() / 10f },
+                            onFinished = { triggerLiveUpdate(forceImmediate = false) },
                         )
                     }
                     LiveSliderRow(
-                        label = "SSS Offset (Translucent Plastic)",
+                        label = if (studioMode == StudioMode.CLOUD) "Floater Dust Cull (instant)" else "Floater Dust Cull",
+                        valueLabel = if (floaterCullMm <= 0.05f) "OFF" else String.format(Locale.US, "%.2f mm", floaterCullMm),
+                        value = floaterCullMm,
+                        range = 0.0f..1.50f,
+                        steps = 29,
+                        accent = Color(0xFF38BDF8),
+                        onChange = {
+                            val v = (it * 20f).roundToInt() / 20f
+                            floaterCullMm = if (v < 0.20f) 0.0f else v
+                        },
+                        onFinished = { triggerLiveUpdate(forceImmediate = false) },
+                    )
+                    LiveSliderRow(
+                        label = if (studioMode == StudioMode.CLOUD) "SSS Offset (Translucent · instant)" else "SSS Offset (Translucent Plastic)",
                         valueLabel = if (sssCompMm <= 0.005f) "OFF" else String.format(Locale.US, "+%.2f mm", sssCompMm),
                         value = sssCompMm,
                         range = 0.0f..0.45f,
                         steps = 44,
                         accent = Color(0xFFFB7185),
                         onChange = { sssCompMm = (it * 100f).roundToInt() / 100f },
-                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                        onFinished = { triggerLiveUpdate(forceImmediate = false) },
                     )
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -929,7 +1239,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                             bgColor = if (albedoStepFilter) Color(0xFF34D399) else Color(0xFF1E293B),
                         ) {
                             albedoStepFilter = !albedoStepFilter
-                            triggerLiveRemesh(forceImmediate = true)
+                            triggerLiveUpdate(forceImmediate = true)
                         }
                         ChipBtn(
                             label = if (sssWallOnly) "SSS: Walls Only" else "SSS: All Faces",
@@ -937,9 +1247,48 @@ class PcMeshStudioActivity : ComponentActivity() {
                             bgColor = if (sssWallOnly) Color(0xFFFB7185) else Color(0xFF1E293B),
                         ) {
                             sssWallOnly = !sssWallOnly
-                            if (sssCompMm > 0.005f) triggerLiveRemesh(forceImmediate = true)
+                            if (sssCompMm > 0.005f) triggerLiveUpdate(forceImmediate = true)
                         }
                     }
+
+                    if (studioMode == StudioMode.CLOUD) {
+                        LiveSliderRow(
+                            label = "Point Size (local · instant)",
+                            valueLabel = String.format(Locale.US, "%.1f px", cloudPointSizePx),
+                            value = cloudPointSizePx,
+                            range = 1.5f..8.0f,
+                            steps = 12,
+                            accent = Color(0xFF7DD3FC),
+                            onChange = { cloudPointSizePx = (it * 2f).roundToInt() / 2f },
+                            onFinished = {},
+                        )
+                        LiveSliderRow(
+                            label = "Voxel Fuse",
+                            valueLabel = if (voxelFuseMm <= 0.02f) "Raw (0 mm)" else String.format(Locale.US, "%.2f mm", voxelFuseMm),
+                            value = voxelFuseMm,
+                            range = 0.0f..1.0f,
+                            steps = 19,
+                            accent = Color(0xFF94A3B8),
+                            onChange = { voxelFuseMm = (it * 20f).roundToInt() / 20f },
+                            onFinished = { triggerLiveUpdate(forceImmediate = false) },
+                        )
+                        if (voxelFuseMm > 0.02f) {
+                            LiveSliderRow(
+                                label = "Noise Filter (Min Voxel Hits)",
+                                valueLabel = if (minVoxelHits == 1) "1 hit (raw)" else "$minVoxelHits hits",
+                                value = minVoxelHits.toFloat(),
+                                range = 1f..4f,
+                                steps = 2,
+                                accent = Color(0xFF2DD4BF),
+                                onChange = {
+                                    val next = it.roundToInt()
+                                    minVoxelHits = next
+                                    if (next >= 2) lastAntiKnotHits = next
+                                },
+                                onFinished = { triggerLiveUpdate(forceImmediate = false) },
+                            )
+                        }
+                    } else {
                     LiveSliderRow(
                         label = "Noise Filter (Min Voxel Hits)",
                         valueLabel = if (minVoxelHits == 1) "1 hit (raw)" else "$minVoxelHits hits",
@@ -1036,6 +1385,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                         onChange = { voxelFuseMm = (it * 20f).roundToInt() / 20f },
                         onFinished = { triggerLiveRemesh(forceImmediate = false) },
                     )
+                    }
 
                     if (info?.isFusion == true) {
                         Row(
@@ -1052,7 +1402,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                                 checked = colorizePhotos,
                                 onCheckedChange = {
                                     colorizePhotos = it
-                                    triggerLiveRemesh(forceImmediate = true)
+                                    triggerLiveUpdate(forceImmediate = true)
                                 },
                             )
                         }
@@ -1133,5 +1483,6 @@ class PcMeshStudioActivity : ComponentActivity() {
         const val EXTRA_SESSION_DIR = "session_dir"
         const val EXTRA_LOCAL_PLY_PATH = "local_ply_path"
         const val EXTRA_LOCAL_TITLE = "local_title"
+        const val EXTRA_START_MODE = "start_mode"
     }
 }

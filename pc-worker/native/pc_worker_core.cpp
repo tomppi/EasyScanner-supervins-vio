@@ -371,6 +371,7 @@ static int runGlobalBaCore(
   bopt.use_patch_refine = (enable_zncc != 0);
   bopt.enable_full_img_zncc_completion = (enable_zncc != 0);
   bopt.use_wide_patch_ba = snap.has_cam1 && (enable_zncc != 0);
+  bopt.wide_obs_weight = 1.50;
   bopt.include_wide_points_in_output = true;
   bopt.unfreeze_prescan_anchors = true;
   bopt.preserve_visual_scale_for_laser = (preserve_visual_scale_for_laser != 0);
@@ -498,6 +499,136 @@ static int runGlobalBaCore(
         char buf[96];
         std::snprintf(buf, sizeof(buf), "CUDA RaCo+ALIKED: %d / %d keyframes", idx + 1, total_kfs);
         progress_cb("extract_features", pct, buf);
+      }
+      return true;
+    };
+  }
+
+  // True Stereo Dual-Camera Wide (cam1) RaCo + ALIKED extraction with bright laser-stripe mask
+  // (suppresses moving laser-stripe keypoints on `wide_luma` while keeping 92% of scene features).
+  std::atomic<int> wide_extracted_count{0};
+  if (snap.has_cam1 && (extract_cb_v2 || extract_cb_v1)) {
+    bopt.offline_wide_extract_fn = [extract_cb_v1, extract_cb_v2, kp_cap, total_kfs, &wide_extracted_count, progress_cb](
+                                       const BA::Keyframe& src,
+                                       const BA::Camera& cam1,
+                                       BA::Keyframe& dst) -> bool {
+      if (!src.has_wide || !src.wide_luma || src.wide_luma->empty() ||
+          src.wide_luma_w < 64 || src.wide_luma_h < 64) {
+        return false;
+      }
+      const int idx = wide_extracted_count.fetch_add(1);
+      std::vector<float> kp640(static_cast<size_t>(kp_cap) * 2);
+      std::vector<float> cov3(static_cast<size_t>(kp_cap) * 3);
+      std::vector<float> desc128(static_cast<size_t>(kp_cap) * 128);
+      std::vector<float> rank1;
+      int nKp = 0;
+      if (extract_cb_v2) {
+        rank1.assign(static_cast<size_t>(kp_cap), 1.0f);
+        nKp = extract_cb_v2(
+            idx + total_kfs, total_kfs * 2, src.wide_luma->data(), src.wide_luma_w, src.wide_luma_h, kp_cap,
+            kp640.data(), cov3.data(), desc128.data(), rank1.data());
+      } else {
+        nKp = extract_cb_v1(
+            idx + total_kfs, total_kfs * 2, src.wide_luma->data(), src.wide_luma_w, src.wide_luma_h, kp_cap,
+            kp640.data(), cov3.data(), desc128.data());
+      }
+      if (nKp < 14 || nKp > kp_cap) return false;
+
+      // Suppress keypoints landing directly on the bright moving laser stripe in `wide_luma`
+      // (distinguishes sharp laser ridge from uniform bright white plastic via an 8-px surround ring).
+      {
+        const uint8_t* img = src.wide_luma->data();
+        const int W = src.wide_luma_w;
+        const int H = src.wide_luma_h;
+        const float scx = float(W) / 640.0f;
+        const float scy = float(H) / 480.0f;
+        int kept = 0;
+        for (int i = 0; i < nKp; ++i) {
+          const int cx = std::clamp(int((kp640[i * 2 + 0] + 0.5f) * scx), 2, W - 3);
+          const int cy = std::clamp(int((kp640[i * 2 + 1] + 0.5f) * scy), 2, H - 3);
+          int vmax = 0;
+          for (int dy = -2; dy <= 2; ++dy) {
+            const uint8_t* row = img + static_cast<size_t>(cy + dy) * static_cast<size_t>(W);
+            for (int dx = -2; dx <= 2; ++dx) {
+              const int v = row[cx + dx];
+              if (v > vmax) vmax = v;
+            }
+          }
+          int ring_sum = 0;
+          int ring_cnt = 0;
+          for (int dy = -8; dy <= 8; dy += 8) {
+            const int yy = std::clamp(cy + dy, 0, H - 1);
+            for (int dx = -8; dx <= 8; dx += 8) {
+              if (dx == 0 && dy == 0) continue;
+              const int xx = std::clamp(cx + dx, 0, W - 1);
+              ring_sum += img[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)];
+              ++ring_cnt;
+            }
+          }
+          const float ring_mean = (ring_cnt > 0) ? (float(ring_sum) / float(ring_cnt)) : 0.0f;
+          const bool is_laser = (vmax >= 240) || (vmax >= 195 && (float(vmax) - ring_mean) >= 55.0f);
+          if (is_laser) continue;
+          if (kept != i) {
+            kp640[kept * 2 + 0] = kp640[i * 2 + 0];
+            kp640[kept * 2 + 1] = kp640[i * 2 + 1];
+            cov3[kept * 3 + 0] = cov3[i * 3 + 0];
+            cov3[kept * 3 + 1] = cov3[i * 3 + 1];
+            cov3[kept * 3 + 2] = cov3[i * 3 + 2];
+            std::memcpy(desc128.data() + static_cast<size_t>(kept) * 128,
+                        desc128.data() + static_cast<size_t>(i) * 128,
+                        128 * sizeof(float));
+            if (extract_cb_v2) rank1[kept] = rank1[i];
+          }
+          ++kept;
+        }
+        nKp = kept;
+        if (nKp < 14) return false;
+      }
+
+      kp640.resize(static_cast<size_t>(nKp) * 2);
+      cov3.resize(static_cast<size_t>(nKp) * 3);
+      desc128.resize(static_cast<size_t>(nKp) * 128);
+      if (extract_cb_v2) rank1.resize(static_cast<size_t>(nKp));
+
+      dst.n_kp = nKp;
+      dst.desc_dim = 128;
+      dst.kp = std::move(kp640);
+      dst.cov = std::move(cov3);
+      dst.desc = std::move(desc128);
+      if (extract_cb_v2) dst.kp_rank = std::move(rank1);
+      else dst.kp_rank.clear();
+      dst.un.resize(static_cast<size_t>(nKp) * 2);
+      dst.in_roi.assign(static_cast<size_t>(nKp), 0u);
+      dst.has_3d.assign(static_cast<size_t>(nKp), 0u);
+      dst.p3d_cam.assign(static_cast<size_t>(nKp), Eigen::Vector3f::Zero());
+      dst.laser_z_m.assign(static_cast<size_t>(nKp), 0.0f);
+
+      const float sx = (cam1.width > 0) ? (float(cam1.width) / 640.0f) : 1.0f;
+      const float sy = (cam1.height > 0) ? (float(cam1.height) / 480.0f) : 1.0f;
+      if (std::fabs(sx - 1.0f) > 1e-4f || std::fabs(sy - 1.0f) > 1e-4f) {
+        for (int i = 0; i < nKp; ++i) {
+          dst.kp[i * 2 + 0] = (dst.kp[i * 2 + 0] + 0.5f) * sx - 0.5f;
+          dst.kp[i * 2 + 1] = (dst.kp[i * 2 + 1] + 0.5f) * sy - 0.5f;
+          dst.cov[i * 3 + 0] *= sx * sx;
+          dst.cov[i * 3 + 1] *= sx * sy;
+          dst.cov[i * 3 + 2] *= sy * sy;
+        }
+      }
+
+      const auto kf_cam1 = cam1.withFocusCorrection(
+          src.wide_fx_sc, src.wide_fy_sc, src.wide_dcx, src.wide_dcy);
+      for (int i = 0; i < nKp; ++i) {
+        const Eigen::Vector2d un = kf_cam1.undistort(dst.kp[i * 2 + 0], dst.kp[i * 2 + 1]);
+        dst.un[i * 2 + 0] = float(un.x());
+        dst.un[i * 2 + 1] = float(un.y());
+      }
+      BA::buildWeightedGlobalDesc(dst, dst.global_desc_vec);
+
+      if (progress_cb && ((idx + 1) % 10 == 0 || idx + 1 == total_kfs)) {
+        const int pct = 53 + (5 * std::min(idx + 1, total_kfs)) / std::max(1, total_kfs);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "CUDA Stereo Wide RaCo+ALIKED: %d / %d KFs", idx + 1, total_kfs);
+        progress_cb("extract_wide_features", pct, buf);
       }
       return true;
     };

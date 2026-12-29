@@ -24,8 +24,10 @@ from models import CudaOfflineBaModels
 from splat_trainer import HAS_GSPLAT, train_gaussian_splat_cuda
 from trajectory import (
     align_sweeps_post_p2pl_submap,
+    apply_cloud_post_sss_cull,
     clean_cloud_anti_knot,
     compute_f32_cloud_span_mm,
+    estimate_post_p2pl_visual_ba_sss_mm,
     estimate_visual_ba_sss_mm,
     export_laser_ply,
     export_poisson_mesh_ply,
@@ -33,7 +35,9 @@ from trajectory import (
     isolate_object_only_points,
     load_deltas_6dof,
     load_scan_box_aabb_m,
+    map_frame_quality_to_cloud_f32,
     map_q8_to_cloud_u8,
+    micro_lock_frames_6dof_post_p2pl,
     polish_frames_csv,
     polish_splat_manifest,
     refine_laser_plane_post_ba,
@@ -490,6 +494,23 @@ def run_reconstruction_job(
     t_start = time.time()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Preserve untouched original phone poses once so any PC job can be cleanly reprocessed
+    # in-place later without re-uploading 500+ MB of raw capture data.
+    raw_frames_bak = session_dir / "frames_raw.csv"
+    frames_csv_p = session_dir / "frames.csv"
+    if frames_csv_p.is_file() and not raw_frames_bak.is_file():
+        try:
+            shutil.copy2(frames_csv_p, raw_frames_bak)
+        except Exception:
+            pass
+    raw_splat_bak = session_dir / "splat_session_raw.json"
+    splat_json_p = session_dir / "splat_session.json"
+    if splat_json_p.is_file() and not raw_splat_bak.is_file():
+        try:
+            shutil.copy2(splat_json_p, raw_splat_bak)
+        except Exception:
+            pass
+
     def emit(stage: str, pct: int, detail: str):
         if progress_cb:
             progress_cb(stage, int(max(0, min(100, pct))), detail)
@@ -739,19 +760,9 @@ def run_reconstruction_job(
 
     check_cancel()
 
-    # Same-frame Visual-BA vs Laser SSS penetration measurement (right after Stage 1 BA, BEFORE IMU/P2Pl,
-    # while frames.csv & ba_object_points.ply share the exact same world coordinate frame!).
+    # Visual-BA vs Laser SSS penetration is measured post-P2Pl (right after reflection-cleaned
+    # full cloud export) so every dense UW+Wide BA landmark compares against the final P2Pl surfels.
     visual_sss_info: Dict = {"sss_est_mm": 0.0, "confident": False}
-    if ba_accepted and (session_dir / "ba_object_points.ply").is_file() and (session_dir / "laser").is_dir():
-        try:
-            visual_sss_info = estimate_visual_ba_sss_mm(
-                session_dir=session_dir,
-                ba_ply_path=session_dir / "ba_object_points.ply",
-                num_threads=min(8, max(2, os.cpu_count() or 4)),
-            )
-            metrics["visual_ba_sss"] = visual_sss_info
-        except Exception:
-            pass
 
     # Stage 1b: 480 Hz IMU MAP Pose De-Teleporter (eliminates frame-to-frame VIO jump teleports
     # before laser plane refinement & P2Pl while staying strictly anchored to Global BA poses).
@@ -778,19 +789,35 @@ def run_reconstruction_job(
 
     # ── Stage 2: Mode-specific Reconstruction ──────────────────────────────────
     if mode in ("laser_only", "fusion"):
-        # 2a. Session-only 3-DoF rigid laser plane refinement (BA-3D anchored)
+        # 2a. Session-only Zero-EIV 1-DoF BA-desk baseline (or 3-DoF fallback) laser plane refinement
         override_plane_4: Optional[List[float]] = None
         if use_plane_refine and ba_accepted:
-            emit("plane_refine", 70, "Refining session-only 3-DoF laser plane against BA landmarks...")
-            pref = refine_laser_plane_post_ba(session_dir, prefer_cnn_laser=prefer_cnn)
+            emit("plane_refine", 70, "Refining session laser plane against BA landmarks...")
+            sbox_pre_plane = load_scan_box_aabb_m(
+                session_dir, deltas=applied_deltas if applied_deltas else None
+            )
+            pref = refine_laser_plane_post_ba(
+                session_dir, prefer_cnn_laser=prefer_cnn, scan_box_aabb6=sbox_pre_plane
+            )
             if pref and pref.get("accepted"):
                 override_plane_4 = pref["plane4"]
                 metrics["plane_refinement"] = pref
+                if pref.get("summary"):
+                    emit("plane_refine", 72, str(pref["summary"]))
 
         check_cancel()
 
-        # 2b. Upgrade #2: 2-Stage (+ Adaptive Pull-In) Cross-Sweep Laser P2Pl + Joint 3-DoF Plane
-        emit("laser_p2pl", 74, "Running joint 3-DoF plane + 6-DoF cross-sweep Laser P2Pl alignment...")
+        # 2b. Upgrade #2: 2-Stage Cross-Sweep Laser P2Pl.
+        # When Stage 2a locked the plane against BA landmarks, run P2Pl in pose-only mode (`C4`)
+        # so the (yaw <-> baseline) nullspace cannot shrink object height.
+        enable_joint_plane_p2pl = bool(use_plane_refine and override_plane_4 is None)
+        emit(
+            "laser_p2pl",
+            74,
+            "Running 6-DoF cross-sweep Laser P2Pl alignment (pose-only, BA-locked plane)..."
+            if not enable_joint_plane_p2pl
+            else "Running joint 3-DoF plane + 6-DoF cross-sweep Laser P2Pl alignment...",
+        )
         p2pl_deltas_path = session_dir / "p2pl_deltas_6dof.bin"
         p2pl_json_buf = ctypes.create_string_buffer(32768)
         p2pl_sum_buf = ctypes.create_string_buffer(1024)
@@ -814,7 +841,7 @@ def run_reconstruction_job(
                 ctypes.c_double(wide_td_shift),
                 plane_arr,
                 ctypes.c_int(1 if ba_accepted else 0),
-                ctypes.c_int(1 if use_plane_refine else 0),
+                ctypes.c_int(1 if enable_joint_plane_p2pl else 0),
                 ctypes.c_int(1 if override_plane_4 is not None else 0),
                 p2pl_tuning_arr,
                 ctypes.c_int(p2pl_threads),
@@ -832,7 +859,7 @@ def run_reconstruction_job(
                 ctypes.c_double(wide_td_shift),
                 plane_arr,
                 ctypes.c_int(1 if ba_accepted else 0),
-                ctypes.c_int(1 if use_plane_refine else 0),
+                ctypes.c_int(1 if enable_joint_plane_p2pl else 0),
                 ctypes.c_int(1 if override_plane_4 is not None else 0),
                 ctypes.c_int(p2pl_threads),
                 str(p2pl_deltas_path).encode("utf-8"),
@@ -894,6 +921,39 @@ def run_reconstruction_job(
         else:
             emit("laser_p2pl", 88, p2pl_summary or "Cross-sweep Laser P2Pl skipped")
 
+        # 2b-iii. Post-P2Pl 6-DoF+ Coarse-to-Fine Per-Frame Rigid Micro-Lock (S1+):
+        # Cancels remaining short-term VIO pose wobble per frame against the multi-pass
+        # weighted consensus surface BEFORE C++ reflection cleaning, and persists object-only
+        # per-frame quality weights (`frame_quality_cam.npz`) for quality-weighted QuadMLS-Ray.
+        check_cancel()
+        emit("micro_lock", 89, "Running 6-DoF+ per-frame rigid micro-lock...")
+        sbox_pre_ml = load_scan_box_aabb_m(session_dir, deltas=applied_deltas if applied_deltas else None)
+        ml_stats, ml_deltas = micro_lock_frames_6dof_post_p2pl(
+            session_dir=session_dir,
+            override_plane_4=override_plane_4,
+            scan_box_aabb6=sbox_pre_ml,
+            wide_to_vio_td_shift_sec=wide_td_shift,
+            prefer_cnn_laser=prefer_cnn,
+            num_threads=p2pl_threads,
+        )
+        metrics["per_frame_micro_lock"] = ml_stats
+        if ml_stats.get("applied") and ml_deltas is not None and ml_deltas.shape[0] > 0:
+            # Global world anchor is locked (weighted zero-mean translation), so do NOT append
+            # per-frame micro-deltas to `applied_deltas` (pre-scan table/box timestamps precede
+            # frame 0 and would otherwise inherit frame 0's local shift). Still polish splat poses.
+            try:
+                polish_splat_manifest(session_dir / "splat_session.json", ml_deltas, wide_td_shift)
+            except Exception:
+                pass
+            emit(
+                "micro_lock",
+                90,
+                f"6-DoF+ per-frame micro-lock: res {ml_stats.get('init_med_mm', 0):.3f}->"
+                f"{ml_stats.get('final_med_mm', 0):.3f} mm (obj {ml_stats.get('init_obj_med_mm', 0):.3f}->"
+                f"{ml_stats.get('final_obj_med_mm', 0):.3f} mm, {ml_stats.get('frames', 0)} frames, "
+                f"{ml_stats.get('elapsed_s', 0):.1f} s)",
+            )
+
         check_cancel()
 
         # 2c. Export crisp metric binary .ply + Screened Poisson mesh (`laser-mesh.ply`)
@@ -915,9 +975,11 @@ def run_reconstruction_job(
         cache_full_xyz = mesh_cache_dir / "full_xyz.f32"
         cache_full_cam = mesh_cache_dir / "full_cam.f32"
         cache_full_q8 = mesh_cache_dir / "full_q8.u8"
+        cache_full_wf = mesh_cache_dir / "full_wf.f32"
         cache_obj_xyz = mesh_cache_dir / "object_xyz.f32"
         cache_obj_cam = mesh_cache_dir / "object_cam.f32"
         cache_obj_q8 = mesh_cache_dir / "object_q8.u8"
+        cache_obj_wf = mesh_cache_dir / "object_wf.f32"
         full_cached_pts = 0
         obj_cached_pts = 0
 
@@ -953,6 +1015,32 @@ def run_reconstruction_job(
                 map_q8_to_cloud_u8(cache_full_xyz, session_dir, cache_full_q8, num_threads=p2pl_threads)
             except Exception:
                 pass
+            try:
+                map_frame_quality_to_cloud_f32(cache_full_cam, session_dir, cache_full_wf, num_threads=p2pl_threads)
+            except Exception:
+                pass
+            # Post-P2Pl differential Visual-BA vs Laser SSS penetration measurement on the aligned cloud.
+            if ba_accepted and full_cached_pts >= 200 and (session_dir / "ba_object_points.ply").is_file():
+                try:
+                    raw_x_sss = np.fromfile(str(cache_full_xyz), dtype=np.float32)
+                    raw_c_sss = np.fromfile(str(cache_full_cam), dtype=np.float32)
+                    n_sss = min(raw_x_sss.size // 3, raw_c_sss.size // 3)
+                    if n_sss >= 200:
+                        visual_sss_info = estimate_post_p2pl_visual_ba_sss_mm(
+                            pts_m=raw_x_sss[: n_sss * 3].reshape(n_sss, 3),
+                            cam_m=raw_c_sss[: n_sss * 3].reshape(n_sss, 3),
+                            ba_ply_path=session_dir / "ba_object_points.ply",
+                            num_threads=p2pl_threads,
+                        )
+                        metrics["visual_ba_sss"] = visual_sss_info
+                        auto_sss_comp_mm = (
+                            float(visual_sss_info.get("sss_est_mm") or 0.0)
+                            if visual_sss_info.get("confident")
+                            else 0.0
+                        )
+                        autotune["auto_sss_comp_mm"] = auto_sss_comp_mm
+                except Exception:
+                    pass
 
         if (
             want_poisson_mesh
@@ -979,6 +1067,7 @@ def run_reconstruction_job(
                     mls_passes=2,
                     mls_radius_mm=3.5,
                     num_threads=p2pl_threads,
+                    world_wf_f32_path=cache_full_wf if cache_full_wf.is_file() else None,
                 )
                 mesh_stats = export_poisson_mesh_ply(
                     core=core,
@@ -1083,6 +1172,63 @@ def run_reconstruction_job(
                             map_q8_to_cloud_u8(cache_obj_xyz, session_dir, cache_obj_q8, num_threads=p2pl_threads)
                         except Exception:
                             pass
+                        try:
+                            map_frame_quality_to_cloud_f32(cache_obj_cam, session_dir, cache_obj_wf, num_threads=p2pl_threads)
+                        except Exception:
+                            pass
+                        # Always produce a zero-drop detail-preserving denoised point cloud (`object-clean.ply`,
+                        # 1D Stripe + Quality-Weighted Q1 QuadMLS-Ray + Uniform Post-P2Pl SSS, 100% points preserved!) alongside raw `object-only.ply`.
+                        try:
+                            check_cancel()
+                            emit("object_clean_cloud", 97, "Denoising object-clean.ply (zero-drop 1D + QuadMLS-Ray)...")
+                            tmp_clean_obj_xyz = mesh_cache_dir / "_tmp_obj_clean_xyz.f32"
+                            tmp_clean_obj_cam = mesh_cache_dir / "_tmp_obj_clean_cam.f32"
+                            try:
+                                cl_meta = clean_cloud_anti_knot(
+                                    world_xyz_f32_path=cache_obj_xyz,
+                                    world_cam_f32_path=cache_obj_cam,
+                                    point_count=obj_cached_pts,
+                                    out_xyz_f32_path=tmp_clean_obj_xyz,
+                                    out_cam_f32_path=tmp_clean_obj_cam,
+                                    voxel_fuse_mm=0.0,
+                                    min_voxel_hits=1,
+                                    sor_k=16,
+                                    sor_sigma=0.0,
+                                    mls_passes=2,
+                                    mls_radius_mm=2.2,
+                                    mls_max_shift_mm=1.2,
+                                    num_threads=p2pl_threads,
+                                    world_q8_u8_path=cache_obj_q8 if cache_obj_q8.is_file() else None,
+                                    albedo_step_filter=False,
+                                    sss_comp_mm=auto_sss_comp_mm,
+                                    sss_wall_only=False,
+                                    bilateral_sigma_d_mm=1.00,
+                                    bilateral_sigma_n_deg=25.0,
+                                    stripe_1d_filter=True,
+                                    quad_mls=True,
+                                    world_wf_f32_path=cache_obj_wf if cache_obj_wf.is_file() else None,
+                                    quad_flat_snr=1.6,
+                                    floater_cull_mm=0.60,
+                                )
+                                cl_xyz = np.fromfile(str(tmp_clean_obj_xyz), dtype=np.float32).reshape(-1, 3)
+                                cl_cam = np.fromfile(str(tmp_clean_obj_cam), dtype=np.float32).reshape(-1, 3)
+                                out_obj_clean_ply = output_dir / "object-clean.ply"
+                                cl_ply_stats = write_laser_ply_from_xyz_m(
+                                    xyz_m=cl_xyz,
+                                    out_ply_path=out_obj_clean_ply,
+                                    session_dir=session_dir,
+                                    cam_m=cl_cam,
+                                    colorize_fusion_photos=is_fusion,
+                                    comment="EasyScanner PC-CUDA zero-drop QuadMLS-Ray denoised object point cloud (100% pts kept, mm)",
+                                )
+                                cl_meta["size_bytes"] = cl_ply_stats["size_bytes"]
+                                metrics["object_clean_cloud"] = cl_meta
+                                register_artifact(out_obj_clean_ply, "object_clean_ply")
+                            finally:
+                                tmp_clean_obj_xyz.unlink(missing_ok=True)
+                                tmp_clean_obj_cam.unlink(missing_ok=True)
+                        except Exception as e_cl:
+                            print(f"[pc-worker] Zero-drop object-clean.ply skipped: {e_cl}", flush=True)
                         if want_poisson_mesh:
                             check_cancel()
                             emit("object_mesh", 98, "Building clean knot-free mesh (object-mesh.ply)...")
@@ -1103,6 +1249,7 @@ def run_reconstruction_job(
                                     mls_passes=2,
                                     mls_radius_mm=3.5,
                                     num_threads=p2pl_threads,
+                                    world_wf_f32_path=cache_obj_wf if cache_obj_wf.is_file() else None,
                                 )
                                 obj_mesh_stats = export_poisson_mesh_ply(
                                     core=core,
@@ -1454,6 +1601,7 @@ def remesh_job_live(
         xyz_p = cache_dir / "object_xyz.f32"
         cam_p = cache_dir / "object_cam.f32"
         q8_p = cache_dir / "object_q8.u8"
+        wf_p = cache_dir / "object_wf.f32"
         n_pts = int(info["object_points"])
         span_mm = float(info.get("object_span_mm") or 0.0)
     elif info.get("has_full"):
@@ -1461,12 +1609,13 @@ def remesh_job_live(
         xyz_p = cache_dir / "full_xyz.f32"
         cam_p = cache_dir / "full_cam.f32"
         q8_p = cache_dir / "full_q8.u8"
+        wf_p = cache_dir / "full_wf.f32"
         n_pts = int(info["full_points"])
         span_mm = float(info.get("full_span_mm") or 0.0)
     else:
         raise RuntimeError("No cached point cloud available for live remeshing")
 
-    # Lazily map per-point q8 for legacy mesh caches that predate q8 sidecar caching.
+    # Lazily map per-point q8 and micro-lock frame quality weights for legacy caches.
     threads = min(12, max(4, os.cpu_count() or 6))
     if not q8_p.is_file() and (sess_dir / "laser").is_dir():
         try:
@@ -1474,6 +1623,12 @@ def remesh_job_live(
         except Exception:
             pass
     use_q8_p = q8_p if q8_p.is_file() else None
+    if not wf_p.is_file() and (sess_dir / "frame_quality_cam.npz").is_file():
+        try:
+            map_frame_quality_to_cloud_f32(cam_p, sess_dir, wf_p, num_threads=threads)
+        except Exception:
+            pass
+    use_wf_p = wf_p if wf_p.is_file() else None
 
     anti_knot = bool(params.get("anti_knot", True))
     default_depth = 9 if src == "object" else 10
@@ -1486,23 +1641,35 @@ def remesh_job_live(
     vfuse = float(max(0.0, min(2.0, float(params.get("voxel_fuse_mm", 0.0)))))
     min_hits = int(max(1, min(6, int(params.get("min_voxel_hits", 1 if vfuse <= 0.02 else 2)))))
     mls_passes = int(max(0, min(4, int(params.get("mls_passes", 2 if anti_knot else 0))))) if anti_knot else 0
-    mls_radius_mm = float(max(1.0, min(5.0, float(params.get("mls_radius_mm", 2.5 if vfuse <= 0.02 else 3.0)))))
+    mls_radius_mm = float(max(1.0, min(5.0, float(params.get("mls_radius_mm", 2.2 if vfuse <= 0.02 else 2.5)))))
     sor_sigma = float(max(0.0, min(5.0, float(params.get("sor_sigma", 0.0 if vfuse <= 0.02 else 1.5))))) if anti_knot else 0.0
-    albedo_step_filter = bool(params.get("albedo_step_filter", anti_knot)) if anti_knot else False
+    albedo_step_filter = bool(params.get("albedo_step_filter", False)) if anti_knot else False
+    bilateral_sigma_d_mm = float(max(0.10, min(2.0, float(params.get("bilateral_sigma_d_mm", 1.00)))))
+    bilateral_sigma_n_deg = float(max(5.0, min(60.0, float(params.get("bilateral_sigma_n_deg", 25.0)))))
     sss_comp_mm = float(max(0.0, min(0.50, float(params.get("sss_comp_mm", info.get("auto_sss_comp_mm", 0.0) or 0.0)))))
-    sss_wall_only = bool(params.get("sss_wall_only", True))
+    sss_wall_only = bool(params.get("sss_wall_only", False))
+    quad_mls = bool(params.get("quad_mls", True))
+    quad_flat_snr = float(max(0.0, min(6.0, float(params.get("quad_flat_snr", 1.6)))))
+    floater_cull_mm = float(max(0.0, min(5.0, float(params.get("floater_cull_mm", 0.0)))))
     taubin_iters = int(max(0, min(15, int(params.get("taubin_iters", 1 if anti_knot else 0)))))
     colorize = bool(params.get("colorize", False)) and bool(info.get("is_fusion", False))
 
-    use_ak_stage = (anti_knot and (mls_passes > 0 or sor_sigma > 0.0 or albedo_step_filter)) or (sss_comp_mm > 0.01)
+    use_ak_stage = (
+        (anti_knot and (mls_passes > 0 or sor_sigma > 0.0 or albedo_step_filter))
+        or (sss_comp_mm > 0.01)
+        or (floater_cull_mm > 0.01)
+    )
 
     poisson_key = json.dumps({
-        "src": src, "depth": depth, "spn": round(spn, 2), "pw": round(pw, 2),
+        "v": 7, "src": src, "depth": depth, "spn": round(spn, 2), "pw": round(pw, 2),
         "trim": round(trim, 3), "nsmooth": nsmooth, "vfuse": round(vfuse, 3),
         "min_hits": min_hits, "anti_knot": use_ak_stage, "mls": mls_passes,
-        "mls_r": round(mls_radius_mm, 2), "albedo": albedo_step_filter,
+        "mls_r": round(mls_radius_mm, 2), "albedo": albedo_step_filter, "qmls": quad_mls,
+        "fsnr": round(quad_flat_snr, 2), "fcull": round(floater_cull_mm, 2),
+        "sig_d": round(bilateral_sigma_d_mm, 3), "sig_n": round(bilateral_sigma_n_deg, 1),
         "sor": round(sor_sigma, 2), "sss": round(sss_comp_mm, 3),
-        "sss_wo": sss_wall_only, "q8": bool(use_q8_p is not None), "colorize": colorize,
+        "sss_wo": sss_wall_only, "q8": bool(use_q8_p is not None),
+        "wf": bool(use_wf_p is not None), "colorize": colorize,
     }, sort_keys=True)
 
     last_key_p = cache_dir / "_live_poisson_key.txt"
@@ -1529,15 +1696,17 @@ def remesh_job_live(
         solve_vfuse = vfuse
         solve_min_hits = min_hits
 
-        # Level 1 cache: Anti-Knot cleaned cloud (true-radius proxy-plane MLS + optional albedo bridge + SSS).
+        # Level 1 cache: Zero-drop detail-preserving cloud (1D Stripe + QuadMLS-Ray + Uniform SSS).
         if use_ak_stage:
             clean_key = json.dumps({
-                "src": src, "vfuse": round(vfuse, 3), "min_hits": min_hits,
-                "mls": mls_passes, "mls_r": round(mls_radius_mm, 2),
+                "v": 7, "src": src, "vfuse": round(vfuse, 3), "min_hits": min_hits,
+                "mls": mls_passes, "mls_r": round(mls_radius_mm, 2), "qmls": quad_mls,
+                "fsnr": round(quad_flat_snr, 2), "fcull": round(floater_cull_mm, 2),
+                "sig_d": round(bilateral_sigma_d_mm, 3), "sig_n": round(bilateral_sigma_n_deg, 1),
                 "sor": round(sor_sigma, 2), "albedo": albedo_step_filter,
                 "mls_max": round(default_mls_shift, 2),
                 "sss": round(sss_comp_mm, 3), "sss_wo": sss_wall_only,
-                "q8": bool(use_q8_p is not None),
+                "q8": bool(use_q8_p is not None), "wf": bool(use_wf_p is not None),
             }, sort_keys=True)
             c_key_p = cache_dir / "_live_clean_key.txt"
             c_xyz_p = cache_dir / "_live_clean_xyz.f32"
@@ -1576,6 +1745,12 @@ def remesh_job_live(
                     albedo_step_filter=albedo_step_filter,
                     sss_comp_mm=sss_comp_mm,
                     sss_wall_only=sss_wall_only,
+                    bilateral_sigma_d_mm=bilateral_sigma_d_mm,
+                    bilateral_sigma_n_deg=bilateral_sigma_n_deg,
+                    quad_mls=quad_mls,
+                    world_wf_f32_path=use_wf_p,
+                    quad_flat_snr=quad_flat_snr,
+                    floater_cull_mm=floater_cull_mm,
                 )
                 clean_ms = float(cmeta.get("clean_ms", 0.0))
                 solve_xyz_p = c_xyz_p
@@ -1642,3 +1817,278 @@ def remesh_job_live(
         meta["saved_artifact"] = save_name
 
     return final_ply, meta
+
+
+def reclean_cloud_live(
+    job_dir: Path,
+    core: Optional[NativeCore],
+    params: Dict,
+) -> tuple[Path, Dict]:
+    """
+    Runs interactive Live Cloud Studio denoising on a completed job's cached point cloud with
+    two-level caching:
+      - Level 1 (`_live_cbase_*`): 1D Stripe + Voxel Fuse + SNR-Gated Quality-Weighted QuadMLS-Ray
+        (saving post-MLS normals & surface-support distance sidecars, before SSS/floater cull).
+      - Level 2 (`_live_cloud_out.ply`): instant (<0.3s) density-gated floater dust cull + uniform
+        outward Visual-BA SSS + metric binary PLY export (height-colored or Fusion photo RGB).
+    Also populates `_live_clean_*` when `preview_stride == 1` so switching to Live Mesh mode
+    reuses the exact tuned point cloud without re-denoising.
+    """
+    t0 = time.time()
+    info = ensure_job_mesh_cache(job_dir, core)
+    cache_dir = job_dir / "mesh_cache"
+    sess_dir = job_dir / "input"
+    out_dir = job_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    req_src = str(params.get("source") or info.get("default_source") or "full").strip().lower()
+    if req_src == "object" and info.get("has_object"):
+        src = "object"
+        xyz_p = cache_dir / "object_xyz.f32"
+        cam_p = cache_dir / "object_cam.f32"
+        q8_p = cache_dir / "object_q8.u8"
+        wf_p = cache_dir / "object_wf.f32"
+        n_pts = int(info["object_points"])
+        span_mm = float(info.get("object_span_mm") or 0.0)
+    elif info.get("has_full"):
+        src = "full"
+        xyz_p = cache_dir / "full_xyz.f32"
+        cam_p = cache_dir / "full_cam.f32"
+        q8_p = cache_dir / "full_q8.u8"
+        wf_p = cache_dir / "full_wf.f32"
+        n_pts = int(info["full_points"])
+        span_mm = float(info.get("full_span_mm") or 0.0)
+    else:
+        raise RuntimeError("No cached point cloud available for live cloud studio")
+
+    threads = min(12, max(4, os.cpu_count() or 6))
+    if not q8_p.is_file() and (sess_dir / "laser").is_dir():
+        try:
+            map_q8_to_cloud_u8(xyz_p, sess_dir, q8_p, num_threads=threads)
+        except Exception:
+            pass
+    use_q8_p = q8_p if q8_p.is_file() else None
+    if not wf_p.is_file() and (sess_dir / "frame_quality_cam.npz").is_file():
+        try:
+            map_frame_quality_to_cloud_f32(cam_p, sess_dir, wf_p, num_threads=threads)
+        except Exception:
+            pass
+    use_wf_p = wf_p if wf_p.is_file() else None
+
+    anti_knot = bool(params.get("anti_knot", True))
+    default_mls_shift = max(1.0, float(info.get("auto_mls_max_shift_mm") or 1.20))
+    vfuse = float(max(0.0, min(2.0, float(params.get("voxel_fuse_mm", 0.0)))))
+    min_hits = int(max(1, min(6, int(params.get("min_voxel_hits", 1 if vfuse <= 0.02 else 2)))))
+    mls_passes = int(max(0, min(4, int(params.get("mls_passes", 2 if anti_knot else 0))))) if anti_knot else 0
+    mls_radius_mm = float(max(1.0, min(5.0, float(params.get("mls_radius_mm", 2.2)))))
+    sor_sigma = float(max(0.0, min(5.0, float(params.get("sor_sigma", 0.0 if vfuse <= 0.02 else 1.5))))) if anti_knot else 0.0
+    albedo_step_filter = bool(params.get("albedo_step_filter", False)) if anti_knot else False
+    bilateral_sigma_d_mm = float(max(0.10, min(2.0, float(params.get("bilateral_sigma_d_mm", 1.00)))))
+    bilateral_sigma_n_deg = float(max(5.0, min(60.0, float(params.get("bilateral_sigma_n_deg", 25.0)))))
+    quad_mls = bool(params.get("quad_mls", True))
+    quad_flat_snr = float(max(0.0, min(6.0, float(params.get("quad_flat_snr", 1.6)))))
+    floater_cull_mm = float(max(0.0, min(5.0, float(params.get("floater_cull_mm", 0.0)))))
+    sss_comp_mm = float(max(0.0, min(0.50, float(params.get("sss_comp_mm", info.get("auto_sss_comp_mm", 0.0) or 0.0)))))
+    sss_wall_only = bool(params.get("sss_wall_only", False))
+    preview_stride = int(max(1, min(6, int(params.get("preview_stride", 1)))))
+    if params.get("save_as"):
+        preview_stride = 1
+    colorize = bool(params.get("colorize", False)) and bool(info.get("is_fusion", False))
+
+    use_base_stage = (
+        (anti_knot and (mls_passes > 0 or sor_sigma > 0.0 or albedo_step_filter or vfuse > 0.01))
+        or (sss_comp_mm > 0.01)
+        or (floater_cull_mm > 0.01)
+        or (preview_stride > 1)
+    )
+
+    cloud_key = json.dumps({
+        "v": 7, "src": src, "stride": preview_stride, "vfuse": round(vfuse, 3), "min_hits": min_hits,
+        "ak": anti_knot, "mls": mls_passes, "mls_r": round(mls_radius_mm, 2), "qmls": quad_mls,
+        "fsnr": round(quad_flat_snr, 2), "fcull": round(floater_cull_mm, 2),
+        "sig_d": round(bilateral_sigma_d_mm, 3), "sig_n": round(bilateral_sigma_n_deg, 1),
+        "sor": round(sor_sigma, 2), "albedo": albedo_step_filter, "mls_max": round(default_mls_shift, 2),
+        "sss": round(sss_comp_mm, 3), "sss_wo": sss_wall_only,
+        "q8": bool(use_q8_p is not None), "wf": bool(use_wf_p is not None), "colorize": colorize,
+    }, sort_keys=True)
+
+    out_cloud_ply = cache_dir / "_live_cloud_out.ply"
+    out_cloud_key_p = cache_dir / "_live_cloud_key.txt"
+    out_cloud_meta_p = cache_dir / "_live_cloud_meta.json"
+
+    cache_hit = False
+    base_cache_hit = False
+    clean_ms = 0.0
+    meta: Dict = {}
+    if out_cloud_key_p.is_file() and out_cloud_ply.is_file() and out_cloud_meta_p.is_file():
+        try:
+            if out_cloud_key_p.read_text().strip() == cloud_key:
+                meta = json.loads(out_cloud_meta_p.read_text())
+                cache_hit = True
+                base_cache_hit = True
+        except Exception:
+            cache_hit = False
+
+    if not cache_hit:
+        if not use_base_stage:
+            # Pure raw cloud pass-through (zero MLS/SSS/floater cull).
+            raw_xyz = np.fromfile(str(xyz_p), dtype=np.float32).reshape(-1, 3)[:n_pts]
+            raw_cam = np.fromfile(str(cam_p), dtype=np.float32).reshape(-1, 3)[:n_pts]
+            wstats = write_laser_ply_from_xyz_m(
+                xyz_m=raw_xyz,
+                out_ply_path=out_cloud_ply,
+                session_dir=sess_dir if colorize else None,
+                cam_m=raw_cam,
+                colorize_fusion_photos=colorize,
+                comment="EasyScanner Live Cloud Studio raw point cloud (mm)",
+            )
+            meta = {
+                "input_points": int(n_pts),
+                "output_points": int(len(raw_xyz)),
+                "floaters_dropped": 0,
+                "size_bytes": int(wstats.get("size_bytes", 0)),
+            }
+        else:
+            # Level-1 base cache: denoised geometry + normals + floater distances (NO SSS, NO floater cull).
+            base_key = json.dumps({
+                "v": 7, "src": src, "stride": preview_stride, "vfuse": round(vfuse, 3), "min_hits": min_hits,
+                "ak": anti_knot, "mls": mls_passes, "mls_r": round(mls_radius_mm, 2), "qmls": quad_mls,
+                "fsnr": round(quad_flat_snr, 2), "sig_d": round(bilateral_sigma_d_mm, 3),
+                "sig_n": round(bilateral_sigma_n_deg, 1), "sor": round(sor_sigma, 2),
+                "albedo": albedo_step_filter, "mls_max": round(default_mls_shift, 2),
+                "q8": bool(use_q8_p is not None), "wf": bool(use_wf_p is not None),
+            }, sort_keys=True)
+            b_key_p = cache_dir / "_live_cbase_key.txt"
+            b_xyz_p = cache_dir / "_live_cbase_xyz.f32"
+            b_cam_p = cache_dir / "_live_cbase_cam.f32"
+            b_nrm_p = cache_dir / "_live_cbase_nrm.f32"
+            b_sd_p = cache_dir / "_live_cbase_sdist.f32"
+            b_meta_p = cache_dir / "_live_cbase_meta.json"
+
+            bmeta: Dict = {}
+            if (
+                b_key_p.is_file()
+                and b_xyz_p.is_file()
+                and b_cam_p.is_file()
+                and b_nrm_p.is_file()
+                and b_sd_p.is_file()
+                and b_meta_p.is_file()
+            ):
+                try:
+                    if b_key_p.read_text().strip() == base_key:
+                        bmeta = json.loads(b_meta_p.read_text())
+                        if int(bmeta.get("output_points", 0)) >= 64:
+                            base_cache_hit = True
+                except Exception:
+                    base_cache_hit = False
+
+            if not base_cache_hit:
+                bmeta = clean_cloud_anti_knot(
+                    world_xyz_f32_path=xyz_p,
+                    world_cam_f32_path=cam_p,
+                    point_count=n_pts,
+                    out_xyz_f32_path=b_xyz_p,
+                    out_cam_f32_path=b_cam_p,
+                    voxel_fuse_mm=vfuse,
+                    min_voxel_hits=min_hits,
+                    sor_k=16,
+                    sor_sigma=sor_sigma,
+                    mls_passes=mls_passes,
+                    mls_radius_mm=mls_radius_mm,
+                    mls_max_shift_mm=default_mls_shift,
+                    num_threads=threads,
+                    world_q8_u8_path=use_q8_p,
+                    albedo_step_filter=albedo_step_filter,
+                    sss_comp_mm=0.0,
+                    sss_wall_only=False,
+                    bilateral_sigma_d_mm=bilateral_sigma_d_mm,
+                    bilateral_sigma_n_deg=bilateral_sigma_n_deg,
+                    stripe_1d_filter=(mls_passes > 0 or anti_knot),
+                    quad_mls=quad_mls,
+                    world_wf_f32_path=use_wf_p,
+                    quad_flat_snr=quad_flat_snr,
+                    floater_cull_mm=0.0,
+                    preview_stride=preview_stride,
+                    out_nrm_f32_path=b_nrm_p,
+                    out_sdist_f32_path=b_sd_p,
+                )
+                clean_ms = float(bmeta.get("clean_ms", 0.0))
+                b_key_p.write_text(base_key)
+                b_meta_p.write_text(json.dumps(bmeta))
+
+            # Level-2 instant post stage (~50ms): density-gated floater cull + outward SSS.
+            post_xyz_p = cache_dir / "_live_cloud_post_xyz.f32"
+            post_cam_p = cache_dir / "_live_cloud_post_cam.f32"
+            pmeta = apply_cloud_post_sss_cull(
+                base_xyz_f32_path=b_xyz_p,
+                base_cam_f32_path=b_cam_p,
+                base_nrm_f32_path=b_nrm_p,
+                base_sdist_f32_path=b_sd_p,
+                out_xyz_f32_path=post_xyz_p,
+                out_cam_f32_path=post_cam_p,
+                sss_comp_mm=sss_comp_mm,
+                sss_wall_only=sss_wall_only,
+                floater_cull_mm=floater_cull_mm,
+            )
+            cl_xyz = np.fromfile(str(post_xyz_p), dtype=np.float32).reshape(-1, 3)
+            cl_cam = np.fromfile(str(post_cam_p), dtype=np.float32).reshape(-1, 3)
+            wstats = write_laser_ply_from_xyz_m(
+                xyz_m=cl_xyz,
+                out_ply_path=out_cloud_ply,
+                session_dir=sess_dir if colorize else None,
+                cam_m=cl_cam,
+                colorize_fusion_photos=colorize,
+                comment="EasyScanner Live Cloud Studio tuned point cloud (mm)",
+            )
+            meta = dict(bmeta)
+            meta.update(pmeta)
+            meta["size_bytes"] = int(wstats.get("size_bytes", 0))
+
+            # Share full-resolution tuned cloud with Live Mesh Studio's Level-1 cache so
+            # flipping Cloud -> Mesh skips re-denoising completely!
+            if preview_stride == 1 and int(pmeta.get("output_points", 0)) >= 64:
+                try:
+                    mesh_clean_key = json.dumps({
+                        "v": 7, "src": src, "vfuse": round(vfuse, 3), "min_hits": min_hits,
+                        "mls": mls_passes, "mls_r": round(mls_radius_mm, 2), "qmls": quad_mls,
+                        "fsnr": round(quad_flat_snr, 2), "fcull": round(floater_cull_mm, 2),
+                        "sig_d": round(bilateral_sigma_d_mm, 3), "sig_n": round(bilateral_sigma_n_deg, 1),
+                        "sor": round(sor_sigma, 2), "albedo": albedo_step_filter,
+                        "mls_max": round(default_mls_shift, 2),
+                        "sss": round(sss_comp_mm, 3), "sss_wo": sss_wall_only,
+                        "q8": bool(use_q8_p is not None), "wf": bool(use_wf_p is not None),
+                    }, sort_keys=True)
+                    shutil.copy2(post_xyz_p, cache_dir / "_live_clean_xyz.f32")
+                    shutil.copy2(post_cam_p, cache_dir / "_live_clean_cam.f32")
+                    (cache_dir / "_live_clean_key.txt").write_text(mesh_clean_key)
+                    (cache_dir / "_live_clean_meta.json").write_text(json.dumps(meta))
+                except Exception:
+                    pass
+
+        out_cloud_key_p.write_text(cloud_key)
+        out_cloud_meta_p.write_text(json.dumps(meta))
+
+    meta["source"] = src
+    meta["span_mm"] = round(span_mm, 1)
+    meta["anti_knot"] = anti_knot and mls_passes > 0
+    meta["mls_passes"] = mls_passes
+    meta["mls_radius_mm"] = round(mls_radius_mm, 2)
+    meta["quad_flat_snr"] = round(quad_flat_snr, 2)
+    meta["floater_cull_mm"] = round(floater_cull_mm, 2)
+    meta["sss_comp_mm"] = round(sss_comp_mm, 3)
+    meta["sss_wall_only"] = bool(sss_wall_only)
+    meta["voxel_fuse_mm"] = round(vfuse, 3)
+    meta["preview_stride"] = int(preview_stride)
+    meta["clean_ms"] = round(clean_ms, 1)
+    meta["base_cache_hit"] = base_cache_hit
+    meta["cache_hit"] = cache_hit
+    meta["solve_ms"] = round((time.time() - t0) * 1000.0, 1)
+    meta["size_bytes"] = out_cloud_ply.stat().st_size
+
+    save_name = str(params.get("save_as") or "").strip()
+    if save_name and all(c.isalnum() or c in "._-" for c in save_name) and save_name.endswith(".ply"):
+        dst = out_dir / save_name
+        shutil.copy2(out_cloud_ply, dst)
+        meta["saved_artifact"] = save_name
+
+    return out_cloud_ply, meta

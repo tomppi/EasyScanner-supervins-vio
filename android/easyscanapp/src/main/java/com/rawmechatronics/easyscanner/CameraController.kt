@@ -355,6 +355,9 @@ class CameraController(
     private var stillWanted = false
     private var texture: SurfaceTexture? = null
     private var preview: Surface? = null
+    @Volatile private var previewStreaming = true
+    /** True while Wide repeating requests target the live camera preview surface. */
+    val isPreviewStreaming: Boolean get() = previewStreaming
     private var info: CameraInfo? = null
     private var settings: AppSettings? = null
     private var analysisSize: Size? = null
@@ -380,6 +383,8 @@ class CameraController(
     @Volatile private var loggedPhysicalStreams = false
     @Volatile private var loggedWideOisTelemetry = false
     @Volatile private var loggedUwOisTelemetry = false
+    @Volatile private var lastWideOisCheckNs = 0L
+    @Volatile private var lastUwOisCheckNs = 0L
     @Volatile var wideOisMode: Int = -1
         private set
     @Volatile var wideOisDataMode: Int = -1
@@ -756,13 +761,19 @@ class CameraController(
     fun dualExposureMidShiftSec(): Double = computeDualExposureMidShiftSec(wideExposureNs, uwExposureNs)
 
     private fun checkAndLogOisTelemetry(label: String, result: CaptureResult, requestedOff: Boolean, isUw: Boolean) {
-        val oisMode = runCatching { result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) }.getOrNull()
-        val oisDataMode = runCatching { result.get(CaptureResult.STATISTICS_OIS_DATA_MODE) }.getOrNull()
-        val oisSamples = runCatching { result.get(CaptureResult.STATISTICS_OIS_SAMPLES)?.size ?: 0 }.getOrDefault(0)
+        val alreadyLogged = if (isUw) loggedUwOisTelemetry else loggedWideOisTelemetry
+        val nowNs = android.os.SystemClock.elapsedRealtimeNanos()
+        if (alreadyLogged) {
+            val lastCheckNs = if (isUw) lastUwOisCheckNs else lastWideOisCheckNs
+            if (nowNs - lastCheckNs < 1_000_000_000L) return
+        }
+        if (isUw) lastUwOisCheckNs = nowNs else lastWideOisCheckNs = nowNs
+        val oisMode = try { result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) } catch (_: Throwable) { null }
+        val oisDataMode = try { result.get(CaptureResult.STATISTICS_OIS_DATA_MODE) } catch (_: Throwable) { null }
+        val oisSamples = try { result.get(CaptureResult.STATISTICS_OIS_SAMPLES)?.size ?: 0 } catch (_: Throwable) { 0 }
         val oisInt = oisMode ?: -1
         val dataInt = oisDataMode ?: -1
         val prevMode = if (isUw) uwOisMode else wideOisMode
-        val alreadyLogged = if (isUw) loggedUwOisTelemetry else loggedWideOisTelemetry
         if (isUw) {
             uwOisMode = oisInt
             uwOisDataMode = dataInt
@@ -843,20 +854,37 @@ class CameraController(
     @Volatile private var stillRollingShutterSkewNs: Long = 0L
     @Volatile private var uwStillRollingShutterSkewNs: Long = 0L
 
-    private fun extractStreamCrop(res: CaptureResult?, active: Rect? = null): CreStereoRunner.StreamCrop? {
+    private fun extractStreamCrop(
+        res: CaptureResult?,
+        active: Rect? = null,
+        cached: CreStereoRunner.StreamCrop? = null,
+    ): CreStereoRunner.StreamCrop? {
         if (res == null) return null
         val crop = res.get(CaptureResult.SCALER_CROP_REGION) ?: return null
         val zoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { res.get(CaptureResult.CONTROL_ZOOM_RATIO) }.getOrNull() ?: 1.0f
+            try { res.get(CaptureResult.CONTROL_ZOOM_RATIO) } catch (_: Throwable) { null } ?: 1.0f
         } else 1.0f
+        val aw = active?.width() ?: 0
+        val ah = active?.height() ?: 0
+        if (cached != null &&
+            cached.cropLeft == crop.left &&
+            cached.cropTop == crop.top &&
+            cached.cropWidth == crop.width() &&
+            cached.cropHeight == crop.height() &&
+            cached.zoomRatio == zoom &&
+            cached.activeWidth == aw &&
+            cached.activeHeight == ah
+        ) {
+            return cached
+        }
         return CreStereoRunner.StreamCrop(
             crop.left,
             crop.top,
             crop.width(),
             crop.height(),
             zoom,
-            active?.width() ?: 0,
-            active?.height() ?: 0,
+            aw,
+            ah,
         )
     }
 
@@ -949,8 +977,9 @@ class CameraController(
                 requestedOff = activeStereoRig?.uwInfo?.hasOisOff == true,
                 isUw = true,
             )
-            val newUwCrop = extractStreamCrop(result, activeStereoRig?.uwInfo?.activeArray)
-            if (newUwCrop != uwStreamCrop) {
+            val prevUwCrop = uwStreamCrop
+            val newUwCrop = extractStreamCrop(result, activeStereoRig?.uwInfo?.activeArray, prevUwCrop)
+            if (newUwCrop !== prevUwCrop && newUwCrop != prevUwCrop) {
                 uwStreamCrop = newUwCrop
                 onStreamCropsChanged?.invoke(wideStreamCrop, newUwCrop)
             }
@@ -996,8 +1025,9 @@ class CameraController(
                     // UW skew/crop/exposure/ISO come from uwFrameCallback, so never inspect
                     // physicalCameraTotalResults here or clobber uwStreamCrop / uwRollingShutterSkewNs.
                     checkAndLogOisTelemetry("Wide", result, info?.hasOisOff == true, isUw = false)
-                    val newWideCrop = extractStreamCrop(result, rig.wideInfo.activeArray ?: info?.activeArray)
-                    if (newWideCrop != wideStreamCrop) {
+                    val prevWideCrop = wideStreamCrop
+                    val newWideCrop = extractStreamCrop(result, rig.wideInfo.activeArray ?: info?.activeArray, prevWideCrop)
+                    if (newWideCrop !== prevWideCrop && newWideCrop != prevWideCrop) {
                         wideStreamCrop = newWideCrop
                         onStreamCropsChanged?.invoke(newWideCrop, uwStreamCrop)
                     }
@@ -1086,11 +1116,13 @@ class CameraController(
                                     "dt(uw-w)=%.3fms".format(java.util.Locale.US, dtMs),
                             )
                         }
-                        newWideCrop = extractStreamCrop(pw, rig.wideInfo.activeArray ?: info?.activeArray)
-                        newUwCrop = extractStreamCrop(pu, rig.uwInfo.activeArray)
+                        newWideCrop = extractStreamCrop(pw, rig.wideInfo.activeArray ?: info?.activeArray, wideStreamCrop)
+                        newUwCrop = extractStreamCrop(pu, rig.uwInfo.activeArray, uwStreamCrop)
                     }
-                    if (newWideCrop == null) newWideCrop = extractStreamCrop(result, rig.wideInfo.activeArray ?: info?.activeArray)
-                    if (newWideCrop != wideStreamCrop || newUwCrop != uwStreamCrop) {
+                    if (newWideCrop == null) newWideCrop = extractStreamCrop(result, rig.wideInfo.activeArray ?: info?.activeArray, wideStreamCrop)
+                    if ((newWideCrop !== wideStreamCrop && newWideCrop != wideStreamCrop) ||
+                        (newUwCrop !== uwStreamCrop && newUwCrop != uwStreamCrop)
+                    ) {
                         wideStreamCrop = newWideCrop
                         uwStreamCrop = newUwCrop
                         Log.i(TAG, "Stereo stream crops updated: wide=$newWideCrop uw=$newUwCrop")
@@ -1155,12 +1187,15 @@ class CameraController(
         this.stereoUwYuvWanted = stereoRig != null && stereoUwYuv
         this.stereoDualJpegActive = false
         this.previewPhysicalRefused = false
+        this.previewStreaming = true
         this.highFpsRefused = false
         this.uwHighFpsRefused = false
         this.concurrentStereoActive = false
         this.loggedPhysicalStreams = false
         this.loggedWideOisTelemetry = false
         this.loggedUwOisTelemetry = false
+        this.lastWideOisCheckNs = 0L
+        this.lastUwOisCheckNs = 0L
         this.wideOisMode = -1
         this.wideOisDataMode = -1
         this.uwOisMode = -1
@@ -1701,6 +1736,18 @@ class CameraController(
         }
     }
 
+    /**
+     * Dynamically pauses or resumes Wide preview surface targeting in the running Camera2 session
+     * without closing or reconfiguring the capture session (zero VIO interruption).
+     */
+    fun setPreviewStreaming(enabled: Boolean) = handler.post {
+        if (previewStreaming == enabled) return@post
+        previewStreaming = enabled
+        Log.i(TAG, "Wide preview streaming -> ${if (enabled) "ON" else "OFF (laser-only dark canvas)"}")
+        ScanFlightLog.info("CAMERA", "Wide preview stream ${if (enabled) "RESUMED" else "SKIPPED for high-res laser scan"}")
+        session?.let { repeat(it) }
+    }
+
     /** New focus / exposure / fps settings on the running session. */
     fun applySettings(s: AppSettings) = handler.post {
         val oldFps = settings?.targetFps ?: 30
@@ -2003,7 +2050,7 @@ class CameraController(
         }
         val effectiveFps = (if (st.targetFps > 30 && highFpsRefused) minOf(st.targetFps, 30) else st.targetFps).coerceAtLeast(1)
         return reqBuilder.also { b ->
-            preview?.let { b.addTarget(it) }
+            if (previewStreaming) preview?.let { b.addTarget(it) }
             b.addTarget(r.surface)
             if (!concurrentStereoActive) {
                 uwReader?.let { b.addTarget(it.surface) }
@@ -2351,6 +2398,8 @@ class CameraController(
         latestUwExposureNs = 0L
         loggedWideOisTelemetry = false
         loggedUwOisTelemetry = false
+        lastWideOisCheckNs = 0L
+        lastUwOisCheckNs = 0L
         wideOisMode = -1
         wideOisDataMode = -1
         uwOisMode = -1

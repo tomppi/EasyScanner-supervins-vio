@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -129,7 +131,43 @@ class VkComputeHub {
   };
 
   bool isStereoAvailable();
+  bool isPyrLkAvailable();
   bool isLaserGateAvailable();
+
+  /// Refcounted lease to a GPU-resident packed uint8-in-uint32 pyramid slot inside
+  /// `VkComputeHub`'s DeviceLocal ring buffer. While any `GpuPyrPtr` holds this lease,
+  /// the underlying ring slot is pinned and cannot be overwritten by newer frames.
+  struct GpuPyrLease {
+    int32_t slot = -1;
+    uint64_t gen = 0u;
+    uint64_t ring_gen = 0u;
+    int width = 0;
+    int height = 0;
+    int num_levels = 0;
+    int lvl_w[5] = {};
+    int lvl_h[5] = {};
+    uint32_t stride_u32[5] = {};
+    uint32_t off_u32[5] = {};  // absolute word offset inside buf_gpu_pyr_ring
+    std::function<void()> release_fn;
+
+    GpuPyrLease() = default;
+    GpuPyrLease(const GpuPyrLease&) = delete;
+    GpuPyrLease& operator=(const GpuPyrLease&) = delete;
+    ~GpuPyrLease() {
+      if (release_fn) release_fn();
+    }
+  };
+  using GpuPyrPtr = std::shared_ptr<const GpuPyrLease>;
+
+  struct PyrLkPointSpec {
+    float prev_x = 0.0f;
+    float prev_y = 0.0f;
+    float init_x = 0.0f;
+    float init_y = 0.0f;
+    uint32_t max_level = 3u;
+    uint32_t max_iter = 20u;
+    bool use_init_flow = false;
+  };
 
   struct alignas(16) UwRayJob {
     float uMid = 0.0f;
@@ -280,28 +318,6 @@ class VkComputeHub {
       std::vector<float>& out_normals);
 
 #if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
-  /// Fused Vulkan 1.1 GPU stereo undistort+rectify + multi-level Gaussian pyramid for cam0 and cam1
-  /// in one batched command-buffer submission, outputting OpenCV PyrLK-ready padded pyramids with
-  /// precomputed CV_16SC2 Scharr derivatives (`[img0, deriv0, img1, deriv1, ...]`).
-  /// Non-blocking against active Pre-Scan/Offline BA GPU batches (returns false immediately if the
-  /// hub mutex is contended so live VIO falls back cleanly to CPU without stalling).
-  bool rectifyAndPyramidStereo(
-      const cv::Mat& raw0,
-      const cv::Mat& raw1,
-      const StereoRectConfig& cfg,
-      std::vector<cv::Mat>& out_pyr0,
-      std::vector<cv::Mat>& out_pyr1);
-
-  /// Single-camera Vulkan 1.1 GPU 3x3 ISO-adaptive edge-preserving bilateral filter + multi-level
-  /// Gaussian pyramid + padded NEON Scharr derivatives for cam0 temporal PyrLK.
-  /// Non-blocking against active Pre-Scan/Offline BA GPU batches (returns false if contended).
-  bool buildMonoPyramid(
-      const cv::Mat& raw,
-      int max_level,
-      int lk_win_size,
-      float bilat_sigma_r,
-      std::vector<cv::Mat>& out_pyr);
-
   /// Fused single-upload, single-submit Vulkan 1.1 GPU pyramid builder for BOTH cam0 temporal
   /// mono PyrLK (`out_mono_pyr`, notified immediately via `on_mono_ready` as soon as its row-striped
   /// NEON Scharr finishes) AND cam0/cam1 rectified stereo PyrLK (`out_stereo_pyr0`, `out_stereo_pyr1`).
@@ -322,6 +338,61 @@ class VkComputeHub {
       std::vector<cv::Mat>& out_stereo_pyr1,
       bool eager_cam0 = false,
       const std::atomic<bool>* cancel_flag = nullptr);
+
+  /// Zero-readback Vulkan 1.3 GPU pyramid builder writing directly into DeviceLocal ring slots
+  /// (`GpuPyrPtr`) for on-GPU `calcOpticalFlowPyrLK*`. Eliminates GPU->CPU pyramid readback and
+  /// CPU NEON border/Scharr unpacking completely.
+  bool buildVioPyramidsGpu(
+      const cv::Mat& raw0,
+      const cv::Mat& raw1,
+      bool want_mono,
+      int mono_max_level,
+      float mono_bilat_sigma_r,
+      bool want_stereo,
+      const StereoRectConfig& stereo_cfg,
+      GpuPyrPtr& out_mono_pyr,
+      const std::function<void(GpuPyrPtr)>& on_mono_ready,
+      GpuPyrPtr& out_stereo_pyr0,
+      GpuPyrPtr& out_stereo_pyr1,
+      bool eager_cam0 = false,
+      const std::atomic<bool>* cancel_flag = nullptr);
+
+  /// Runs OpenCV-parity Pyramidal Lucas-Kanade optical flow directly on GPU-resident `GpuPyrPtr`
+  /// slots using a dedicated command buffer/fence (`lk_mtx`) decoupled from `buildVioPyramidsGpu`
+  /// and laser compute lanes.
+  bool calcOpticalFlowPyrLK(
+      const GpuPyrPtr& pyr0,
+      const GpuPyrPtr& pyr1,
+      const std::vector<cv::Point2f>& prev_pts,
+      std::vector<cv::Point2f>& next_pts,
+      std::vector<uint8_t>& status,
+      std::vector<float>& err,
+      int win_size,
+      int max_level,
+      int max_iter,
+      float eps,
+      bool use_init_flow,
+      float min_eig_threshold = 1e-4f);
+
+  /// Mixed per-point `max_level` / `max_iter` / `use_init_flow` GPU PyrLK batch (e.g. runs both
+  /// 3D-seeded and unseeded stereo points in ONE single Vulkan dispatch).
+  bool calcOpticalFlowPyrLKBatch(
+      const GpuPyrPtr& pyr0,
+      const GpuPyrPtr& pyr1,
+      const std::vector<PyrLkPointSpec>& specs,
+      std::vector<cv::Point2f>& out_next_pts,
+      std::vector<uint8_t>& out_status,
+      std::vector<float>& out_err,
+      int win_size,
+      float eps,
+      float min_eig_threshold = 1e-4f);
+
+  /// One-shot diagnostic helper: copies a GPU pyramid slot back to an OpenCV CPU pyramid for
+  /// direct A/B parity verification against `cv::calcOpticalFlowPyrLK`. Never called on hot paths.
+  bool readbackGpuPyrForDebug(
+      const GpuPyrPtr& pyr,
+      int win_size,
+      std::vector<cv::Mat>& out_cpu_pyr);
 #endif
 
   VkComputeHub(const VkComputeHub&) = delete;
@@ -349,6 +420,7 @@ inline VkComputeHub& VkComputeHub::instance() {
 
 inline bool VkComputeHub::isAvailable() { return false; }
 inline bool VkComputeHub::isStereoAvailable() { return false; }
+inline bool VkComputeHub::isPyrLkAvailable() { return false; }
 inline bool VkComputeHub::isLaserGateAvailable() { return false; }
 
 inline bool VkComputeHub::runUwPlaneGatePhase1(

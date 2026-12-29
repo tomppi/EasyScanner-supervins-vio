@@ -363,6 +363,7 @@ class FullRigCalibController(
                         preferredPairKey = st.stereoRigPair.takeIf { it.isNotBlank() },
                         filesDir = context.filesDir,
                         userBaselineOverrideMm = st.stereoBaselineOverrideMm,
+                        uwMaxLongSide = st.uwMaxLongSide,
                     )
                     if (rig != null) {
                         if (resolvedWideId == null) resolvedWideId = rig.logicalCameraId

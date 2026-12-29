@@ -128,6 +128,10 @@ class PcOffloadClientTest {
             // Output meshes/clouds from a prior run must be excluded on re-upload.
             File(dir, "laser-mesh.ply").writeText("ply\n")
             File(dir, "object-only.ply").writeText("ply\n")
+            File(dir, "object-clean.ply").writeText("ply\n")
+            File(dir, "object-cloud-tuned.ply").writeText("ply\n")
+            File(dir, "object-tuned.stl").writeText("solid\n")
+            File(dir, "pc_reconstruction_report.json").writeText("{}")
             File(dir, "object-mesh.ply").writeText("ply\n")
 
             assertTrue(PcOffloadClient.shouldSkipLaserImgJpegs(dir))
@@ -192,6 +196,7 @@ class PcOffloadClientTest {
                 {"name": "laser-mesh.ply", "kind": "mesh_ply", "size_bytes": 9450120},
                 {"name": "object-only.ply", "kind": "object_ply", "size_bytes": 2150400},
                 {"name": "object-mesh.ply", "kind": "object_mesh_ply", "size_bytes": 1450200},
+                {"name": "object-clean.ply", "kind": "object_clean_ply", "size_bytes": 520000},
                 {"name": "pc_reconstruction_report.json", "kind": "report", "size_bytes": 2048},
                 {"name": "debug_internal.bin", "kind": "debug", "size_bytes": 4096}
               ],
@@ -199,34 +204,42 @@ class PcOffloadClientTest {
             }
         """.trimIndent()
         val st = PcOffloadClient.parseJobStatus(raw)
-        assertEquals(6, st.artifacts.size)
+        assertEquals(7, st.artifacts.size)
         val selected = PcOffloadClient.selectDownloadArtifacts(st.artifacts)
         assertEquals(
-            listOf("laser-only.ply", "laser-mesh.ply", "object-only.ply", "object-mesh.ply", "pc_reconstruction_report.json"),
+            listOf("laser-only.ply", "laser-mesh.ply", "object-only.ply", "object-mesh.ply", "object-clean.ply", "pc_reconstruction_report.json"),
             selected.map { it.name },
         )
         assertEquals("mesh_ply", selected[1].kind)
         assertEquals("object_ply", selected[2].kind)
         assertEquals("object_mesh_ply", selected[3].kind)
+        assertEquals("object_clean_ply", selected[4].kind)
     }
 
     @Test
     fun remeshParamsSerializesAntiKnotOnAndOffCleanly() {
-        val on = PcOffloadClient.RemeshParams(antiKnot = true, mlsPasses = 2, minVoxelHits = 2, voxelFuseMm = 0.55f).toJson()
+        val on = PcOffloadClient.RemeshParams(antiKnot = true, mlsPasses = 3, minVoxelHits = 2, voxelFuseMm = 0.55f, sorSigma = 1.5f).toJson()
         assertTrue(on.getBoolean("anti_knot"))
-        assertEquals(2, on.getInt("mls_passes"))
-        assertEquals(2.5, on.getDouble("mls_radius_mm"), 1e-6)
+        assertEquals(3, on.getInt("mls_passes"))
+        assertEquals(2.2, on.getDouble("mls_radius_mm"), 1e-5)
         assertEquals(1.5, on.getDouble("sor_sigma"), 1e-6)
         assertEquals(2, on.getInt("min_voxel_hits"))
-        assertTrue(on.getBoolean("albedo_step_filter"))
-        assertTrue(on.getBoolean("sss_wall_only"))
+        assertFalse(on.getBoolean("albedo_step_filter"))
+        assertFalse(on.getBoolean("sss_wall_only"))
+        assertTrue(on.getBoolean("quad_mls"))
 
-        val allPts = PcOffloadClient.RemeshParams(antiKnot = true, mlsPasses = 2, mlsRadiusMm = 1.6f, minVoxelHits = 1, voxelFuseMm = 0.0f, albedoStepFilter = false).toJson()
+        val allPts = PcOffloadClient.RemeshParams().toJson()
         assertTrue(allPts.getBoolean("anti_knot"))
+        assertEquals(2, allPts.getInt("mls_passes"))
         assertEquals(0.0, allPts.getDouble("voxel_fuse_mm"), 1e-6)
         assertEquals(0.0, allPts.getDouble("sor_sigma"), 1e-6)
-        assertEquals(1.6, allPts.getDouble("mls_radius_mm"), 1e-6)
+        assertEquals(2.2, allPts.getDouble("mls_radius_mm"), 1e-5)
+        assertEquals(1.6, allPts.getDouble("quad_flat_snr"), 1e-5)
+        assertEquals(0.0, allPts.getDouble("floater_cull_mm"), 1e-6)
+        assertEquals(1, allPts.getInt("preview_stride"))
         assertFalse(allPts.getBoolean("albedo_step_filter"))
+        assertFalse(allPts.getBoolean("sss_wall_only"))
+        assertTrue(allPts.getBoolean("quad_mls"))
 
         val off = PcOffloadClient.RemeshParams(antiKnot = false, mlsPasses = 2, minVoxelHits = 1, voxelFuseMm = 0.35f).toJson()
         assertFalse(off.getBoolean("anti_knot"))
@@ -234,5 +247,31 @@ class PcOffloadClientTest {
         assertEquals(0.0, off.getDouble("sor_sigma"), 1e-6)
         assertFalse(off.getBoolean("albedo_step_filter"))
         assertEquals(1, off.getInt("min_voxel_hits"))
+    }
+
+    @Test
+    fun parseBinaryPlyToPointCloudParsesMmCloudWithRgb() {
+        val header = (
+            "ply\n" +
+                "format binary_little_endian 1.0\n" +
+                "comment EasyScanner Live Cloud Studio tuned point cloud (mm)\n" +
+                "element vertex 2\n" +
+                "property float x\nproperty float y\nproperty float z\n" +
+                "property uchar red\nproperty uchar green\nproperty uchar blue\n" +
+                "end_header\n"
+            ).toByteArray(StandardCharsets.US_ASCII)
+        val body = java.nio.ByteBuffer.allocate(30).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        body.putFloat(10f).putFloat(20f).putFloat(30f).put(255.toByte()).put(128.toByte()).put(0.toByte())
+        body.putFloat(50f).putFloat(60f).putFloat(70f).put(10.toByte()).put(20.toByte()).put(30.toByte())
+        val bytes = header + body.array()
+        val cloud = PlyMeshLoader.parseBinaryPlyToPointCloud(bytes)
+        assertTrue(cloud != null)
+        assertEquals(2, cloud!!.pointCount)
+        assertEquals(0.010f, cloud.positions[0], 1e-5f)
+        assertEquals(0.070f, cloud.positions[5], 1e-5f)
+        assertEquals(0.010f, cloud.boundsMin[0], 1e-5f)
+        assertEquals(0.070f, cloud.boundsMax[2], 1e-5f)
+        assertEquals(255, cloud.colors[0].toInt() and 0xFF)
+        assertEquals(30, cloud.colors[5].toInt() and 0xFF)
     }
 }

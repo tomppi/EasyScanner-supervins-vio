@@ -326,83 +326,6 @@ inline void compensateSyncTransformSe3(
   out16[12] = 0.0; out16[13] = 0.0; out16[14] = 0.0; out16[15] = 1.0;
 }
 
-struct FastLaserSample {
-  int score;
-  int chroma;
-  int yv;
-};
-
-// Bit-for-bit identical to StereoLaserTriangulator.sampleUwPlaneLaser.
-inline FastLaserSample sampleUwPlaneLaserFast(const UwFrameView &uw, int xi, int yi, int mode) {
-  if (xi < 0 || xi >= uw.w || yi < 0 || yi >= uw.h) return {0, 0, 0};
-  const int yIdx = yi * uw.yStride + xi;
-  if (yIdx < 0 || yIdx >= uw.yLen) return {0, 0, 0};
-  const int uvIdx = (yi >> 1) * uw.uvStride + (xi >> 1) * uw.uvPixStride;
-  if (uvIdx < 0 || uvIdx >= uw.uLen || uvIdx >= uw.vLen) return {0, 0, 0};
-
-  const int yv = uw.y[yIdx];
-  const int cb = static_cast<int>(uw.u[uvIdx]) - 128;
-  const int cr = static_cast<int>(uw.v[uvIdx]) - 128;
-  int r = yv + ((359 * cr + 128) >> 8);
-  int g = yv - ((88 * cb + 183 * cr + 128) >> 8);
-  int b = yv + ((454 * cb + 128) >> 8);
-  if (r < 0) r = 0;
-  if (g < 0) g = 0;
-  if (b < 0) b = 0;
-
-  const int mx = (r >= g) ? ((r >= b) ? r : b) : ((g >= b) ? g : b);
-  const int mn = (r <= g) ? ((r <= b) ? r : b) : ((g <= b) ? g : b);
-  const int c = mx - mn;
-  const int sat = (mx <= 165) ? 44 : ((mx >= 240) ? 22 : (44 - (22 * (mx - 165)) / 75));
-
-  int chromaScore = 0;
-  if (c > 0 && 510 * c >= (2 * sat - 1) * mx) {
-    const bool greenOk = (g == mx) || (b == mx && (
-        (g >= 200 && b >= 230 && g > r + 40 && 60 * (r - g) < -42 * c) ||
-        60 * (r - g) < -48 * c));
-    const bool redOk = (r == mx) && (
-        (g >= b && 60 * (g - b) < 18 * c) ||
-        (g < b && (r >= 165 || 10 * (r - b) >= 3 * c)));
-    if (mode == MODE_GREEN) {
-      if (greenOk) chromaScore = c;
-    } else if (mode == MODE_AUTO) {
-      if (greenOk || redOk) chromaScore = c;
-    } else {
-      if (redOk) chromaScore = c;
-    }
-  }
-
-  int whiteCoreBoost = 0;
-  if (yv >= 215) {
-    int bias = 0;
-    bool satCore = false;
-    if (mode == MODE_GREEN) {
-      const int rb = r > b ? r : b;
-      bias = g > rb ? (g - rb) : 0;
-      satCore = (yv >= 236 && g >= 235 && g + 4 >= r && g + 4 >= b);
-    } else if (mode == MODE_AUTO) {
-      const int gb = g > b ? g : b;
-      const int rb = r > b ? r : b;
-      const int b1 = r > gb ? (r - gb) : 0;
-      const int b2 = g > rb ? (g - rb) : 0;
-      bias = b1 > b2 ? b1 : b2;
-      satCore = (yv >= 236 && ((r >= 235 && r + 4 >= g && r + 4 >= b) ||
-                               (g >= 235 && g + 4 >= r && g + 4 >= b)));
-    } else {
-      const int gb = g > b ? g : b;
-      bias = r > gb ? (r - gb) : 0;
-      satCore = (yv >= 236 && r >= 235 && r + 4 >= g && r + 4 >= b);
-    }
-    if (satCore) {
-      whiteCoreBoost = 215 + (yv - 215);
-    } else if (bias >= 8) {
-      whiteCoreBoost = std::max(0, yv - 160);
-    }
-  }
-  const int sc = chromaScore > whiteCoreBoost ? chromaScore : whiteCoreBoost;
-  return {sc > 255 ? 255 : sc, chromaScore > 255 ? 255 : chromaScore, yv};
-}
-
 // Matches DiodeRayReflectionFilter.sampleWideRgb on direct YUV_420_888 ByteBuffers.
 inline uint32_t sampleWideRgbDirect(const WideYuvDirectView &p, int xi, int yi) {
   if (!p.valid || p.w <= 0 || p.h <= 0) return 0u;
@@ -2430,15 +2353,16 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   const double minTanLen = 2.0 * wideScale;
   const double maxTanLen = 40.0 * wideScale;
 
-  // Precompute per-ray projection & exact UW horizontal row band [minUwRow..maxUwRow]
-  // so we copy only the active UW band (~0.6 MB) and never undistort/project twice.
-  thread_local std::vector<double> rayDxW, rayDyW, rayZM, rayUMid, rayVMid;
+  // Precompute per-ray projection, epipolar tangent (tx, ty), & exact UW horizontal row band
+  // [minUwRow..maxUwRow] in ONE pass so we never repeat rolling-shutter SE(3) transforms or
+  // undistort/project twice.
+  thread_local std::vector<double> rayZM, rayUMid, rayVMid, rayTx, rayTy;
   thread_local std::vector<uint8_t> rayState; // 0 = inFov invalid ray, 1 = outOfFov, 2 = inFov valid
-  rayDxW.resize(static_cast<size_t>(rawCount));
-  rayDyW.resize(static_cast<size_t>(rawCount));
   rayZM.resize(static_cast<size_t>(rawCount));
   rayUMid.resize(static_cast<size_t>(rawCount));
   rayVMid.resize(static_cast<size_t>(rawCount));
+  rayTx.resize(static_cast<size_t>(rawCount));
+  rayTy.resize(static_cast<size_t>(rawCount));
   rayState.assign(static_cast<size_t>(rawCount), 0u);
 
   const int rowPad = searchHalf + sh2 + 12;
@@ -2475,12 +2399,14 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       outOfFovCount++;
       continue;
     }
+    const double *tUse = tUwWEff;
     if (hasDiffRs) {
       const double vUw0 = std::clamp(vMid, 0.0, static_cast<double>(uwH - 1));
       const double dtRow = (vUw0 / static_cast<double>(uwH) - 0.5) * uwSkewSec -
                            (vW / static_cast<double>(wideCam.h) - 0.5) * wideSkewSec;
       if (std::fabs(dtRow) > 1e-5) {
         compensateSyncTransformSe3(tUwWEff, dtRow, omegaW, velW, true, tRowScratch);
+        tUse = tRowScratch;
         if (!projectWideRayPointToUw(dxW, dyW, zM, tRowScratch, uwCam, uMid, vMid)) {
           rayState[i] = 1u;
           outOfFovCount++;
@@ -2495,12 +2421,27 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       continue;
     }
 
+    const double zNear = std::max(0.05, zM - 0.020);
+    const double zFar = zM + 0.020;
+    double nearU = 0.0, nearV = 0.0, farU = 0.0, farV = 0.0;
+    double tx = 1.0, ty = 0.0;
+    if (projectWideRayPointToUw(dxW, dyW, zNear, tUse, uwCam, nearU, nearV) &&
+        projectWideRayPointToUw(dxW, dyW, zFar, tUse, uwCam, farU, farV)) {
+      const double du = farU - nearU;
+      const double dv = farV - nearV;
+      const double segLen = std::sqrt(du * du + dv * dv);
+      if (std::isfinite(segLen) && segLen > 1e-4) {
+        tx = du / segLen;
+        ty = dv / segLen;
+      }
+    }
+
     rayState[i] = 2u;
-    rayDxW[i] = dxW;
-    rayDyW[i] = dyW;
     rayZM[i] = zM;
     rayUMid[i] = uMid;
     rayVMid[i] = vMid;
+    rayTx[i] = tx;
+    rayTy[i] = ty;
     inFovCount++;
 
     const int rLo = std::max(0, static_cast<int>(std::floor(vMid)) - rowPad);
@@ -2566,40 +2507,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       gpuJobs[i] = {};
       continue;
     }
-    const double dxW = rayDxW[i];
-    const double dyW = rayDyW[i];
-    const double zM = rayZM[i];
     const double uMid = rayUMid[i];
     const double vMid = rayVMid[i];
-
-    const double *tUse = tUwWEff;
-    if (hasDiffRs) {
-      const double vW = static_cast<double>(data[rawOffset + i * 2 + 1]);
-      double u0 = 0.0, v0 = 0.0;
-      projectWideRayPointToUw(dxW, dyW, zM, tUwWEff, uwCam, u0, v0);
-      const double vUw0 = std::clamp(v0, 0.0, static_cast<double>(uwH - 1));
-      const double dtRow = (vUw0 / static_cast<double>(uwH) - 0.5) * uwSkewSec -
-                           (vW / static_cast<double>(wideCam.h) - 0.5) * wideSkewSec;
-      if (std::fabs(dtRow) > 1e-5) {
-        compensateSyncTransformSe3(tUwWEff, dtRow, omegaW, velW, true, tRowScratch);
-        tUse = tRowScratch;
-      }
-    }
-
-    const double zNear = std::max(0.05, zM - 0.020);
-    const double zFar = zM + 0.020;
-    double nearU = 0.0, nearV = 0.0, farU = 0.0, farV = 0.0;
-    double tx = 1.0, ty = 0.0;
-    if (projectWideRayPointToUw(dxW, dyW, zNear, tUse, uwCam, nearU, nearV) &&
-        projectWideRayPointToUw(dxW, dyW, zFar, tUse, uwCam, farU, farV)) {
-      const double du = farU - nearU;
-      const double dv = farV - nearV;
-      const double segLen = std::sqrt(du * du + dv * dv);
-      if (std::isfinite(segLen) && segLen > 1e-4) {
-        tx = du / segLen;
-        ty = dv / segLen;
-      }
-    }
+    const double tx = rayTx[i];
+    const double ty = rayTy[i];
 
     // Segment-bounded Wide tangent walk: stop at Wide gaps (> 16 * wideScale) so endpoint
     // tangents never smear across disjoint segments.

@@ -357,11 +357,10 @@ internal fun VioRunner.cameraPoseAndTwistAtFrame(
     if (!ok) return null
     if (poseLogCount++ % 60 == 0) {
         android.util.Log.i(TAG, "pose log p=(%.3f,%.3f,%.3f) q=(%.3f,%.3f,%.3f,%.3f) traj=%d".format(
-            p[0], p[1], p[2], q[0], q[1], q[2], q[3], trajectory.size))
+            p[0], p[1], p[2], q[0], q[1], q[2], q[3], trajectorySize()))
     }
     odometer.addPoint(p[0], p[1], p[2], timestampSec)
-    if (trajectory.size > 4000) trajectory.removeAt(0)
-    trajectory.add(floatArrayOf(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()))
+    appendTrajectoryPoint(p[0].toFloat(), p[1].toFloat(), p[2].toFloat())
     return worldToCameraPose16(p, q)
 }
 

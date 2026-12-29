@@ -808,13 +808,23 @@ object LaserStripeFilter {
         }
         val w = planes.width
         val h = planes.height
+        val uwFactor = computeUwQualityFactor(uwGate)
+        if (hasNativeRidgeFilter && planes.y.isDirect && planes.u.isDirect && planes.v.isDirect) {
+            val ok = NativeLib.nativeComputeLaserQualityQ8(
+                planes.y, planes.u, planes.v,
+                planes.y.limit(), planes.u.limit(), planes.v.limit(),
+                w, h, planes.yStride, planes.uvStride, planes.uvPixelStride,
+                coords, offset, count,
+                mode, uwFactor, dst,
+            )
+            if (ok) return dst
+        }
         val wMax = w - 1
         val hMax = h - 1
         val scale = (max(w, h) / 960f).coerceAtLeast(0.6f)
         val midDist = max(2, (2.5f * scale).roundToInt())
         val shDist = max(4, (6.5f * scale).roundToInt())
         val maxSegGap2 = (16f * scale) * (16f * scale)
-        val uwFactor = computeUwQualityFactor(uwGate)
 
         var minX = Float.POSITIVE_INFINITY
         var maxX = Float.NEGATIVE_INFINITY

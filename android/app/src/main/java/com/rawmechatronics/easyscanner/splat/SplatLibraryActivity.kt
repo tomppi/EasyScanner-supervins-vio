@@ -56,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -147,6 +148,8 @@ class SplatLibraryActivity : ComponentActivity() {
     private var meshNormalSmoothPasses by mutableIntStateOf(1)
     private var meshCleanFloaters by mutableStateOf(true)
     private var cleaningSessionId by mutableStateOf<String?>(null)
+    private var pcOffloadSessionId by mutableStateOf<String?>(null)
+    private var pcOffloadCancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null
     private var meshing by mutableStateOf(false)
     private var meshProgress by mutableFloatStateOf(0f)
     private var meshStep by mutableStateOf("")
@@ -414,6 +417,59 @@ class SplatLibraryActivity : ComponentActivity() {
             }.onFailure { err ->
                 statusBanner = "PC action failed: ${err.message}"
                 Toast.makeText(this@SplatLibraryActivity, err.message ?: "Action failed", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun reprocessSessionOnPc(sessionId: String, sessionDir: File) {
+        if (pcOffloadSessionId != null) {
+            Toast.makeText(this, "PC offload already running for $pcOffloadSessionId", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val st = com.rawmechatronics.easyscanner.AppSettings.load(this)
+        val detectedMode = runCatching {
+            val jf = File(sessionDir, com.rawmechatronics.easyscanner.PcOffloadClient.JOB_META_FILE)
+            if (jf.isFile) org.json.JSONObject(jf.readText()).optString("mode", "").ifBlank { "laser_only" }
+            else if (File(sessionDir, "splat_session.json").isFile) "fusion"
+            else "laser_only"
+        }.getOrDefault("laser_only")
+        val cancel = java.util.concurrent.atomic.AtomicBoolean(false)
+        pcOffloadCancelFlag = cancel
+        pcOffloadSessionId = sessionId
+        statusBanner = "$sessionId: Starting PC reprocess ($detectedMode)…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    com.rawmechatronics.easyscanner.PcOffloadClient.uploadAndProcessSession(
+                        ctx = applicationContext,
+                        sessionDir = sessionDir,
+                        mode = detectedMode,
+                        rawBaseUrl = st.pcWorkerUrl,
+                        wolUrl = st.pcWorkerWolUrl,
+                        wolMac = st.pcWorkerWolMac,
+                        cancelFlag = cancel,
+                        onProgress = { pct, stageText ->
+                            runOnUiThread {
+                                if (pcOffloadSessionId == sessionId) {
+                                    statusBanner = "$sessionId ($pct%): $stageText"
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+            pcOffloadSessionId = null
+            pcOffloadCancelFlag = null
+            res.onSuccess { out ->
+                val msg = "$sessionId reprocessed on ${out.gpuDevice} (${String.format(Locale.US, "%.0f", out.elapsedSec)}s)"
+                statusBanner = msg
+                Toast.makeText(this@SplatLibraryActivity, msg, Toast.LENGTH_LONG).show()
+                reload()
+                reloadPcStorage()
+            }.onFailure { err ->
+                val msg = "PC reprocess failed: ${err.message}"
+                statusBanner = msg
+                Toast.makeText(this@SplatLibraryActivity, msg, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -926,6 +982,13 @@ class SplatLibraryActivity : ComponentActivity() {
     @Composable
     private fun PcStorageTabContent(modifier: Modifier = Modifier) {
         val st = pcStorage
+        val hasActivePcJobs = st?.jobs?.any { it.state in setOf("queued", "running") } == true
+        LaunchedEffect(activeTab, hasActivePcJobs) {
+            while (activeTab == Tab.PC && hasActivePcJobs) {
+                kotlinx.coroutines.delay(3000L)
+                reloadPcStorage()
+            }
+        }
         if (pcStorageLoading && st == null) {
             Box(modifier = modifier, contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1104,9 +1167,15 @@ class SplatLibraryActivity : ComponentActivity() {
                             fontSize = 11.5.sp,
                         )
                         Text(
-                            text = listOf(job.mode, job.state, timeText).filter { it.isNotBlank() }.joinToString(" · "),
-                            color = ComposeColor(0xFF64748B),
+                            text = if (active) {
+                                "${job.state.uppercase(Locale.US)} ${job.progressPct}% · ${job.detail.ifBlank { "Working on PC GPU…" }}"
+                            } else {
+                                listOf(job.mode, job.state, timeText).filter { it.isNotBlank() }.joinToString(" · ")
+                            },
+                            color = if (active) ComposeColor(0xFF38BDF8) else ComposeColor(0xFF64748B),
                             fontSize = 11.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1127,8 +1196,35 @@ class SplatLibraryActivity : ComponentActivity() {
                                 .weight(1f)
                                 .height(36.dp),
                         ) {
-                            Text("🎛 Live Mesh", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text("🎛 Live Studio", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         }
+                    }
+                    if (!active && (job.canReprocess || localSessionDir != null)) {
+                        InlineActionTile(
+                            label = if (isBusy || pcOffloadSessionId == job.sessionId) "…" else "↻ Reprocess",
+                            enabled = pcBusyId == null && pcOffloadSessionId == null,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                if (job.canReprocess) {
+                                    pcConfirmDialog = Triple(
+                                        "Reprocess on PC GPU?",
+                                        "Re-run full reconstruction on ${job.sessionId} using the latest PC pipeline (in-place, no re-upload needed)?",
+                                    ) {
+                                        runPcStorageAction(job.jobId, "Queuing reprocess for ${job.sessionId}") { base ->
+                                            val q = com.rawmechatronics.easyscanner.PcOffloadClient.reprocessPcJob(base, job.jobId)
+                                            "Reprocessing ${q.sessionId} on PC GPU…"
+                                        }
+                                    }
+                                } else if (localSessionDir != null) {
+                                    pcConfirmDialog = Triple(
+                                        "Re-upload & Reprocess?",
+                                        "This older PC job predates raw pose backup. Re-upload untouched raw capture for ${job.sessionId} from your phone and run the latest PC pipeline?",
+                                    ) {
+                                        reprocessSessionOnPc(job.sessionId, localSessionDir)
+                                    }
+                                }
+                            },
+                        )
                     }
                     if (!active && job.inputBytes > 1024L * 1024L) {
                         InlineActionTile(
@@ -1357,7 +1453,7 @@ class SplatLibraryActivity : ComponentActivity() {
                         val actions = ArrayList<Triple<String, Boolean, () -> Unit>>()
                         val pcSess = resolvePcSessionForEntry(entry)
                         if (pcSess != null && !isSplat) {
-                            actions += Triple("🎛 Live Mesh (PC)", false) {
+                            actions += Triple("🎛 Live Studio (PC)", false) {
                                 drawerOpen = false
                                 openPcMeshStudio(pcSess.first, pcSess.second)
                             }
@@ -1603,10 +1699,25 @@ class SplatLibraryActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         val actions = ArrayList<Triple<String, Boolean, () -> Unit>>()
-                        if (session.hasLaserSweeps || File(session.dir, com.rawmechatronics.easyscanner.PcOffloadClient.JOB_STATE_FILE).isFile) {
-                            actions += Triple("🎛 Live Mesh (PC)", false) {
+                        val hasJobRef = File(session.dir, com.rawmechatronics.easyscanner.PcOffloadClient.JOB_STATE_FILE).isFile
+                        if (session.hasLaserSweeps || hasJobRef) {
+                            actions += Triple("🎛 Live Studio (PC)", false) {
                                 drawerOpen = false
                                 openPcMeshStudio(session.id, session.dir)
+                            }
+                        }
+                        if (session.hasLaserSweeps) {
+                            val isReprocThis = pcOffloadSessionId == session.id
+                            actions += Triple(
+                                when {
+                                    isReprocThis -> "Reprocessing…"
+                                    hasJobRef -> "↻ Reprocess on PC"
+                                    else -> "⚡ Process on PC"
+                                },
+                                false,
+                            ) {
+                                drawerOpen = false
+                                if (pcOffloadSessionId == null) reprocessSessionOnPc(session.id, session.dir)
                             }
                         }
                         if (session.isRawCapture && session.hasLaserSweeps) {

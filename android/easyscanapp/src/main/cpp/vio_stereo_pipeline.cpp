@@ -48,10 +48,10 @@ void stereoWorkerLoop(VioState *st) {
     const int lk_levels = std::clamp(st->stereo_lk_levels.load(std::memory_order_relaxed), 1, 4);
     int built_lk_levels = lk_levels;
 
-    std::vector<cv::Mat> c0pyr;
-    std::vector<cv::Mat> pyr0, pyr1;
+    supervins::VioPyr c0pyr;
+    supervins::VioPyr pyr0, pyr1;
     bool mono_published = false;
-    auto publishMono = [&](std::vector<cv::Mat> &ready_mono) {
+    auto publishMono = [&](supervins::VioPyr &ready_mono) {
       if (mono_published) return;
       mono_published = true;
       {
@@ -141,22 +141,6 @@ void stereoWorkerLoop(VioState *st) {
           vk_cfg.cam1.p1 = static_cast<float>(st->cfg.cam1_p1);
           vk_cfg.cam1.p2 = static_cast<float>(st->cfg.cam1_p2);
           const Eigen::Matrix3d R_c1_r1 = st->R_r1_c1.transpose();
-      const Eigen::Vector3d e_r0_disp = st->rect_horizontal
-          ? Eigen::Vector3d(1.0, 0.0, 0.0)
-          : Eigen::Vector3d(0.0, 1.0, 0.0);
-      const Eigen::Vector3d d_c0_disp = st->R_r0_c0.transpose() * e_r0_disp;
-      // Exact thread-safe 2D SO(2) in-plane rotation from cam0 -> cam1 using rectified stereo pair (R_r1_r0 = I).
-      const Eigen::Matrix3d R_c1_c0_rect = R_c1_r1 * st->R_r0_c0;
-      Eigen::Matrix2d R_c1_c0_2d = Eigen::Matrix2d::Identity();
-      {
-        const double rc = R_c1_c0_rect(0, 0) + R_c1_c0_rect(1, 1);
-        const double rs = R_c1_c0_rect(1, 0) - R_c1_c0_rect(0, 1);
-        const double rn = std::hypot(rc, rs);
-        if (rn > 1e-6 && std::isfinite(rn)) {
-          R_c1_c0_2d(0, 0) = rc / rn;  R_c1_c0_2d(0, 1) = -rs / rn;
-          R_c1_c0_2d(1, 0) = rs / rn;  R_c1_c0_2d(1, 1) = rc / rn;
-        }
-      }
           for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) {
               vk_cfg.cam1.R_c_from_r[r * 3 + c] = static_cast<float>(R_c1_r1(r, c));
@@ -169,12 +153,32 @@ void stereoWorkerLoop(VioState *st) {
         }
       }
 
-      gpu_ok = supervins::VkComputeHub::instance().buildVioPyramids(
-          g0, g1,
-          want_mono, /*mono_max_level=*/3, c0Win, cam0_bilat_sr,
-          want_stereo, vk_cfg,
-          c0pyr, publishMono, pyr0, pyr1,
-          eager_cam0, &st->stereo_cancel);
+      auto &vk_hub = supervins::VkComputeHub::instance();
+      if (vk_hub.isPyrLkAvailable()) {
+        auto publishMonoGpu = [&](supervins::VkComputeHub::GpuPyrPtr ready_gpu) {
+          supervins::VioPyr mp;
+          mp.gpu = std::move(ready_gpu);
+          publishMono(mp);
+        };
+        gpu_ok = vk_hub.buildVioPyramidsGpu(
+            g0, g1,
+            want_mono, /*mono_max_level=*/3, cam0_bilat_sr,
+            want_stereo, vk_cfg,
+            c0pyr.gpu, publishMonoGpu, pyr0.gpu, pyr1.gpu,
+            eager_cam0, &st->stereo_cancel);
+      } else {
+        auto publishMonoCpu = [&](std::vector<cv::Mat> &ready_cpu) {
+          supervins::VioPyr mp;
+          mp.cpu = std::move(ready_cpu);
+          publishMono(mp);
+        };
+        gpu_ok = vk_hub.buildVioPyramids(
+            g0, g1,
+            want_mono, /*mono_max_level=*/3, c0Win, cam0_bilat_sr,
+            want_stereo, vk_cfg,
+            c0pyr.cpu, publishMonoCpu, pyr0.cpu, pyr1.cpu,
+            eager_cam0, &st->stereo_cancel);
+      }
       if (gpu_ok && want_stereo) {
         st->stereo_gpu_frames.fetch_add(1, std::memory_order_relaxed);
       }
@@ -267,8 +271,8 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
 
   if (st->stereo_active && st->stereo_rect_ready && haveGray1) {
     if (run_stereo) {
-      std::vector<cv::Mat> &pyr0 = sjob.pyr0;
-      std::vector<cv::Mat> &pyr1 = sjob.pyr1;
+      supervins::VioPyr &pyr0 = sjob.pyr0;
+      supervins::VioPyr &pyr1 = sjob.pyr1;
       const int pyr_levels = sjob.pyr_levels;
 
       const Eigen::Vector3d omega_cam1 = R_IC1_now.transpose() * omega_imu;
@@ -512,61 +516,170 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
       }
 
       if (!pts_r0.empty() && !pyr0.empty() && !pyr1.empty()) {
-        const int avail_lvl = std::max(0, static_cast<int>(std::min(pyr0.size(), pyr1.size())) / 2 - 1);
+        const int avail_lvl = pyr0.gpu && pyr1.gpu
+            ? std::min(pyr0.maxLevel(), pyr1.maxLevel())
+            : std::max(0, static_cast<int>(std::min(pyr0.cpu.size(), pyr1.cpu.size())) / 2 - 1);
         const int lk_lvl = std::clamp(std::min(pyr_levels, avail_lvl), 0, 4);
         // 3D-triangulated landmarks are already projected into Cam1 within ~1-3 px, so 2 levels
-        // (level 1 = 960x720 -> level 0 = 1920x1440, +-42 px basin at 1440p) skips redundant 480p LK
-        // while unseeded new features keep full multi-level `lk_lvl`.
+        // (level 1 -> level 0) skips redundant coarse LK while unseeded new features keep full `lk_lvl`.
         const int seeded_lk_lvl = std::min(lk_lvl, 1);
         std::vector<uchar> st_fwd, st_bwd;
         std::vector<float> err_fwd, err_bwd;
         const auto term_full = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
         const auto term_seeded = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 12, 0.02);
-        size_t n_seeded_fwd = 0;
-        for (uint8_t sflag : cand_seeded3d) n_seeded_fwd += sflag;
-        if (seeded_lk_lvl >= lk_lvl || n_seeded_fwd == 0u) {
-          supervins::parallelCalcOpticalFlowPyrLKStereo(
-              pyr0, pyr1, pts_r0, pts_r1, st_fwd, err_fwd,
-              stereo_lk_win_sz, lk_lvl, term_full,
-              cv::OPTFLOW_USE_INITIAL_FLOW);
-        } else if (n_seeded_fwd == pts_r0.size()) {
-          supervins::parallelCalcOpticalFlowPyrLKStereo(
-              pyr0, pyr1, pts_r0, pts_r1, st_fwd, err_fwd,
-              stereo_lk_win_sz, seeded_lk_lvl, term_seeded,
-              cv::OPTFLOW_USE_INITIAL_FLOW);
-        } else {
+
+        bool ran_gpu_fwd = false;
+        if (pyr0.gpu && pyr1.gpu) {
+          static std::atomic<int> s_parity_counter{0};
+          const int pcnt = s_parity_counter.fetch_add(1, std::memory_order_relaxed);
+          const bool do_parity = (pcnt == 60 && pts_r0.size() >= 20u);
+          std::vector<cv::Point2f> pts_r1_init_copy;
+          if (do_parity) pts_r1_init_copy = pts_r1;
+
           const size_t n_all = pts_r0.size();
-          const size_t n_un = n_all - n_seeded_fwd;
-          std::vector<size_t> idx_s, idx_u;
-          std::vector<cv::Point2f> r0_s, r1_s, r0_u, r1_u;
-          idx_s.reserve(n_seeded_fwd); r0_s.reserve(n_seeded_fwd); r1_s.reserve(n_seeded_fwd);
-          idx_u.reserve(n_un); r0_u.reserve(n_un); r1_u.reserve(n_un);
+          std::vector<supervins::VkComputeHub::PyrLkPointSpec> specs(n_all);
           for (size_t k = 0; k < n_all; ++k) {
-            if (cand_seeded3d[k]) {
-              idx_s.push_back(k); r0_s.push_back(pts_r0[k]); r1_s.push_back(pts_r1[k]);
-            } else {
-              idx_u.push_back(k); r0_u.push_back(pts_r0[k]); r1_u.push_back(pts_r1[k]);
+            const bool is_s = (cand_seeded3d[k] != 0u);
+            specs[k] = supervins::VkComputeHub::PyrLkPointSpec{
+                pts_r0[k].x,
+                pts_r0[k].y,
+                pts_r1[k].x,
+                pts_r1[k].y,
+                static_cast<uint32_t>(is_s ? seeded_lk_lvl : lk_lvl),
+                static_cast<uint32_t>(is_s ? 12 : 20),
+                true,
+            };
+          }
+          const auto t_glk0 = std::chrono::steady_clock::now();
+          ran_gpu_fwd = supervins::VkComputeHub::instance().calcOpticalFlowPyrLKBatch(
+              pyr0.gpu, pyr1.gpu, specs, pts_r1, st_fwd, err_fwd,
+              stereo_lk_win_sz.width, 0.02f);
+          const double gpu_lk_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_glk0).count();
+
+          // One-shot live A/B parity self-check against OpenCV CPU calcOpticalFlowPyrLK (runs ONCE).
+          if (ran_gpu_fwd && do_parity) {
+            std::vector<cv::Mat> cpu_p0, cpu_p1;
+            if (supervins::VkComputeHub::instance().readbackGpuPyrForDebug(
+                    pyr0.gpu, stereo_lk_win_sz.width, cpu_p0) &&
+                supervins::VkComputeHub::instance().readbackGpuPyrForDebug(
+                    pyr1.gpu, stereo_lk_win_sz.width, cpu_p1)) {
+              const auto t_clk0 = std::chrono::steady_clock::now();
+              std::vector<cv::Point2f> cpu_r1 = pts_r1_init_copy;
+              std::vector<uchar> cpu_st(n_all, 0);
+              std::vector<float> cpu_err(n_all, 0.0f);
+              std::vector<size_t> is_idx, iu_idx;
+              std::vector<cv::Point2f> s0, s1, u0, u1;
+              for (size_t k = 0; k < n_all; ++k) {
+                if (cand_seeded3d[k]) {
+                  is_idx.push_back(k); s0.push_back(pts_r0[k]); s1.push_back(cpu_r1[k]);
+                } else {
+                  iu_idx.push_back(k); u0.push_back(pts_r0[k]); u1.push_back(cpu_r1[k]);
+                }
+              }
+              if (!s0.empty()) {
+                std::vector<uchar> ss; std::vector<float> se;
+                supervins::parallelCalcOpticalFlowPyrLKStereo(
+                    cpu_p0, cpu_p1, s0, s1, ss, se, stereo_lk_win_sz, seeded_lk_lvl,
+                    term_seeded, cv::OPTFLOW_USE_INITIAL_FLOW);
+                for (size_t i = 0; i < is_idx.size(); ++i) {
+                  cpu_r1[is_idx[i]] = s1[i]; cpu_st[is_idx[i]] = ss[i]; cpu_err[is_idx[i]] = se[i];
+                }
+              }
+              if (!u0.empty()) {
+                std::vector<uchar> us; std::vector<float> ue;
+                supervins::parallelCalcOpticalFlowPyrLKStereo(
+                    cpu_p0, cpu_p1, u0, u1, us, ue, stereo_lk_win_sz, lk_lvl,
+                    term_full, cv::OPTFLOW_USE_INITIAL_FLOW);
+                for (size_t i = 0; i < iu_idx.size(); ++i) {
+                  cpu_r1[iu_idx[i]] = u1[i]; cpu_st[iu_idx[i]] = us[i]; cpu_err[iu_idx[i]] = ue[i];
+                }
+              }
+              const double cpu_lk_ms = std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t_clk0).count();
+              size_t agree = 0, gpu_ok_n = 0, cpu_ok_n = 0;
+              std::vector<float> diffs;
+              diffs.reserve(n_all);
+              for (size_t k = 0; k < n_all; ++k) {
+                const bool go = (st_fwd[k] != 0);
+                const bool co = (cpu_st[k] != 0);
+                if (go) ++gpu_ok_n;
+                if (co) ++cpu_ok_n;
+                if (go == co) ++agree;
+                if (go && co) {
+                  diffs.push_back(static_cast<float>(
+                      std::hypot(pts_r1[k].x - cpu_r1[k].x, pts_r1[k].y - cpu_r1[k].y)));
+                }
+              }
+              float med_d = 0.0f, p95_d = 0.0f, max_d = 0.0f;
+              if (!diffs.empty()) {
+                std::sort(diffs.begin(), diffs.end());
+                med_d = diffs[diffs.size() / 2];
+                p95_d = diffs[std::min(diffs.size() - 1, (diffs.size() * 95) / 100)];
+                max_d = diffs.back();
+              }
+              __android_log_print(
+                  ANDROID_LOG_INFO, VTAG,
+                  "PyrLkParity(n=%zu win=%d lvl=%d/%d): statusAgree=%zu/%zu (%.1f%% gpuOk=%zu cpuOk=%zu) diff(med=%.4fpx p95=%.4fpx max=%.4fpx) gpu=%.2fms cpu=%.2fms",
+                  n_all, stereo_lk_win_sz.width, seeded_lk_lvl, lk_lvl,
+                  agree, n_all, 100.0 * static_cast<double>(agree) / static_cast<double>(n_all),
+                  gpu_ok_n, cpu_ok_n, med_d, p95_d, max_d, gpu_lk_ms, cpu_lk_ms);
             }
           }
-          std::vector<uchar> st_s, st_u;
-          std::vector<float> err_s, err_u;
-          supervins::parallelCalcOpticalFlowPyrLKStereo(
-              pyr0, pyr1, r0_s, r1_s, st_s, err_s,
-              stereo_lk_win_sz, seeded_lk_lvl, term_seeded,
-              cv::OPTFLOW_USE_INITIAL_FLOW);
-          supervins::parallelCalcOpticalFlowPyrLKStereo(
-              pyr0, pyr1, r0_u, r1_u, st_u, err_u,
-              stereo_lk_win_sz, lk_lvl, term_full,
-              cv::OPTFLOW_USE_INITIAL_FLOW);
-          st_fwd.assign(n_all, 0);
-          err_fwd.assign(n_all, 0.0f);
-          for (size_t i = 0; i < idx_s.size(); ++i) {
-            const size_t k = idx_s[i];
-            pts_r1[k] = r1_s[i]; st_fwd[k] = st_s[i]; err_fwd[k] = err_s[i];
-          }
-          for (size_t i = 0; i < idx_u.size(); ++i) {
-            const size_t k = idx_u[i];
-            pts_r1[k] = r1_u[i]; st_fwd[k] = st_u[i]; err_fwd[k] = err_u[i];
+        }
+
+        if (!ran_gpu_fwd) {
+          if (pyr0.cpu.empty() || pyr1.cpu.empty()) {
+            st_fwd.assign(pts_r0.size(), 0);
+            err_fwd.assign(pts_r0.size(), 0.0f);
+          } else {
+            size_t n_seeded_fwd = 0;
+            for (uint8_t sflag : cand_seeded3d) n_seeded_fwd += sflag;
+            if (seeded_lk_lvl >= lk_lvl || n_seeded_fwd == 0u) {
+              supervins::parallelCalcOpticalFlowPyrLKStereo(
+                  pyr0.cpu, pyr1.cpu, pts_r0, pts_r1, st_fwd, err_fwd,
+                  stereo_lk_win_sz, lk_lvl, term_full,
+                  cv::OPTFLOW_USE_INITIAL_FLOW);
+            } else if (n_seeded_fwd == pts_r0.size()) {
+              supervins::parallelCalcOpticalFlowPyrLKStereo(
+                  pyr0.cpu, pyr1.cpu, pts_r0, pts_r1, st_fwd, err_fwd,
+                  stereo_lk_win_sz, seeded_lk_lvl, term_seeded,
+                  cv::OPTFLOW_USE_INITIAL_FLOW);
+            } else {
+              const size_t n_all = pts_r0.size();
+              const size_t n_un = n_all - n_seeded_fwd;
+              std::vector<size_t> idx_s, idx_u;
+              std::vector<cv::Point2f> r0_s, r1_s, r0_u, r1_u;
+              idx_s.reserve(n_seeded_fwd); r0_s.reserve(n_seeded_fwd); r1_s.reserve(n_seeded_fwd);
+              idx_u.reserve(n_un); r0_u.reserve(n_un); r1_u.reserve(n_un);
+              for (size_t k = 0; k < n_all; ++k) {
+                if (cand_seeded3d[k]) {
+                  idx_s.push_back(k); r0_s.push_back(pts_r0[k]); r1_s.push_back(pts_r1[k]);
+                } else {
+                  idx_u.push_back(k); r0_u.push_back(pts_r0[k]); r1_u.push_back(pts_r1[k]);
+                }
+              }
+              std::vector<uchar> st_s, st_u;
+              std::vector<float> err_s, err_u;
+              supervins::parallelCalcOpticalFlowPyrLKStereo(
+                  pyr0.cpu, pyr1.cpu, r0_s, r1_s, st_s, err_s,
+                  stereo_lk_win_sz, seeded_lk_lvl, term_seeded,
+                  cv::OPTFLOW_USE_INITIAL_FLOW);
+              supervins::parallelCalcOpticalFlowPyrLKStereo(
+                  pyr0.cpu, pyr1.cpu, r0_u, r1_u, st_u, err_u,
+                  stereo_lk_win_sz, lk_lvl, term_full,
+                  cv::OPTFLOW_USE_INITIAL_FLOW);
+              st_fwd.assign(n_all, 0);
+              err_fwd.assign(n_all, 0.0f);
+              for (size_t i = 0; i < idx_s.size(); ++i) {
+                const size_t k = idx_s[i];
+                pts_r1[k] = r1_s[i]; st_fwd[k] = st_s[i]; err_fwd[k] = err_s[i];
+              }
+              for (size_t i = 0; i < idx_u.size(); ++i) {
+                const size_t k = idx_u[i];
+                pts_r1[k] = r1_u[i]; st_fwd[k] = st_u[i]; err_fwd[k] = err_u[i];
+              }
+            }
           }
         }
 

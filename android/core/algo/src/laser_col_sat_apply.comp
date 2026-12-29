@@ -52,6 +52,7 @@ layout(std430, set = 0, binding = 4) buffer RowMetaBuf { uint row_meta_u32[]; };
 layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 6) buffer ColStatsBuf { uint col_stats[]; };
 layout(std430, set = 0, binding = 7) readonly buffer PeaksBuf { uint peaks_u32[]; };
+layout(std430, set = 0, binding = 10) readonly buffer ColSatBuf { uint col_sat_u32[]; };
 
 void main() {
     uint total = peaks_u32[pc.col_sat_off_u32];
@@ -62,9 +63,9 @@ void main() {
     uint n_col = (pc.n_bands * pc.sub_per_band) * pc.w;
     uint stride = gl_NumWorkGroups.x * 64u;
     for (uint i = gl_GlobalInvocationID.x; i < total; i += stride) {
-        uint off = pc.col_sat_off_u32 + 1u + i * 2u;
-        uint yx = peaks_u32[off];
-        uint packed_v = peaks_u32[off + 1u];
+        uint off = i * 2u;
+        uint yx = col_sat_u32[off];
+        uint packed_v = col_sat_u32[off + 1u];
         uint val_q8 = undo ? (packed_v >> 16) : (packed_v & 0xFFFFu);
         uint yy = yx >> 16;
         uint x = yx & 0xFFFFu;

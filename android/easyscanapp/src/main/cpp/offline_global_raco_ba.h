@@ -336,6 +336,7 @@ public:
   /// Optional offline per-keyframe re-extractor (e.g., high-res FP16 RaCo + 128-D ALIKED).
   /// Populates a cloned working Keyframe `dst` from `src` (never mutating the input Snapshot).
   using OfflineExtractFn = std::function<bool(const Keyframe& src, const Camera& cam, Keyframe& dst)>;
+  using OfflineWideExtractFn = std::function<bool(const Keyframe& src, const Camera& cam1, Keyframe& dst_wide)>;
 
   /// Optional full-scan laser depth tagger invoked after Pass-1 visual BA + UW ZNCC track
   /// refinement/completion, populating `io_laser_z[kf][obs]` (camera-frame metres; 0 if unavailable)
@@ -388,6 +389,7 @@ public:
     int sparse_schur_min_kfs = 65;
     // Offline FP16 RaCo (1024-2048 kp) + ALIKED (128-D) + LightGlue+ upgrade options:
     OfflineExtractFn offline_extract_fn = nullptr;
+    OfflineWideExtractFn offline_wide_extract_fn = nullptr;
     PostPass1LaserDepthFn post_pass1_laser_depth_fn = nullptr;
     int max_lg_upgrade_pairs = 0;          // When > 0, also upgrade weak/loop MNN pairs with LightGlue+
     int lg_upgrade_inlier_thresh = 180;    // Upgrade verified pairs with fewer inliers than this
@@ -1589,6 +1591,49 @@ public:
   /// cam0's left-perturbed pose `(R_cw0, t_cw0)` via per-KF async rig transform `(R_10, t_10)`:
   ///   x_c0 = R_cw0 * X + t_cw0,  x_c1 = R_10 * x_c0 + t_10.
   /// Exposed publicly so host unit tests can finite-difference verify the exact BA Jacobian path.
+  /// Anisotropic RaCo-whitened residual & left-perturbed SE(3) Jacobian for Wide (cam1) tracks
+  /// (generalizes `evalWideResidualAndJacobian` with upper-triangular Cholesky whitening `W00,W01,W11`).
+  static bool evalWideResidualAndJacobianAniso(
+      const Eigen::Matrix3d& R_cw0,
+      const Eigen::Vector3d& t_cw0,
+      const Eigen::Matrix3d& R_10,
+      const Eigen::Vector3d& t_10,
+      const Eigen::Vector3d& X_w,
+      double fx1, double fy1,
+      double un1_x, double un1_y,
+      double W00, double W01, double W11,
+      Eigen::Vector2d& out_r,
+      Eigen::Matrix<double, 2, 6>& out_Jc,
+      Eigen::Matrix<double, 2, 3>& out_Jp) {
+    const Eigen::Vector3d xc0 = R_cw0 * X_w + t_cw0;
+    const Eigen::Vector3d xc1 = R_10 * xc0 + t_10;
+    if (!xc1.allFinite() || xc1.z() <= 1e-3) return false;
+    const double iz = 1.0 / xc1.z();
+    const double xn = xc1.x() * iz;
+    const double yn = xc1.y() * iz;
+    const double du = fx1 * (xn - un1_x);
+    const double dv = fy1 * (yn - un1_y);
+    out_r(0) = W00 * du + W01 * dv;
+    out_r(1) = W11 * dv;
+
+    Eigen::Matrix<double, 2, 3> J_proj;
+    J_proj(0, 0) = fx1 * iz;
+    J_proj(0, 1) = 0.0;
+    J_proj(0, 2) = -fx1 * xn * iz;
+    J_proj(1, 0) = 0.0;
+    J_proj(1, 1) = fy1 * iz;
+    J_proj(1, 2) = -fy1 * yn * iz;
+
+    Eigen::Matrix2d W;
+    W << W00, W01, 0.0, W11;
+    const Eigen::Matrix<double, 2, 3> J_xc1 = W * J_proj;
+    const Eigen::Matrix<double, 2, 3> J_xc0 = J_xc1 * R_10;
+    out_Jp = J_xc0 * R_cw0;
+    out_Jc.leftCols<3>() = -J_xc0 * skew(xc0);
+    out_Jc.rightCols<3>() = J_xc0;
+    return true;
+  }
+
   static bool evalWideResidualAndJacobian(
       const Eigen::Matrix3d& R_cw0,
       const Eigen::Vector3d& t_cw0,
@@ -2322,6 +2367,23 @@ public:
     }
     const ImuViBaPriors* imu_priors_ptr = imu_priors.active ? &imu_priors : nullptr;
 
+    // Optional True Stereo Dual-Camera Wide (cam1) RaCo + ALIKED + LightGlue+ tracks (PC-CUDA):
+    // Runs in BOTH Pass 1 and Pass 2 alongside UW tracks via exact per-KF `(wide_R_10, wide_t_10)`
+    // and focus-breathing `cam1_kf`, providing 30k-45k native Wide tracks instead of ~1.1k ZNCC!
+    std::vector<WideBaPoint> wide_aliked_points;
+    double wide_aliked_ms = 0.0;
+    const bool use_wide_aliked =
+        opt.use_wide_patch_ba && opt.offline_wide_extract_fn &&
+        snap.has_cam1 && snap.cam1.fx > 10.0 && snap.cam1.fy > 10.0;
+    if (use_wide_aliked) {
+      const auto t_wa0 = std::chrono::steady_clock::now();
+      int wk_ext = 0, wp_tr = 0, ws_v = 0, wl_v = 0;
+      buildWideAlikedTracks(kfs, snap.cam1, R_cw, t_cw, opt, match_fn, num_threads,
+                            wide_aliked_points, wk_ext, wp_tr, ws_v, wl_v);
+      wide_aliked_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_wa0).count();
+    }
+
     // Pass 1: pull loop-drifted segments together with generous Huber knee.
     // When full-scan laser depth tagging (`post_pass1_laser_depth_fn`) is active, run Pass 1
     // purely visually so uncleaned 4.5-px live nearest-neighbor laser depths never corrupt Pass 1.
@@ -2331,15 +2393,23 @@ public:
     }
     runSchurLmPass(kfs, work_un, work_refined, snap.cam, R_cw_vio, t_cw_vio, is_fixed,
                    R_cw, t_cw, points, opt.pass1_iters, opt.pass1_huber_px, opt_p1,
-                   nullptr, nullptr, nullptr, imu_priors_ptr, nullptr);
+                   wide_aliked_points.empty() ? nullptr : &wide_aliked_points,
+                   (wide_aliked_points.empty() || !snap.has_cam1) ? nullptr : &snap.cam1,
+                   nullptr, imu_priors_ptr, nullptr);
 
     // Re-triangulate & prune bad observations / behind-camera points.
     retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.8, opt.min_tri_angle_deg, &kfs);
+    if (!wide_aliked_points.empty() && snap.has_cam1) {
+      const double wide_f_scale_p1 = std::clamp(snap.cam1.fx / std::max(100.0, snap.cam.fx), 1.0, 2.5);
+      retriangulateAndPruneWide(kfs, snap.cam1, R_cw, t_cw, wide_aliked_points,
+                                3.0 * wide_f_scale_p1, opt.min_tri_angle_deg);
+    }
 
     // Snapshot Pass-1 state for strict Pass-2 rollback guard.
     const std::vector<Eigen::Matrix3d> R_cw_p1 = R_cw;
     const std::vector<Eigen::Vector3d> t_cw_p1 = t_cw;
     const std::vector<BaPoint> points_p1 = points;
+    const std::vector<WideBaPoint> wide_points_p1 = wide_aliked_points;
     const std::vector<std::vector<float>> work_un_p1 = work_un;
     const std::vector<std::vector<uint8_t>> work_refined_p1 = work_refined;
     const double rms_p1 = computeRawRmsPx(work_un_p1, snap.cam, R_cw_p1, t_cw_p1, points_p1, &kfs);
@@ -2503,12 +2573,24 @@ public:
       }
     }
 
-    // Multi-view 1920x1440 Wide (cam1) dense full-image ZNCC track building (or legacy 21x21 fallback):
-    // independent high-resolution 3D points coupled onto the exact same 6-DoF camera trajectory.
+    // Multi-view Wide (cam1) tracks: use True Stereo Wide ALIKED+LG+ tracks when extracted above
+    // (PC-CUDA), otherwise fall back to full-image/21x21 ZNCC photometric track transfer (Android).
     std::vector<WideBaPoint> wide_points;
     const int max_wide_pts = effectiveMaxWideBaPoints(opt);
-    if (opt.use_wide_patch_ba && max_wide_pts > 0 &&
-        snap.has_cam1 && snap.cam1.fx > 10.0 && snap.cam1.fy > 10.0) {
+    if (!wide_aliked_points.empty()) {
+      wide_points = std::move(wide_aliked_points);
+      res.wide_patch_ms = wide_aliked_ms;
+      int w_valid = 0, wobs = 0;
+      for (const auto& wp : wide_points) {
+        if (!wp.valid) continue;
+        ++w_valid;
+        wobs += (int)wp.obs.size();
+      }
+      res.wide_tracks_added = w_valid;
+      res.wide_obs_added = wobs;
+      if (w_valid > 0) used_full_or_wide = true;
+    } else if (opt.use_wide_patch_ba && max_wide_pts > 0 &&
+               snap.has_cam1 && snap.cam1.fx > 10.0 && snap.cam1.fy > 10.0) {
       const auto t_w0 = std::chrono::steady_clock::now();
       if (opt.enable_full_img_zncc_completion && full_wide_kfs >= 2) {
         bool wide_gpu = false;
@@ -2528,7 +2610,7 @@ public:
       if (!wide_points.empty()) used_full_or_wide = true;
     }
 
-    // Pass 2: tight sub-pixel 6-DoF polish (joint coupled UW + Wide 1920x1440 + calibrated laser depth + VI-BA).
+    // Pass 2: tight sub-pixel 6-DoF polish (joint coupled UW + Wide + calibrated laser depth + VI-BA).
     res.laser_depth_terms = runSchurLmPass(
         kfs, work_un, work_refined, snap.cam, R_cw_vio, t_cw_vio, is_fixed,
         R_cw, t_cw, points, opt.pass2_iters, opt.pass2_huber_px, opt_p2,
@@ -2543,6 +2625,14 @@ public:
     if (!wide_points.empty() && snap.has_cam1) {
       const double wide_f_scale = std::clamp(snap.cam1.fx / std::max(100.0, snap.cam.fx), 1.0, 2.5);
       retriangulateAndPruneWide(kfs, snap.cam1, R_cw, t_cw, wide_points, 2.0 * wide_f_scale, opt.min_tri_angle_deg);
+      int wv2 = 0, wo2 = 0;
+      for (const auto& wp : wide_points) {
+        if (!wp.valid) continue;
+        ++wv2;
+        wo2 += (int)wp.obs.size();
+      }
+      res.wide_tracks_added = wv2;
+      res.wide_obs_added = wo2;
     }
 
     // Strict Pass-2 rollback guard: if Pass-2 degraded RMS vs Pass-1, broke pose finiteness,
@@ -2614,20 +2704,27 @@ public:
       points = points_p1;
       work_un = work_un_p1;
       work_refined = work_refined_p1;
-      wide_points.clear();
+      wide_points = wide_points_p1;
       res.patch_tracks_refined = 0;
       res.patch_obs_refined = 0;
       res.uw_obs_completed = 0;
       res.wide_tracks_added = 0;
       res.wide_obs_added = 0;
       res.wide_coupled_tracks = 0;
+      for (const auto& wp : wide_points) {
+        if (!wp.valid) continue;
+        ++res.wide_tracks_added;
+        res.wide_obs_added += (int)wp.obs.size();
+      }
       laser_z_ptr = nullptr;
       Options opt_rollback = opt;
       opt_rollback.use_laser_depth = false;
       res.laser_depth_terms = runSchurLmPass(
           kfs, work_un, work_refined, snap.cam, R_cw_vio, t_cw_vio, is_fixed,
           R_cw, t_cw, points, opt.pass2_iters, opt.pass2_huber_px, opt_rollback,
-          nullptr, nullptr, nullptr, imu_priors_ptr, nullptr);
+          wide_points.empty() ? nullptr : &wide_points,
+          (wide_points.empty() || !snap.has_cam1) ? nullptr : &snap.cam1,
+          nullptr, imu_priors_ptr, nullptr);
       retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.0, opt.min_tri_angle_deg, &kfs);
       valid_final = 0;
       for (const auto& p : points) if (p.valid) ++valid_final;
@@ -3125,6 +3222,11 @@ private:
     double un_x = 0.0;
     double un_y = 0.0;
     bool in_roi = false;
+    float cov_xx = 1.0f;
+    float cov_xy = 0.0f;
+    float cov_yy = 1.0f;
+    float match_score = 1.0f;
+    bool has_aniso_cov = false;
   };
 
   struct WideBaPoint {
@@ -5331,6 +5433,262 @@ private:
     out_wide_points = std::move(cand_tracks);
   }
 
+  /// True Stereo Dual-Camera Wide (cam1) RaCo + ALIKED + LightGlue+ track builder:
+  /// Extracts features directly from `wide_luma`, discovers Wide-FOV covisible pairs,
+  /// matches with LightGlue+, verifies via parallel PoseLib Upright 3-pt / 5-pt LO-RANSAC +
+  /// 4.5 deg gravity gate using exact per-KF `(wide_R_10, wide_t_10)` and focus-corrected `cam1_kf`,
+  /// and runs conflict-guarded Union-Find + robust multi-view triangulation.
+  static void buildWideAlikedTracks(
+      const std::vector<const Keyframe*>& kfs,
+      const Camera& cam1,
+      const std::vector<Eigen::Matrix3d>& R_cw_cur,
+      const std::vector<Eigen::Vector3d>& t_cw_cur,
+      const Options& opt,
+      const MatchFn& match_fn,
+      int num_threads,
+      std::vector<WideBaPoint>& out_wide_points,
+      int& out_wide_kfs_extracted,
+      int& out_wide_pairs_tried,
+      int& out_wide_seq_ver,
+      int& out_wide_loop_ver) {
+    out_wide_points.clear();
+    out_wide_kfs_extracted = 0;
+    out_wide_pairs_tried = 0;
+    out_wide_seq_ver = 0;
+    out_wide_loop_ver = 0;
+    const int M = (int)kfs.size();
+    if (M < 2 || !opt.offline_wide_extract_fn || cam1.fx <= 10.0 || cam1.fy <= 10.0) return;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Keyframe> wide_kfs((size_t)M);
+    std::vector<const Keyframe*> wide_ptrs((size_t)M, nullptr);
+    int kp_sum = 0;
+    for (int i = 0; i < M; ++i) {
+      const Keyframe& src = *kfs[i];
+      Keyframe& wk = wide_kfs[(size_t)i];
+      wk.ts = src.ts;
+      wk.is_fixed_anchor = src.is_fixed_anchor;
+      wk.is_prescan_anchor = src.is_prescan_anchor;
+      wk.roi_active = src.roi_active;
+      if (hasFullWideLuma(src)) {
+        const Eigen::Matrix3d R_1w = src.wide_R_10 * R_cw_cur[(size_t)i];
+        const Eigen::Vector3d t_1w = src.wide_R_10 * t_cw_cur[(size_t)i] + src.wide_t_10;
+        const Eigen::Matrix3d R_WC1 = R_1w.transpose();
+        const Eigen::Vector3d p_C1inW = -R_WC1 * t_1w;
+        const Eigen::Matrix3d R_WC1_vio = src.R_WC_vio * src.wide_R_10.transpose();
+        const Eigen::Vector3d p_C1inW_vio = src.p_CinW_vio - R_WC1_vio * src.wide_t_10;
+
+        wk.R_WC_init = R_WC1;
+        wk.p_CinW_init = p_C1inW;
+        wk.R_WC_vio = R_WC1_vio;
+        wk.p_CinW_vio = p_C1inW_vio;
+        wk.cam0_fx_sc = src.wide_fx_sc;
+        wk.cam0_fy_sc = src.wide_fy_sc;
+        wk.cam0_dcx = src.wide_dcx;
+        wk.cam0_dcy = src.wide_dcy;
+
+        if (opt.offline_wide_extract_fn(src, cam1, wk) &&
+            wk.n_kp >= 14 && wk.desc_dim == 128 &&
+            (int)wk.desc.size() >= wk.n_kp * 128 &&
+            (int)wk.un.size() >= wk.n_kp * 2) {
+          wk.R_WC_init = R_WC1;
+          wk.p_CinW_init = p_C1inW;
+          wk.R_WC_vio = R_WC1_vio;
+          wk.p_CinW_vio = p_C1inW_vio;
+          wk.cam0_fx_sc = src.wide_fx_sc;
+          wk.cam0_fy_sc = src.wide_fy_sc;
+          wk.cam0_dcx = src.wide_dcx;
+          wk.cam0_dcy = src.wide_dcy;
+          ++out_wide_kfs_extracted;
+          kp_sum += wk.n_kp;
+        } else {
+          wk.n_kp = 0;
+          wk.kp.clear();
+          wk.un.clear();
+          wk.cov.clear();
+          wk.desc.clear();
+          wk.global_desc_vec.clear();
+        }
+      }
+      wide_ptrs[(size_t)i] = &wk;
+    }
+    const double t_ext_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (out_wide_kfs_extracted < 4) return;
+
+    const std::vector<CandPair> cand_pairs = discoverPairs(wide_ptrs, opt.max_pairs);
+    std::vector<int> valid_idx;
+    valid_idx.reserve(cand_pairs.size());
+    for (int p = 0; p < (int)cand_pairs.size(); ++p) {
+      const Keyframe& A = *wide_ptrs[cand_pairs[p].a];
+      const Keyframe& B = *wide_ptrs[cand_pairs[p].b];
+      if (A.n_kp < 14 || B.n_kp < 14) continue;
+      if ((int)A.desc.size() < A.n_kp * 128 || (int)B.desc.size() < B.n_kp * 128) continue;
+      valid_idx.push_back(p);
+    }
+    out_wide_pairs_tried = (int)valid_idx.size();
+    if (valid_idx.empty()) return;
+
+    const auto t_m0 = std::chrono::steady_clock::now();
+    constexpr int max_pair_matches = 1200;
+    struct RawWideMatch {
+      int cp_idx = -1;
+      std::vector<std::pair<int, int>> raw_m;
+      std::vector<float> raw_sc;
+      bool has_scores = false;
+    };
+    std::vector<RawWideMatch> raw_matches;
+    raw_matches.reserve(valid_idx.size());
+    {
+      std::vector<int> pair_buf((size_t)max_pair_matches * 2);
+      std::vector<float> score_buf((size_t)max_pair_matches, 1.0f);
+      for (int p : valid_idx) {
+        const auto& cp = cand_pairs[p];
+        const Keyframe& A = *wide_ptrs[cp.a];
+        const Keyframe& B = *wide_ptrs[cp.b];
+        int nm = 0;
+        bool has_scores = false;
+        if (opt.match_with_scores_fn) {
+          has_scores = true;
+          nm = opt.match_with_scores_fn(A.kp.data(), A.desc.data(), A.n_kp,
+                                        B.kp.data(), B.desc.data(), B.n_kp,
+                                        pair_buf.data(), score_buf.data(), max_pair_matches);
+        } else if (match_fn) {
+          nm = match_fn(A.kp.data(), A.desc.data(), A.n_kp,
+                        B.kp.data(), B.desc.data(), B.n_kp,
+                        pair_buf.data(), max_pair_matches);
+        } else {
+          nm = matchMnn128(A.desc.data(), A.n_kp, B.desc.data(), B.n_kp, pair_buf.data(), max_pair_matches);
+        }
+        const int min_req = cp.is_loop ? opt.min_loop_inliers : opt.min_seq_inliers;
+        if (nm < min_req) continue;
+        RawWideMatch rm;
+        rm.cp_idx = p;
+        rm.has_scores = has_scores;
+        rm.raw_m.reserve((size_t)nm);
+        if (has_scores) rm.raw_sc.reserve((size_t)nm);
+        for (int k = 0; k < nm; ++k) {
+          const int ia = pair_buf[k * 2 + 0];
+          const int ib = pair_buf[k * 2 + 1];
+          if (ia >= 0 && ia < A.n_kp && ib >= 0 && ib < B.n_kp) {
+            rm.raw_m.emplace_back(ia, ib);
+            if (has_scores) {
+              const float sc = std::isfinite(score_buf[k]) ? std::clamp(score_buf[k], 0.0f, 1.5f) : 1.0f;
+              rm.raw_sc.push_back(sc);
+            }
+          }
+        }
+        if ((int)rm.raw_m.size() >= min_req) {
+          raw_matches.push_back(std::move(rm));
+        }
+      }
+    }
+    const double t_lg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_m0).count();
+
+    const auto t_r0 = std::chrono::steady_clock::now();
+    const int n_rm = (int)raw_matches.size();
+    std::vector<uint8_t> ver_ok((size_t)n_rm, 0u);
+    std::vector<VerifiedPair> ver_slots((size_t)n_rm);
+    {
+      const int n_w = (num_threads > 1 && n_rm >= 4) ? std::min(num_threads, n_rm) : 1;
+      std::atomic<int> next_i{0};
+      auto worker = [&]() {
+        while (true) {
+          const int idx = next_i.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= n_rm) break;
+          const auto& rm = raw_matches[(size_t)idx];
+          const auto& cp = cand_pairs[(size_t)rm.cp_idx];
+          const Keyframe& A = *wide_ptrs[cp.a];
+          const Keyframe& B = *wide_ptrs[cp.b];
+          const int min_req = cp.is_loop ? opt.min_loop_inliers : opt.min_seq_inliers;
+          std::vector<std::pair<int, int>> inl;
+          std::vector<float> inl_sc;
+          Eigen::Matrix3d R_ba_est = Eigen::Matrix3d::Identity();
+          if (!verifyPairGeometry(A, B, cam1, rm.raw_m, opt.ransac_epi_px, min_req, inl, R_ba_est,
+                                  opt.use_upright_relpose, opt.use_planar_homography_fallback,
+                                  rm.has_scores ? &rm.raw_sc : nullptr,
+                                  rm.has_scores ? &inl_sc : nullptr)) {
+            continue;
+          }
+          if (cp.is_loop) {
+            const Eigen::Vector3d g_a = A.R_WC_vio.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0);
+            const Eigen::Vector3d g_b = B.R_WC_vio.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0);
+            const double g_cos = std::clamp((R_ba_est * g_a).dot(g_b), -1.0, 1.0);
+            const double g_err_deg = std::acos(g_cos) * (180.0 / M_PI);
+            if (!std::isfinite(g_err_deg) || g_err_deg > 4.5) continue;
+          }
+          ver_ok[(size_t)idx] = 1u;
+          ver_slots[(size_t)idx] = {cp.a, cp.b, cp.is_loop, std::move(inl), std::move(inl_sc)};
+        }
+      };
+      if (n_w == 1) {
+        worker();
+      } else {
+        std::vector<std::thread> ths;
+        ths.reserve((size_t)(n_w - 1));
+        for (int t = 1; t < n_w; ++t) ths.emplace_back(worker);
+        worker();
+        for (auto& th : ths) th.join();
+      }
+    }
+    std::vector<VerifiedPair> verified;
+    verified.reserve((size_t)n_rm);
+    for (int i = 0; i < n_rm; ++i) {
+      if (!ver_ok[(size_t)i]) continue;
+      if (ver_slots[(size_t)i].is_loop) ++out_wide_loop_ver;
+      else ++out_wide_seq_ver;
+      verified.push_back(std::move(ver_slots[(size_t)i]));
+    }
+    const double t_ran_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r0).count();
+    if (verified.empty()) return;
+
+    const auto t_tr0 = std::chrono::steady_clock::now();
+    Options wopt = opt;
+    wopt.max_points = 0;
+    wopt.max_ba_points = 0;
+    std::vector<BaPoint> raw_pts = buildTracksAndTriangulate(wide_ptrs, cam1, verified, wopt);
+    const double t_tri_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tr0).count();
+
+    out_wide_points.reserve(raw_pts.size());
+    size_t total_obs = 0;
+    for (const auto& bp : raw_pts) {
+      if (!bp.valid || !bp.X.allFinite() || bp.obs.size() < 2) continue;
+      WideBaPoint wp;
+      wp.X = bp.X;
+      wp.valid = true;
+      wp.parent_pt_idx = -1;
+      wp.in_roi = bp.in_roi;
+      wp.spans_loop = bp.spans_loop;
+      wp.has_laser_depth = false;
+      wp.obs.reserve(bp.obs.size());
+      for (const auto& ob : bp.obs) {
+        const Keyframe& wk = *wide_ptrs[(size_t)ob.kf];
+        if (ob.kp < 0 || ob.kp * 2 + 1 >= (int)wk.un.size()) continue;
+        WideObs wo;
+        wo.kf = ob.kf;
+        wo.un_x = double(wk.un[(size_t)ob.kp * 2 + 0]);
+        wo.un_y = double(wk.un[(size_t)ob.kp * 2 + 1]);
+        wo.in_roi = bp.in_roi;
+        wo.match_score = ob.match_score;
+        if (opt.use_aniso_cov && ob.kp * 3 + 2 < (int)wk.cov.size()) {
+          wo.cov_xx = wk.cov[(size_t)ob.kp * 3 + 0];
+          wo.cov_xy = wk.cov[(size_t)ob.kp * 3 + 1];
+          wo.cov_yy = wk.cov[(size_t)ob.kp * 3 + 2];
+          wo.has_aniso_cov = true;
+        }
+        wp.obs.push_back(wo);
+      }
+      if (wp.obs.size() >= 2) {
+        total_obs += wp.obs.size();
+        out_wide_points.push_back(std::move(wp));
+      }
+    }
+    GBALOG("Stereo Wide ALIKED+LG+: kfs=%d avgKp=%d pairs=%d (seq=%d loop=%d) tracks=%zu obs=%zu (ext=%.1fs lg=%.1fs ransac=%.1fs tri=%.1fs)",
+           out_wide_kfs_extracted, out_wide_kfs_extracted > 0 ? kp_sum / out_wide_kfs_extracted : 0,
+           out_wide_pairs_tried, out_wide_seq_ver, out_wide_loop_ver,
+           out_wide_points.size(), total_obs,
+           t_ext_ms * 0.001, t_lg_ms * 0.001, t_ran_ms * 0.001, t_tri_ms * 0.001);
+  }
+
   /// Full-resolution Wide (1920x1440, cam1) dense multi-view ZNCC track building:
   /// Projects ALL converged Pass-1 3D points (not just keypoints that had live stereo depth at
   /// capture!) into EVERY viewing Wide KF carrying `wide_luma` (<= 45 deg, depth 0.08..2.5 m),
@@ -6834,12 +7192,28 @@ private:
         pt_term_begin[(size_t)pt_local] = (int)terms.size();
         const auto& wp = (*wide_points)[wide_map[lw]];
         for (const auto& ob : wp.obs) {
-          const double w_eff = wide_base_w * (ob.in_roi ? 1.20 : 1.0);
-          const double wide_f_ratio = std::clamp(cam1_kf[ob.kf].fx / std::max(100.0, cam.fx), 1.0, 2.5);
-          terms.push_back({pt_local, ob.kf, true,
-                           ob.un_x, ob.un_y,
-                           cam1_kf[ob.kf].fx, cam1_kf[ob.kf].fy,
-                           w_eff, 0.0, w_eff, 1.2 * wide_f_ratio * w_eff, 0.0, 0.0});
+          if (ob.has_aniso_cov) {
+            double W00 = 1.0, W01 = 0.0, W11 = 1.0;
+            if (opt.use_aniso_cov) {
+              computeRacoWhitening(ob.cov_xx, ob.cov_xy, ob.cov_yy, W00, W01, W11);
+            }
+            const double w_match = std::clamp(0.5 + 0.5 * double(ob.match_score), 0.4, 1.2);
+            const double w_eff = wide_base_w * w_match * (ob.in_roi ? 1.20 : 1.0);
+            W00 *= w_eff;
+            W01 *= w_eff;
+            W11 *= w_eff;
+            terms.push_back({pt_local, ob.kf, true,
+                             ob.un_x, ob.un_y,
+                             cam1_kf[ob.kf].fx, cam1_kf[ob.kf].fy,
+                             W00, W01, W11, huber_px * wide_base_w, 0.0, 0.0});
+          } else {
+            const double w_eff = wide_base_w * (ob.in_roi ? 1.20 : 1.0);
+            const double wide_f_ratio = std::clamp(cam1_kf[ob.kf].fx / std::max(100.0, cam.fx), 1.0, 2.5);
+            terms.push_back({pt_local, ob.kf, true,
+                             ob.un_x, ob.un_y,
+                             cam1_kf[ob.kf].fx, cam1_kf[ob.kf].fy,
+                             w_eff, 0.0, w_eff, 1.2 * wide_f_ratio * w_eff, 0.0, 0.0});
+          }
         }
       }
     }
@@ -6931,8 +7305,10 @@ private:
               c += huberCost(50.0, t.huber_delta);
               continue;
             }
-            const double r0 = t.W00 * t.fx1 * (xc1.x() / xc1.z() - t.un_x);
-            const double r1 = t.W00 * t.fy1 * (xc1.y() / xc1.z() - t.un_y);
+            const double du = t.fx1 * (xc1.x() / xc1.z() - t.un_x);
+            const double dv = t.fy1 * (xc1.y() / xc1.z() - t.un_y);
+            const double r0 = t.W00 * du + t.W01 * dv;
+            const double r1 = t.W11 * dv;
             c += huberCost(std::hypot(r0, r1), t.huber_delta);
             continue;
           }
@@ -7164,9 +7540,9 @@ private:
               Eigen::Vector2d r_w;
               Eigen::Matrix<double, 2, 6> Jc;
               Eigen::Matrix<double, 2, 3> Jp;
-              if (!evalWideResidualAndJacobian(
+              if (!evalWideResidualAndJacobianAniso(
                       cur_R[t.kf], cur_t[t.kf], kf.wide_R_10, kf.wide_t_10,
-                      cur_X[(size_t)lp], t.fx1, t.fy1, t.un_x, t.un_y, t.W00,
+                      cur_X[(size_t)lp], t.fx1, t.fy1, t.un_x, t.un_y, t.W00, t.W01, t.W11,
                       r_w, Jc, Jp)) {
                 continue;
               }

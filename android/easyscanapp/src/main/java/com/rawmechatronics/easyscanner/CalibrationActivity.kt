@@ -625,6 +625,7 @@ class CalibrationActivity : android.app.Activity() {
                     preferredPairKey = st.stereoRigPair.takeIf { it.isNotBlank() },
                     filesDir = filesDir,
                     userBaselineOverrideMm = st.stereoBaselineOverrideMm,
+                    uwMaxLongSide = st.uwMaxLongSide,
                 )?.takeIf { it.hasProtectedBaseline }?.protectedBaselineMeters ?: 0.0
             } else {
                 AppSettings.resolveProtectedStereoBaselineMeters(st.stereoBaselineOverrideMm, 0.0)
@@ -1009,6 +1010,7 @@ class CalibrationActivity : android.app.Activity() {
                     preferredPairKey = appSettingsNow.stereoRigPair.takeIf { pk -> pk.isNotBlank() },
                     filesDir = filesDir,
                     userBaselineOverrideMm = appSettingsNow.stereoBaselineOverrideMm,
+                    uwMaxLongSide = appSettingsNow.uwMaxLongSide,
                 )
             }
         }.getOrNull()
@@ -1246,6 +1248,7 @@ class CalibrationActivity : android.app.Activity() {
                     preferredPairKey = stSettings.stereoRigPair.takeIf { pk -> pk.isNotBlank() },
                     filesDir = filesDir,
                     userBaselineOverrideMm = stSettings.stereoBaselineOverrideMm,
+                    uwMaxLongSide = stSettings.uwMaxLongSide,
                 )
             }
         }.getOrNull()

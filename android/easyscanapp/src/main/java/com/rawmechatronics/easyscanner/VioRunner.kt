@@ -583,6 +583,7 @@ class VioRunner(
         if (active) {
             detectorMode = CALIBRATION_DETECTOR_MODE
             lastDetectorTag = CALIBRATION_DETECTOR_MODE.shortLabel
+            ensureNpuThreadStarted()
             ensureRaCoCovReadyForCalibration()
         } else {
             detectorMode = DEFAULT_DETECTOR_MODE
@@ -663,9 +664,36 @@ class VioRunner(
         if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return Double.POSITIVE_INFINITY
         return kotlin.math.sqrt(x * x + y * y + z * z)
     }
-    // drawn by the UI thread while the VIO thread appends: must be thread-safe
-    internal val trajectory = java.util.concurrent.CopyOnWriteArrayList<FloatArray>()
+    // Primitive ring buffer for camera trail (replaces CopyOnWriteArrayList<FloatArray> to avoid
+    // copying a 4000-element Object[] twice per 60 Hz pose query).
+    internal val trajectoryLock = Any()
+    internal val trajectoryXyz = FloatArray(TRAJECTORY_CAP * 3)
+    internal var trajectoryHead = 0
+    internal var trajectoryCount = 0
     internal val odometer = VioOdometer()
+
+    internal fun appendTrajectoryPoint(x: Float, y: Float, z: Float) {
+        synchronized(trajectoryLock) {
+            val idx = if (trajectoryCount < TRAJECTORY_CAP) {
+                (trajectoryHead + trajectoryCount++) % TRAJECTORY_CAP
+            } else {
+                val w = trajectoryHead
+                trajectoryHead = (trajectoryHead + 1) % TRAJECTORY_CAP
+                w
+            }
+            val b = idx * 3
+            trajectoryXyz[b] = x
+            trajectoryXyz[b + 1] = y
+            trajectoryXyz[b + 2] = z
+        }
+    }
+
+    internal fun clearTrajectory() {
+        synchronized(trajectoryLock) {
+            trajectoryHead = 0
+            trajectoryCount = 0
+        }
+    }
     internal class LaserMaskSnapshot(val px: FloatArray, val w: Int, val h: Int) {
         val hasGrid: Boolean
         val px640: FloatArray
@@ -792,14 +820,22 @@ class VioRunner(
         }
         syncVioIntrinsics(dir)
         syncStereoSuperVinsConfig(dir)
-        if (!gpuLaserOffloadExplicit) {
-            val stPre = runCatching { AppSettings.load(ctx) }.getOrNull()
-            if (stPre != null) {
-                gpuLaserOffloadEnabled = stPre.laserGpuAccel
-            }
+        val stPre = runCatching { AppSettings.load(ctx) }.getOrNull()
+        if (!gpuLaserOffloadExplicit && stPre != null) {
+            gpuLaserOffloadEnabled = stPre.laserGpuAccel
         }
         if (NativeLib.hasSuperVins) {
             runCatching { NativeLib.nativeSetGpuLaserOffload(gpuLaserOffloadEnabled) }
+        }
+        // In PC-offload mode, skip live 21x21 wide_patches extraction & live Wide ZNCC loop polish
+        // (Pre-Scan BA Lock already sets use_wide_patch_ba=false; PC Global BA uses full wide_luma).
+        runCatching {
+            val marker = File(dir, "pc_offload_skip_wide_patches")
+            if (stPre?.pcWorkerAutoSend != false) {
+                marker.writeText("1")
+            } else if (marker.exists()) {
+                marker.delete()
+            }
         }
         vio = NativeLib.nativeVioCreate(dir.absolutePath)
         if (vio == 0L) {
@@ -809,17 +845,12 @@ class VioRunner(
         val zuptCfg = ZuptCalibration.load(ctx.filesDir)
         applyZuptConfig(zuptCfg)
         Log.i(TAG, "ZUPT loaded: ${zuptCfg.summary()}")
-        runCatching { applyImuAndLaserTrust(AppSettings.load(ctx)) }
+        runCatching { applyImuAndLaserTrust(stPre ?: AppSettings.load(ctx)) }
         configureOdometerNoiseFloor(dir)
         val appCtxOffline = ctx.applicationContext ?: ctx
         appCtxRef = appCtxOffline
-        // Stage offline unquantized FP16 RaCo + ALIKED + LightGlue+ model files lazily on a
-        // low-priority background thread (pure file copy + path config; never invokes QNN setenv
-        // concurrently with live SpTflite/LgTflite delegate creation below!).
-        Thread({
-            if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("vio-offline-fp16-stage") }
-            ensureOfflineFp16ModelsConfigured(appCtxOffline)
-        }, "vio-offline-fp16-stage").start()
+        // Offline FP16 BA models are staged lazily on first on-phone Global BA (`runGlobalBaFromSnapshot`)
+        // instead of unpacking 24.7 MB eagerly on every startup when PC offload is used.
         // Load Unified Single-Pass RaCo + 64-D LighterGlue Descriptors (`xfeat_raco.tflite`) on QNN HTP NPU,
         // falling back cleanly to legacy `xfeat.tflite` if the unified asset is absent.
         var spHandle = 0L
@@ -838,30 +869,36 @@ class VioRunner(
                 unifiedRaCoActive = SpTflite.isUnifiedRaCo(spHandle)
                 if (unifiedRaCoActive) lastDetectorTag = "RaCo"
                 Log.i(TAG, "Detector model: $primaryAsset (${model.length()} bytes, unifiedRaCo=$unifiedRaCoActive)")
-                try {
-                    val descModel = AssetCopy.ensure(
-                        ctx,
-                        "xfeat_desc.tflite",
-                        File(ctx.filesDir, "v1_w8a16_xfeat_desc.tflite"),
-                    )
-                    val drc = SpTflite.initDescOnly(
-                        spHandle,
-                        ctx.applicationInfo.nativeLibraryDir,
-                        descModel.absolutePath,
-                    )
-                    Log.i(TAG, "XFeat descriptor-only model init rc=$drc (" + descModel.length() + " bytes)")
-                    ScanFlightLog.setStatus(
-                        "NPU_XFEAT",
-                        if (drc >= 0 || unifiedRaCoActive) ScanFlightLog.State.OK else ScanFlightLog.State.WARN,
-                        if (unifiedRaCoActive) "Unified RaCo+Desc QNN-HTP ready" else "XFeat ready, XFeatDesc rc=$drc",
-                    )
-                } catch (e: Exception) {
-                    Log.w(TAG, "XFeat descriptor-only init failed; using primary model", e)
-                    ScanFlightLog.setStatus(
-                        "NPU_XFEAT",
-                        if (unifiedRaCoActive) ScanFlightLog.State.OK else ScanFlightLog.State.WARN,
-                        if (unifiedRaCoActive) "Unified RaCo+Desc QNN-HTP ready" else "XFeatDesc init failed (${e.message})",
-                    )
+                if (unifiedRaCoActive) {
+                    // Unified RaCo computes score+rank+cov2x2+desc64 in one HTP pass; skip allocating
+                    // a second unused QNN-HTP delegate (`xfeat_desc.tflite`, 8 MB VTCM + 4 HVX threads).
+                    ScanFlightLog.setStatus("NPU_XFEAT", ScanFlightLog.State.OK, "Unified RaCo+Desc QNN-HTP ready")
+                } else {
+                    try {
+                        val descModel = AssetCopy.ensure(
+                            ctx,
+                            "xfeat_desc.tflite",
+                            File(ctx.filesDir, "v1_w8a16_xfeat_desc.tflite"),
+                        )
+                        val drc = SpTflite.initDescOnly(
+                            spHandle,
+                            ctx.applicationInfo.nativeLibraryDir,
+                            descModel.absolutePath,
+                        )
+                        Log.i(TAG, "XFeat descriptor-only model init rc=$drc (" + descModel.length() + " bytes)")
+                        ScanFlightLog.setStatus(
+                            "NPU_XFEAT",
+                            if (drc >= 0) ScanFlightLog.State.OK else ScanFlightLog.State.WARN,
+                            "XFeat ready, XFeatDesc rc=$drc",
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "XFeat descriptor-only init failed; using primary model", e)
+                        ScanFlightLog.setStatus(
+                            "NPU_XFEAT",
+                            ScanFlightLog.State.WARN,
+                            "XFeatDesc init failed (${e.message})",
+                        )
+                    }
                 }
             } else {
                 Log.w(TAG, "Detector model $primaryAsset create failed (" + h + ")")
@@ -982,16 +1019,10 @@ class VioRunner(
             runCatching { NativeLib.nativeAdpfSetTargetHz(targetVioHz) }
             visHandler.post { runCatching { NativeLib.nativePinCurrentThreadToPrime("vio-vis") } }
         }
-        // Dedicated Hexagon HTP feature worker (`RaCo-C` + `XFeatDesc`) pinned across
-        // `BIG_VIO_PRIME` (`{5,6,7}`, nice -3) — never `LITTLE` A510 cores where 1920x1440 YUV prep
-        // stretches to 34 ms — so Cortex-X3 PRIME (`{7}`) executes 2.5 ms RaCo prep/post during
-        // `vio-vis` (nice -8) idle gaps without starving behind `vio-st-match`/`vio-lk` on `{5,6}`.
-        val tNpu = android.os.HandlerThread("vio-npu", android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
-        npuThread = tNpu
-        val nHandler = android.os.Handler(tNpu.looper)
-        npuHandler = nHandler
-        if (NativeLib.hasSuperVins) {
-            nHandler.post { runCatching { NativeLib.nativePinCurrentThreadToBigVioPrime("vio-npu", -3) } }
+        // Spawn `vio-npu` lazily only when legacy non-unified `RaCo-C` calibration mode is active
+        // (unused when `unifiedRaCoActive == true` / `detectorMode == XFEAT`).
+        if (!unifiedRaCoActive && detectorMode != VioDetectorMode.XFEAT) {
+            ensureNpuThreadStarted()
         }
         val cam1Exec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread({
@@ -1343,6 +1374,26 @@ class VioRunner(
     internal val vioGray0Pool = ByteArray(GW * GH)
     internal val vioGray0HiPool = ByteArray(stereoPyrW * stereoPyrH)
     internal val vioGray1HiPool = ByteArray(stereoPyrW * stereoPyrH)
+    // Reusable feature-compaction scratch arrays owned exclusively by synchronous `vio-vis`.
+    internal var visKeepPool = BooleanArray(256)
+    internal var visKeepNoFgPool = BooleanArray(256)
+    internal var visKpPool = FloatArray(0)
+    internal var visDescPool = FloatArray(0)
+    internal var visCovPool = FloatArray(0)
+
+    internal fun ensureNpuThreadStarted() {
+        if (npuHandler != null || !tracking) return
+        synchronized(this) {
+            if (npuHandler != null || !tracking) return
+            val tNpu = android.os.HandlerThread("vio-npu", android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
+            npuThread = tNpu
+            val nHandler = android.os.Handler(tNpu.looper)
+            npuHandler = nHandler
+            if (NativeLib.hasSuperVins) {
+                nHandler.post { runCatching { NativeLib.nativePinCurrentThreadToBigVioPrime("vio-npu", -3) } }
+            }
+        }
+    }
 
 
     /** Multi-focus Wide intrinsics curve `K(D)` for per-frame cam1 focus-breathing & VCM center compensation. */
@@ -1536,7 +1587,7 @@ class VioRunner(
     /** Reset cumulative odometer and breadcrumb trail (e.g. on VIO reboot or teardown). */
     fun resetOdometer() {
         odometer.reset()
-        trajectory.clear()
+        clearTrajectory()
     }
 
     /** Seeds `VioOdometer`'s measurement-noise floor from calibrated IMU noise + `T_cam_imu` lever arm. */
@@ -1568,40 +1619,64 @@ class VioRunner(
 
     /** Straight-line displacement from the first trajectory point, metres. */
     fun netMeters(): Double {
-        var first: FloatArray? = null
-        var last: FloatArray? = null
-        for (p in trajectory) {
-            if (p.size < 3 || !p[0].isFinite() || !p[1].isFinite() || !p[2].isFinite()) continue
-            if (first == null) first = p
-            last = p
+        var hasFirst = false
+        var ax = 0f; var ay = 0f; var az = 0f
+        var bx = 0f; var by = 0f; var bz = 0f
+        synchronized(trajectoryLock) {
+            val n = trajectoryCount
+            val head = trajectoryHead
+            for (i in 0 until n) {
+                val b = ((head + i) % TRAJECTORY_CAP) * 3
+                val x = trajectoryXyz[b]
+                val y = trajectoryXyz[b + 1]
+                val z = trajectoryXyz[b + 2]
+                if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+                if (!hasFirst) {
+                    ax = x; ay = y; az = z
+                    hasFirst = true
+                }
+                bx = x; by = y; bz = z
+            }
         }
-        val a = first ?: return 0.0
-        val b = last ?: return 0.0
-        val dx = (b[0]-a[0]).toDouble(); val dy = (b[1]-a[1]).toDouble(); val dz = (b[2]-a[2]).toDouble()
-        return kotlin.math.sqrt(dx*dx + dy*dy + dz*dz)
+        if (!hasFirst) return 0.0
+        val dx = (bx - ax).toDouble(); val dy = (by - ay).toDouble(); val dz = (bz - az).toDouble()
+        return kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
     }
 
-    fun trajectorySize(): Int = trajectory.size
+    fun trajectorySize(): Int = synchronized(trajectoryLock) { trajectoryCount }
 
     /** Snapshot of the tracked path in VIO world metres (x, y, z; +Z is up). */
-    fun trajectoryPoints(): Array<FloatArray> = trajectory.toTypedArray()
+    fun trajectoryPoints(): Array<FloatArray> = synchronized(trajectoryLock) {
+        val n = trajectoryCount
+        val head = trajectoryHead
+        Array(n) { i ->
+            val b = ((head + i) % TRAJECTORY_CAP) * 3
+            floatArrayOf(trajectoryXyz[b], trajectoryXyz[b + 1], trajectoryXyz[b + 2])
+        }
+    }
 
     /** True only when the trajectory has real, finite extent worth drawing. */
     fun trajectoryHasData(): Boolean {
         var finite = 0
-        val min = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
-        val max = floatArrayOf(-Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
-        for (pt in trajectory) {
-            if (pt.size < 3) continue
-            if (!pt[0].isFinite() || !pt[1].isFinite() || !pt[2].isFinite()) continue
-            finite++
-            for (k in 0 until 3) {
-                if (pt[k] < min[k]) min[k] = pt[k]
-                if (pt[k] > max[k]) max[k] = pt[k]
+        var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE; var minZ = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+        synchronized(trajectoryLock) {
+            val n = trajectoryCount
+            val head = trajectoryHead
+            for (i in 0 until n) {
+                val b = ((head + i) % TRAJECTORY_CAP) * 3
+                val x = trajectoryXyz[b]
+                val y = trajectoryXyz[b + 1]
+                val z = trajectoryXyz[b + 2]
+                if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+                finite++
+                if (x < minX) minX = x; if (x > maxX) maxX = x
+                if (y < minY) minY = y; if (y > maxY) maxY = y
+                if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
             }
         }
         if (finite < 2) return false
-        val span = maxOf(max[0] - min[0], max[1] - min[1], max[2] - min[2])
+        val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ)
         return span > 0.003f   // 3 mm of real movement at least
     }
 
@@ -1790,6 +1865,7 @@ class VioRunner(
         internal const val MAX_INTERLEAVED_KLT_FRAMES_60HZ = 2
         internal const val MAX_NPU_REFRESH_GAP_60HZ_SEC = 0.145
         internal const val MAX_NPU_REFRESH_GAP_30HZ_SEC = 0.220
+        internal const val TRAJECTORY_CAP = 4000
         internal val EMPTY_FLOAT_ARRAY = FloatArray(0)
 
         internal fun maxNpuRefreshGapSecForHz(targetHz: Int): Double =

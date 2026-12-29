@@ -73,24 +73,24 @@ class LiveLaserDriftMonitor {
         )
     }
 
-    // Open-addressing spatial hash (power-of-two capacity, load factor <= 0.5, O(1) epoch reset).
-    private val hashEpoch = IntArray(HASH_CAP)
-    private val hashKey = LongArray(HASH_CAP)
-    private val hashVal = IntArray(HASH_CAP)
+    // Open-addressing spatial hash & voxel storage for JVM/Kotlin fallback (lazy-allocated only when nativeHandle == 0L).
+    private var hashEpoch = IntArray(0)
+    private var hashKey = LongArray(0)
+    private var hashVal = IntArray(0)
     private var epoch = 1
 
     // Bounded voxel storage (flat primitive arrays, zero per-voxel object overhead).
-    private val voxX = FloatArray(MAX_VOXELS)
-    private val voxY = FloatArray(MAX_VOXELS)
-    private val voxZ = FloatArray(MAX_VOXELS)
-    private val voxDirX = FloatArray(MAX_VOXELS)
-    private val voxDirY = FloatArray(MAX_VOXELS)
-    private val voxDirZ = FloatArray(MAX_VOXELS)
-    private val voxTanX = FloatArray(MAX_VOXELS)
-    private val voxTanY = FloatArray(MAX_VOXELS)
-    private val voxTanZ = FloatArray(MAX_VOXELS)
-    private val voxTsNs = LongArray(MAX_VOXELS)
-    private val voxCount = ShortArray(MAX_VOXELS)
+    private var voxX = FloatArray(0)
+    private var voxY = FloatArray(0)
+    private var voxZ = FloatArray(0)
+    private var voxDirX = FloatArray(0)
+    private var voxDirY = FloatArray(0)
+    private var voxDirZ = FloatArray(0)
+    private var voxTanX = FloatArray(0)
+    private var voxTanY = FloatArray(0)
+    private var voxTanZ = FloatArray(0)
+    private var voxTsNs = LongArray(0)
+    private var voxCount = ShortArray(0)
     private var voxelCount = 0
 
     // Boxless fallback spatial anchor (first-pass running centroid; points > 1 m away ignored).
@@ -100,22 +100,22 @@ class LiveLaserDriftMonitor {
     private var centroidY = 0f
     private var centroidZ = 0f
 
-    // Per-frame zero-allocation scratch buffers.
-    private val frameWx = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameWy = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameWz = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameDx = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameDy = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameDz = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameTx = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameTy = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameTz = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameHasTan = BooleanArray(MAX_QUERY_POINTS_PER_FRAME)
-    private val frameResMm = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+    // Per-frame zero-allocation scratch buffers (lazy-allocated only when Kotlin fallback runs).
+    private var frameWx = FloatArray(0)
+    private var frameWy = FloatArray(0)
+    private var frameWz = FloatArray(0)
+    private var frameDx = FloatArray(0)
+    private var frameDy = FloatArray(0)
+    private var frameDz = FloatArray(0)
+    private var frameTx = FloatArray(0)
+    private var frameTy = FloatArray(0)
+    private var frameTz = FloatArray(0)
+    private var frameHasTan = BooleanArray(0)
+    private var frameResMm = FloatArray(0)
 
     // Signal A: rolling 256-sample cross-pass residual ring buffer.
-    private val crossPassRing = FloatArray(WINDOW_SIZE)
-    private val sortScratch = FloatArray(WINDOW_SIZE)
+    private var crossPassRing = FloatArray(0)
+    private var sortScratch = FloatArray(0)
     private var ringWriteIdx = 0
     private var ringCount = 0
     private var crossPassFrames = 0
@@ -123,7 +123,7 @@ class LiveLaserDriftMonitor {
     private var crossPassWarn = false
 
     // Signal B: debounced stereo-plane delta readout.
-    private val stereoAbsRing = DoubleArray(STEREO_SMOOTH_WINDOW)
+    private var stereoAbsRing = DoubleArray(0)
     private var stereoRingIdx = 0
     private var stereoRingCount = 0
     private var stereoWarnStreak = 0
@@ -131,6 +131,38 @@ class LiveLaserDriftMonitor {
     private var stereoLastDeltaMm = Double.NaN
     private var stereoDisplayMm = Double.NaN
     private var stereoWarn = false
+
+    private fun ensureKotlinFallbackAllocatedLocked() {
+        if (hashEpoch.isEmpty()) {
+            hashEpoch = IntArray(HASH_CAP)
+            hashKey = LongArray(HASH_CAP)
+            hashVal = IntArray(HASH_CAP)
+            voxX = FloatArray(MAX_VOXELS)
+            voxY = FloatArray(MAX_VOXELS)
+            voxZ = FloatArray(MAX_VOXELS)
+            voxDirX = FloatArray(MAX_VOXELS)
+            voxDirY = FloatArray(MAX_VOXELS)
+            voxDirZ = FloatArray(MAX_VOXELS)
+            voxTanX = FloatArray(MAX_VOXELS)
+            voxTanY = FloatArray(MAX_VOXELS)
+            voxTanZ = FloatArray(MAX_VOXELS)
+            voxTsNs = LongArray(MAX_VOXELS)
+            voxCount = ShortArray(MAX_VOXELS)
+            frameWx = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameWy = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameWz = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameDx = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameDy = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameDz = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameTx = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameTy = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameTz = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameHasTan = BooleanArray(MAX_QUERY_POINTS_PER_FRAME)
+            frameResMm = FloatArray(MAX_QUERY_POINTS_PER_FRAME)
+            crossPassRing = FloatArray(WINDOW_SIZE)
+            sortScratch = FloatArray(WINDOW_SIZE)
+        }
+    }
 
     // Lock-free published snapshot for OverlayView.onDraw().
     @Volatile var latest: Snapshot = EMPTY_SNAPSHOT
@@ -152,7 +184,7 @@ class LiveLaserDriftMonitor {
         }
         synchronized(lock) {
             if (epoch == Int.MAX_VALUE) {
-                hashEpoch.fill(0)
+                if (hashEpoch.isNotEmpty()) hashEpoch.fill(0)
                 epoch = 1
             } else {
                 epoch++
@@ -210,6 +242,131 @@ class LiveLaserDriftMonitor {
         if (camOffset >= 0 && camCount >= MIN_POINTS_PER_FRAME) {
             feedPointsCamMm(result.data, camOffset, camCount, poseWorldToCam, timestampNs, scanBox)
         }
+    }
+
+    /**
+     * Fused single-JNI entry point for [FrameProcessor]: projects `LASER_CAM` to world metres
+     * (when [wantWorldMeters]) and optionally feeds Signal A cross-pass drift (when [feedDrift])
+     * in ONE `nativeProjectLaserWorldAndFeedDrift` crossing instead of two.
+     *
+     * Always allocates a fresh `FloatArray` for [wantWorldMeters] so the returned buffer can be
+     * safely handed across threads into `FusionPreviewView.queue`.
+     */
+    fun projectLaserWorldAndOptionallyFeedDrift(
+        result: FrameResult,
+        poseWorldToCam: RigidPose,
+        timestampNs: Long,
+        scanBox: TargetTracker3D.Anchor?,
+        feedDrift: Boolean,
+        wantWorldMeters: Boolean,
+    ): FloatArray? {
+        var camOffset = -1
+        var camCount = 0
+        result.forEachLayer { kind, stride, count, offset ->
+            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOffset < 0) {
+                camOffset = offset
+                camCount = count
+            }
+        }
+        if (camOffset < 0 || camCount <= 0) return null
+        val doFeed = feedDrift && camCount >= MIN_POINTS_PER_FRAME
+        if (!doFeed && !wantWorldMeters) return null
+
+        val hasNative = runCatching { NativeLib.hasSuperVins }.getOrDefault(false)
+        if (hasNative) {
+            val outBuf = if (wantWorldMeters) FloatArray(camCount * 3) else null
+            if (doFeed && nativeHandle != 0L) {
+                synchronized(lock) {
+                    val boxArr = if (scanBox != null) {
+                        nativeBox7[0] = scanBox.wx
+                        nativeBox7[1] = scanBox.wy
+                        nativeBox7[2] = scanBox.wz
+                        nativeBox7[3] = scanBox.halfX
+                        nativeBox7[4] = scanBox.halfY
+                        nativeBox7[5] = scanBox.halfZ
+                        nativeBox7[6] = scanBox.yawRad
+                        nativeBox7
+                    } else null
+                    val kept = runCatching {
+                        NativeLib.nativeProjectLaserWorldAndFeedDrift(
+                            handle = nativeHandle,
+                            frameData = result.data,
+                            frameLength = result.length,
+                            camOffset = camOffset,
+                            camCount = camCount,
+                            clipMinMm = 0f,
+                            clipMaxMm = 0f,
+                            poseR9 = poseWorldToCam.r,
+                            poseT3 = poseWorldToCam.t,
+                            timestampNs = timestampNs,
+                            scanBox7 = boxArr,
+                            feedDrift = true,
+                            outWorldMeters = outBuf,
+                            outMetrics9 = nativeMetrics9,
+                        )
+                    }.getOrDefault(-1)
+                    if (kept >= 0) {
+                        latest = unpackNativeSnapshot(nativeMetrics9)
+                        if (outBuf == null || kept <= 0) return null
+                        return if (kept * 3 == outBuf.size) outBuf else outBuf.copyOf(kept * 3)
+                    }
+                }
+            } else if (wantWorldMeters && outBuf != null) {
+                val kept = runCatching {
+                    NativeLib.nativeProjectLaserWorldAndFeedDrift(
+                        handle = 0L,
+                        frameData = result.data,
+                        frameLength = result.length,
+                        camOffset = camOffset,
+                        camCount = camCount,
+                        clipMinMm = 0f,
+                        clipMaxMm = 0f,
+                        poseR9 = poseWorldToCam.r,
+                        poseT3 = poseWorldToCam.t,
+                        timestampNs = 0L,
+                        scanBox7 = null,
+                        feedDrift = false,
+                        outWorldMeters = outBuf,
+                        outMetrics9 = null,
+                    )
+                }.getOrDefault(-1)
+                if (kept >= 0) {
+                    if (doFeed) {
+                        feedPointsCamMm(result.data, camOffset, camCount, poseWorldToCam, timestampNs, scanBox)
+                    }
+                    if (kept <= 0) return null
+                    return if (kept * 3 == outBuf.size) outBuf else outBuf.copyOf(kept * 3)
+                }
+            }
+        }
+
+        if (doFeed) {
+            feedPointsCamMm(result.data, camOffset, camCount, poseWorldToCam, timestampNs, scanBox)
+        }
+        if (!wantWorldMeters) return null
+        val r = poseWorldToCam.r
+        val t = poseWorldToCam.t
+        val r0 = r[0]; val r1 = r[1]; val r2 = r[2]
+        val r3 = r[3]; val r4 = r[4]; val r5 = r[5]
+        val r6 = r[6]; val r7 = r[7]; val r8 = r[8]
+        val tx = t[0]; val ty = t[1]; val tz = t[2]
+        val pts = FloatArray(camCount * 3)
+        val data = result.data
+        var w = 0
+        for (i in 0 until camCount) {
+            val base = camOffset + i * 3
+            val lx = data[base] * 0.001
+            val ly = data[base + 1] * 0.001
+            val lz = data[base + 2] * 0.001
+            if (!lx.isFinite() || !ly.isFinite() || !lz.isFinite() || lz <= 0.04 || lz > 4.0) continue
+            val dx = lx - tx
+            val dy = ly - ty
+            val dz = lz - tz
+            pts[w++] = (r0 * dx + r3 * dy + r6 * dz).toFloat()
+            pts[w++] = (r1 * dx + r4 * dy + r7 * dz).toFloat()
+            pts[w++] = (r2 * dx + r5 * dy + r8 * dz).toFloat()
+        }
+        return if (w >= 3) (if (w == pts.size) pts else pts.copyOf(w)) else null
     }
 
     /**
@@ -286,6 +443,7 @@ class LiveLaserDriftMonitor {
         val boxSin = if (useBox && boxYaw != 0.0) sin(boxYaw) else 0.0
 
         synchronized(lock) {
+            ensureKotlinFallbackAllocatedLocked()
             // 1. Subsample up to MAX_QUERY_POINTS_PER_FRAME evenly spaced valid points along stripe.
             val stride = max(1, (pointCount + MAX_QUERY_POINTS_PER_FRAME - 1) / MAX_QUERY_POINTS_PER_FRAME)
             var m = 0
@@ -630,6 +788,7 @@ class LiveLaserDriftMonitor {
         }
 
         synchronized(lock) {
+            if (stereoAbsRing.isEmpty()) stereoAbsRing = DoubleArray(STEREO_SMOOTH_WINDOW)
             stereoLastDeltaMm = deltaMedianMm
             val absDelta = abs(deltaMedianMm)
             stereoAbsRing[stereoRingIdx] = absDelta

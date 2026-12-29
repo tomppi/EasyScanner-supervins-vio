@@ -23,8 +23,13 @@ void main() {
     }
     barrier();
 
+    // Compute subgroup count from `gl_SubgroupSize` rather than `gl_NumSubgroups`:
+    // Qualcomm Adreno 740 Vulkan 1.3 driver miscompiles `gl_NumSubgroups` to 1 with
+    // SPIR-V 1.6 `LocalSizeId` even when `gl_SubgroupSize == 64` (`256 / 64 == 4`),
+    // which silently dropped histogram bins 64..255.
+    uint n_sg = (gl_WorkGroupSize.x + gl_SubgroupSize - 1u) / gl_SubgroupSize;
     uint peak = 0u;
-    for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+    for (uint sg = 0u; sg < n_sg; ++sg) {
         peak = max(peak, s_sg_max[sg]);
     }
 
@@ -45,7 +50,7 @@ void main() {
 
     if (tid == 0u) {
         uint above = 0u;
-        for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+        for (uint sg = 0u; sg < n_sg; ++sg) {
             above += s_sg_sum[sg];
         }
         bool ok = (f_peak >= max(f_thresh, 1.0)) && (above >= min_points);

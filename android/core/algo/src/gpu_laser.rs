@@ -1128,7 +1128,7 @@ pub struct GpuLaserPass1 {
     full_subgroups: bool,
     subgroup_size: u32,
 
-    // Persistent grow-only buffers (bindings 0..=9)
+    // Persistent grow-only buffers (bindings 0..=10)
     y_buf: MappedBuf,
     uv_buf: MappedBuf,
     roi_buf: MappedBuf,
@@ -1139,6 +1139,7 @@ pub struct GpuLaserPass1 {
     peaks_buf: MappedBuf,
     steger_kern_buf: MappedBuf,
     steger_pts_buf: MappedBuf,
+    col_sat_buf: MappedBuf,
 
     last_push: PushConstants,
     pub device_name: String,
@@ -1151,6 +1152,7 @@ pub struct GpuLaserPass1 {
     pub last_steger_ran: bool,
     pub last_full_width_roi: bool,
     pub last_rows: u32,
+    pub last_ts_sampled: bool,
     pub last_fill_gpu_ms: f32,
     pub last_pass1_gpu_ms: f32,
     pub last_row_pk_gpu_ms: f32,
@@ -1159,6 +1161,7 @@ pub struct GpuLaserPass1 {
     pub last_col_sat_gpu_ms: f32,
     pub last_col_pk_gpu_ms: f32,
     pub last_steger_gpu_ms: f32,
+    ts_frame_counter: u64,
     descriptors_dirty: bool,
 }
 
@@ -1680,6 +1683,7 @@ impl GpuLaserPass1 {
             peaks_buf: MappedBuf::default(),
             steger_kern_buf: MappedBuf::default(),
             steger_pts_buf: MappedBuf::default(),
+            col_sat_buf: MappedBuf::default(),
             last_push: PushConstants::default(),
             device_name,
             readback_cached: false,
@@ -1691,6 +1695,7 @@ impl GpuLaserPass1 {
             last_steger_ran: false,
             last_full_width_roi: false,
             last_rows: 0,
+            last_ts_sampled: false,
             last_fill_gpu_ms: 0.0,
             last_pass1_gpu_ms: 0.0,
             last_row_pk_gpu_ms: 0.0,
@@ -1699,6 +1704,7 @@ impl GpuLaserPass1 {
             last_col_sat_gpu_ms: 0.0,
             last_col_pk_gpu_ms: 0.0,
             last_steger_gpu_ms: 0.0,
+            ts_frame_counter: 0,
             descriptors_dirty: true,
         };
 
@@ -1718,7 +1724,7 @@ impl GpuLaserPass1 {
         ) || !ctx.ensure_buf(
             BufSlot::Resp,
             4096,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             MemUsage::DeviceOnly,
         ) || !ctx.ensure_buf(
             BufSlot::Y,
@@ -2048,7 +2054,7 @@ impl GpuLaserPass1 {
             return false;
         }
 
-        let bindings: [VkDescriptorSetLayoutBinding; 10] = std::array::from_fn(|i| {
+        let bindings: [VkDescriptorSetLayoutBinding; 11] = std::array::from_fn(|i| {
             VkDescriptorSetLayoutBinding {
                 binding: i as u32,
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -2146,7 +2152,7 @@ impl GpuLaserPass1 {
 
         let pool_size = VkDescriptorPoolSize {
             ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: 10,
+            descriptor_count: 11,
         };
         let dp_ci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -2366,6 +2372,7 @@ impl GpuLaserPass1 {
             BufSlot::Peaks => self.peaks_buf.cap_bytes,
             BufSlot::StegerKern => self.steger_kern_buf.cap_bytes,
             BufSlot::StegerPts => self.steger_pts_buf.cap_bytes,
+            BufSlot::ColSat => self.col_sat_buf.cap_bytes,
         };
         if cur_cap >= req_bytes {
             return true;
@@ -2452,6 +2459,7 @@ impl GpuLaserPass1 {
             BufSlot::Peaks => std::mem::replace(&mut self.peaks_buf, new_b),
             BufSlot::StegerKern => std::mem::replace(&mut self.steger_kern_buf, new_b),
             BufSlot::StegerPts => std::mem::replace(&mut self.steger_pts_buf, new_b),
+            BufSlot::ColSat => std::mem::replace(&mut self.col_sat_buf, new_b),
         };
         let mut old = old;
         self.destroy_mapped_buf(&mut old);
@@ -2471,8 +2479,9 @@ impl GpuLaserPass1 {
             VkDescriptorBufferInfo { buffer: self.peaks_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
             VkDescriptorBufferInfo { buffer: self.steger_kern_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
             VkDescriptorBufferInfo { buffer: self.steger_pts_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
+            VkDescriptorBufferInfo { buffer: self.col_sat_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
         ];
-        let writes: [VkWriteDescriptorSet; 10] = std::array::from_fn(|i| VkWriteDescriptorSet {
+        let writes: [VkWriteDescriptorSet; 11] = std::array::from_fn(|i| VkWriteDescriptorSet {
             s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             p_next: ptr::null(),
             dst_set: self.desc_set,
@@ -2666,8 +2675,11 @@ impl GpuLaserPass1 {
         let n_sub = n_bands * sub_per_band;
         let col_peaks_off_u32 = rows * PEAKS_STRIDE_U32;
         let col_sat_off_u32 = col_peaks_off_u32 + w * PEAKS_STRIDE_U32;
-        let col_stats_cap_need = MAX_GPU_SUB_BANDS * w * 3 * 4;
-        let peaks_cap_need = ((h + w) * PEAKS_STRIDE_U32 + 1 + COL_SAT_CAP * 2) * 4;
+        let col_stats_cap_need = MAX_GPU_SUB_BANDS * w * 4 * 4;
+        // `peaks_buf` (HostReadback) holds only row/col peak headers + the 4-byte col_sat counter;
+        // the 8.39 MB col_sat scratch payload lives in `DeviceOnly` `col_sat_buf` (binding 10).
+        let peaks_cap_need = ((h + w) * PEAKS_STRIDE_U32 + 1) * 4;
+        let col_sat_cap_need = COL_SAT_CAP * 2 * 4;
         let steger_kern_cap_need = std::mem::size_of::<GpuStegerUniforms>();
         // Refined vec2(x, y) output per peak slot: (rows + w) * 6 * 8 bytes.
         let steger_pts_cap_need = ((h + w) * 6 * std::mem::size_of::<[f32; 2]>()).max(4096);
@@ -2678,7 +2690,7 @@ impl GpuLaserPass1 {
             && self.ensure_buf(
                 BufSlot::Resp,
                 resp_cap_need,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 MemUsage::DeviceOnly,
             )
             && self.ensure_buf(
@@ -2716,6 +2728,12 @@ impl GpuLaserPass1 {
                 steger_pts_cap_need,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 MemUsage::HostReadback,
+            )
+            && self.ensure_buf(
+                BufSlot::ColSat,
+                col_sat_cap_need,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                MemUsage::DeviceOnly,
             );
         if !ok {
             return None;
@@ -2839,6 +2857,8 @@ impl GpuLaserPass1 {
         // 3. Upload ROI spans [y0..y1) and track active X bounds [roi_x0..roi_x1)
         let roi_dst = unsafe { std::slice::from_raw_parts_mut(self.roi_buf.mapped as *mut [u32; 2], rows) };
         let mut full_width_roi = true;
+        let mut uniform_rect_roi = true;
+        let mut first_span: Option<(usize, usize)> = None;
         let mut roi_x0 = w;
         let mut roi_x1 = 0usize;
         for ry in 0..rows {
@@ -2848,6 +2868,13 @@ impl GpuLaserPass1 {
             if a < b {
                 roi_x0 = roi_x0.min(a);
                 roi_x1 = roi_x1.max(b);
+                match first_span {
+                    None => first_span = Some((a, b)),
+                    Some((fa, fb)) if fa != a || fb != b => uniform_rect_roi = false,
+                    _ => {}
+                }
+            } else {
+                uniform_rect_roi = false;
             }
             if s0 != 0 || (s1 as usize) < w {
                 full_width_roi = false;
@@ -2857,8 +2884,11 @@ impl GpuLaserPass1 {
         if roi_x0 >= roi_x1 {
             roi_x0 = 0;
             roi_x1 = 0;
+            uniform_rect_roi = false;
         }
-        let uv_swap_flags = uv_swap | if full_width_roi { 2 } else { 0 };
+        let uv_swap_flags = uv_swap
+            | if full_width_roi { 2 } else { 0 }
+            | if uniform_rect_roi { 4 } else { 0 };
 
         // Write dynamic params for `laser_hist_thresh` + active column bounds into `hist_buf[256..264]`
         let hist_u32 = unsafe {
@@ -2898,6 +2928,7 @@ impl GpuLaserPass1 {
         self.last_steger_ran = false;
         self.last_full_width_roi = full_width_roi;
         self.last_rows = rows as u32;
+        self.last_ts_sampled = false;
         self.last_fill_gpu_ms = 0.0;
         self.last_pass1_gpu_ms = 0.0;
         self.last_row_pk_gpu_ms = 0.0;
@@ -2963,8 +2994,15 @@ impl GpuLaserPass1 {
         let col_red_wg_x = roi_w1.saturating_sub(roi_w0).div_ceil(64) as u32;
         let col_wg_x = active_cols.div_ceil(64) as u32;
 
+        // Emit GPU hardware timestamp queries + sync readback only on 1/30 logged frames
+        // (matching `LOG_EVERY = 30` in `laser.rs`), avoiding 9x BOTTOM_OF_PIPE pipeline bubbles
+        // and driver query waits on the other 29/30 frames.
+        let ts_frame = self.ts_frame_counter + 1;
+        self.ts_frame_counter = ts_frame;
+        let want_ts = self.query_pool != 0 && (ts_frame == 1 || ts_frame % 30 == 0);
+
         unsafe {
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_reset_query_pool)(self.cmd_buf, self.query_pool, 0, 12);
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
@@ -2981,15 +3019,11 @@ impl GpuLaserPass1 {
                 4,
                 0,
             );
-            if !full_width_roi {
-                (self.fns.cmd_fill_buffer)(
-                    self.cmd_buf,
-                    self.resp_buf.buf,
-                    0,
-                    (rows * resp_stride_bytes) as VkDeviceSize,
-                    0,
-                );
-            }
+            // `resp_buf` (5.53 MB at 1920x1440) no longer needs a per-frame `vkCmdFillBuffer`:
+            // `laser_pass1.comp` overwrites all words overlapping `[sx0, sx1)` (zeroing out-of-span
+            // lanes), `laser_col_reduce.comp` skips via `row_meta` dirty spans, `laser_row_peaks.comp`
+            // bounds-checks `[sx0, sx1)`, and `col_sat_find`/`col_peaks`/`steger_1d` guard `resp_u16`
+            // against `roi_spans[ry]`.
 
             let barrier2 = |src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64| {
                 let mb2 = VkMemoryBarrier2 {
@@ -3028,7 +3062,7 @@ impl GpuLaserPass1 {
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             );
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3060,7 +3094,7 @@ impl GpuLaserPass1 {
             (self.fns.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline);
             (self.fns.cmd_dispatch)(self.cmd_buf, 1, rows as u32, 1);
             comp_barrier();
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3077,7 +3111,7 @@ impl GpuLaserPass1 {
             );
             (self.fns.cmd_dispatch)(self.cmd_buf, rows.div_ceil(64) as u32, 1, 1);
             comp_barrier();
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3109,7 +3143,7 @@ impl GpuLaserPass1 {
             );
             (self.fns.cmd_dispatch)(self.cmd_buf, rows.div_ceil(64) as u32, 1, 1);
             comp_barrier();
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3128,7 +3162,7 @@ impl GpuLaserPass1 {
                 (self.fns.cmd_dispatch)(self.cmd_buf, col_wg_x, 1, 1);
                 comp_barrier();
             }
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3147,7 +3181,7 @@ impl GpuLaserPass1 {
                 (self.fns.cmd_dispatch)(self.cmd_buf, 64, 1, 1);
                 comp_barrier();
             }
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3166,7 +3200,7 @@ impl GpuLaserPass1 {
                 (self.fns.cmd_dispatch)(self.cmd_buf, col_wg_x, 1, 1);
                 comp_barrier();
             }
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3184,7 +3218,7 @@ impl GpuLaserPass1 {
                 );
                 (self.fns.cmd_dispatch)(self.cmd_buf, col_wg_x, 1, 1);
             }
-            if self.query_pool != 0 {
+            if want_ts {
                 (self.fns.cmd_write_timestamp)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3234,15 +3268,18 @@ impl GpuLaserPass1 {
         self.last_dispatch_ms = self.last_s1_wall_ms;
         self.last_steger_wall_ms = 0.0;
         self.last_steger_ran = true;
-        if let Some(d) = self.read_ts_deltas_ms(0, 9) {
-            self.last_fill_gpu_ms = d[0];
-            self.last_pass1_gpu_ms = d[1];
-            self.last_row_pk_gpu_ms = d[2];
-            self.last_col_red_gpu_ms = d[3];
-            self.last_col_sf_gpu_ms = d[4];
-            self.last_col_sat_gpu_ms = d[5];
-            self.last_col_pk_gpu_ms = d[6];
-            self.last_steger_gpu_ms = d[7];
+        if want_ts {
+            if let Some(d) = self.read_ts_deltas_ms(0, 9) {
+                self.last_ts_sampled = true;
+                self.last_fill_gpu_ms = d[0];
+                self.last_pass1_gpu_ms = d[1];
+                self.last_row_pk_gpu_ms = d[2];
+                self.last_col_red_gpu_ms = d[3];
+                self.last_col_sf_gpu_ms = d[4];
+                self.last_col_sat_gpu_ms = d[5];
+                self.last_col_pk_gpu_ms = d[6];
+                self.last_steger_gpu_ms = d[7];
+            }
         }
 
         let steger_total_slots = (rows + w) * 6;
@@ -3302,6 +3339,7 @@ impl GpuLaserPass1 {
         let mut pk = std::mem::take(&mut self.peaks_buf);
         let mut sk = std::mem::take(&mut self.steger_kern_buf);
         let mut sp = std::mem::take(&mut self.steger_pts_buf);
+        let mut csat = std::mem::take(&mut self.col_sat_buf);
         self.destroy_mapped_buf(&mut y);
         self.destroy_mapped_buf(&mut uv);
         self.destroy_mapped_buf(&mut roi);
@@ -3312,6 +3350,7 @@ impl GpuLaserPass1 {
         self.destroy_mapped_buf(&mut pk);
         self.destroy_mapped_buf(&mut sk);
         self.destroy_mapped_buf(&mut sp);
+        self.destroy_mapped_buf(&mut csat);
 
         unsafe {
             if self.query_pool != 0 {
@@ -3412,4 +3451,5 @@ enum BufSlot {
     Peaks,
     StegerKern,
     StegerPts,
+    ColSat,
 }

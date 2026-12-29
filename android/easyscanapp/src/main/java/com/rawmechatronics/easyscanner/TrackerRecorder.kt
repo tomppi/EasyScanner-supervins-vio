@@ -9,13 +9,19 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.Image
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
 import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToLong
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -147,6 +153,18 @@ class TrackerRecorder private constructor(
     private var cornersWriter: BufferedWriter? = null
     private var imuRunning = false
     private var sensorManager: SensorManager? = null
+    private var imuThread: HandlerThread? = null
+    private val imuSb = StringBuilder(64)
+    private var imuCharBuf = CharArray(128)
+    // Single-threaded scratch state owned exclusively by metaIo.
+    private var cachedLaserDir: File? = null
+    private var f32Buf: ByteBuffer = ByteBuffer.allocate(2048 * 3 * 4).order(ByteOrder.LITTLE_ENDIAN)
+    private val metaRowSb = StringBuilder(384)
+    private val metaCornersSb = StringBuilder(1024)
+    private val metaPoseSb = StringBuilder(256)
+    private val metaNameSb = StringBuilder(16)
+    private var metaCharBuf = CharArray(512)
+    private var cornersDirty = false
     @Volatile private var laserFilesWritten = 0
     private val laserImgsWritten = AtomicInteger(0)
     private val laserImgInfoWritten = AtomicBoolean(false)
@@ -188,7 +206,13 @@ class TrackerRecorder private constructor(
         synchronized(imuLock) {
             val w = imuWriter ?: return
             try {
-                w.write("$type,$tsNs,$x,$y,$z\n")
+                imuSb.setLength(0)
+                imuSb.append(type).append(',').append(tsNs).append(',')
+                    .append(x).append(',').append(y).append(',').append(z).append('\n')
+                val len = imuSb.length
+                if (len > imuCharBuf.size) imuCharBuf = CharArray(len)
+                imuSb.getChars(0, len, imuCharBuf, 0)
+                w.write(imuCharBuf, 0, len)
             } catch (_: Exception) {}
         }
     }
@@ -212,6 +236,9 @@ class TrackerRecorder private constructor(
             "tracker-debug/" + dirPrefix + System.currentTimeMillis(),
         )
         dir.mkdirs()
+        cachedLaserDir = null
+        loggedLaserLayer = false
+        cornersDirty = false
         synchronized(framesLock) {
             framesWriter = BufferedWriter(OutputStreamWriter(FileOutputStream(File(dir, "frames.csv")), Charsets.UTF_8))
             framesWriter?.write("frame,ts_ns,scan_on,detected,corners,cam_x,cam_y,cam_z,roll,pitch,yaw,distance,reproj_rms,fx,fy,cx,cy,laser_state,laser_points,proc_ms,laser_cam_count,pose16,vio_pose16,jpeg,focus_d,omega_x,omega_y,omega_z,vel_x,vel_y,vel_z,skew_s\n")
@@ -243,10 +270,20 @@ class TrackerRecorder private constructor(
             ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
         val g = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
             ?: sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        val t = HandlerThread("es-rec-imu").apply { start() }
+        val h = Handler(t.looper)
+        h.post {
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("es-rec-imu", 2)
+                }
+            }
+        }
+        imuThread = t
         sensorManager = sm
         imuRunning = true
-        sm.registerListener(imuListener, a, SensorManager.SENSOR_DELAY_FASTEST)
-        g?.let { sm.registerListener(imuListener, it, SensorManager.SENSOR_DELAY_FASTEST) }
+        sm.registerListener(imuListener, a, SensorManager.SENSOR_DELAY_FASTEST, h)
+        g?.let { sm.registerListener(imuListener, it, SensorManager.SENSOR_DELAY_FASTEST, h) }
     }
 
     private fun stopImu() {
@@ -254,6 +291,9 @@ class TrackerRecorder private constructor(
         imuRunning = false
         try { sensorManager?.unregisterListener(imuListener) } catch (_: Exception) {}
         sensorManager = null
+        imuThread?.quitSafely()
+        try { imuThread?.join(300) } catch (_: InterruptedException) {}
+        imuThread = null
     }
 
     enum class CaptureStatus { SKIPPED, DROPPED, LASER_ONLY, KEYFRAME }
@@ -364,9 +404,10 @@ class TrackerRecorder private constructor(
         val vx = if (velCam != null && velCam.size >= 3) velCam[0] else Float.NaN
         val vy = if (velCam != null && velCam.size >= 3) velCam[1] else Float.NaN
         val vz = if (velCam != null && velCam.size >= 3) velCam[2] else Float.NaN
-        val resultCopy = r.data.copyOf(r.length)
+        val resultCopy = packResultForMeta(r)
         val vioCopy = vioPose?.copyOf()
-        val q8Copy = laserQualityQ8?.takeIf { it.isNotEmpty() }?.copyOf()
+        // Caller guarantees computeLaserCamQualityQ8 returns a fresh ByteArray per frame.
+        val q8Ref = laserQualityQ8?.takeIf { it.isNotEmpty() }
 
         synchronized(enqueueLock) {
             val dir = sessionDir
@@ -418,7 +459,7 @@ class TrackerRecorder private constructor(
                 velY = vy,
                 velZ = vz,
                 skewSec = skewSec,
-                laserQualityQ8 = q8Copy,
+                laserQualityQ8 = q8Ref,
             )
             if (!metaQueue.offer(metaFrame)) {
                 droppedFrames++
@@ -501,32 +542,41 @@ class TrackerRecorder private constructor(
                 val lh = minOf(f.h, LaserCnnNpu.CNN_H) and 1.inv()
                 ensureLaserImgInfoWritten(dir, f.w, f.h, lw, lh)
             }
-            var laserDir: File? = null
             var laserCamCount = 0
-            var poseStr = ""
-            val corners = StringBuilder(1024)
+            var hasPoseStr = false
+            metaPoseSb.setLength(0)
+            metaCornersSb.setLength(0)
             var li = FrameResult.H.LEN
             while (li + 3 <= f.result.size) {
                 val kind = f.result[li].toInt()
                 val stride = f.result[li + 1].toInt()
                 val count = f.result[li + 2].toInt()
                 val off = li + 3
+                if (stride <= 0 || count < 0 || off + stride * count > f.result.size) break
                 if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
-                    val lDir = laserDir ?: File(dir, "laser").apply { mkdirs() }.also { laserDir = it }
+                    val lDir = cachedLaserDir ?: File(dir, "laser").apply { mkdirs() }.also { cachedLaserDir = it }
                     if (!loggedLaserLayer) {
                         loggedLaserLayer = true
                         safeLogI("laser layer first: count=$count dir=${lDir.absolutePath} canWrite=${lDir.canWrite()}")
                     }
-                    val bb = java.nio.ByteBuffer.allocate(count * 3 * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                    for (k in 0 until count * 3) bb.putFloat(f.result[off + k])
+                    val nFloats = count * 3
+                    val nBytes = nFloats * 4
+                    if (f32Buf.capacity() < nBytes) {
+                        f32Buf = ByteBuffer.allocate(maxOf(nBytes, f32Buf.capacity() * 2)).order(ByteOrder.LITTLE_ENDIAN)
+                    }
+                    f32Buf.clear()
+                    val res = f.result
+                    for (k in 0 until nFloats) f32Buf.putFloat(res[off + k])
                     try {
-                        File(lDir, "f%05d.f32".format(Locale.US, idx)).writeBytes(bb.array())
+                        val f32Name = formatFrameFileName(metaNameSb, idx, ".f32")
+                        FileOutputStream(File(lDir, f32Name)).use { it.write(f32Buf.array(), 0, nBytes) }
                         laserCamCount = count
                         laserFilesWritten++
                         val q8 = f.laserQualityQ8
                         if (q8 != null && q8.size == count) {
                             runCatching {
-                                File(lDir, "f%05d.q8".format(Locale.US, idx)).writeBytes(q8)
+                                val q8Name = formatFrameFileName(metaNameSb, idx, ".q8")
+                                File(lDir, q8Name).writeBytes(q8)
                             }.onFailure { e ->
                                 safeLogW("laser q8 write failed idx=$idx count=$count", e)
                             }
@@ -534,26 +584,26 @@ class TrackerRecorder private constructor(
                     } catch (e: Exception) {
                         safeLogW("laser file write failed idx=$idx count=$count", e)
                     }
-                } else if (kind == FrameResult.Layer.POSE && stride == 16) {
-                    val sb = StringBuilder(256)
-                    for (k in 0 until 16) { if (k > 0) sb.append(' '); sb.append(f.result[off + k]) }
-                    poseStr = sb.toString()
+                } else if (kind == FrameResult.Layer.POSE && stride == 16 && count > 0) {
+                    metaPoseSb.setLength(0)
+                    for (k in 0 until 16) { if (k > 0) metaPoseSb.append(' '); metaPoseSb.append(f.result[off + k]) }
+                    hasPoseStr = true
                 } else if (kind == FrameResult.Layer.CORNERS_ID && stride == 3 && count > 0) {
                     for (k in 0 until count) {
                         val b = off + k * 3
-                        corners.append(idx).append(',').append(f.tsNs).append(',')
+                        metaCornersSb.append(idx).append(',').append(f.tsNs).append(',')
                             .append(f.result[b].toInt()).append(',')
                             .append(f.result[b + 1]).append(',')
                             .append(f.result[b + 2]).append('\n')
                     }
                 }
-                if (stride <= 0) break
                 li += 3 + stride * count
             }
             val d = f.result
             fun g(slot: Int) = if (slot < d.size) d[slot] else 0f
-            val row = StringBuilder(160)
-                .append(idx).append(',')
+            val row = metaRowSb
+            row.setLength(0)
+            row.append(idx).append(',')
                 .append(f.tsNs).append(',')
                 .append(g(FrameResult.H.SCAN_ON)).append(',')
                 .append(g(FrameResult.H.DETECTED)).append(',')
@@ -572,44 +622,139 @@ class TrackerRecorder private constructor(
                 .append(g(FrameResult.H.CY)).append(',')
                 .append(g(FrameResult.H.LASER_STATE)).append(',')
                 .append(g(FrameResult.H.LASER_POINTS)).append(',')
-                .append(String.format(Locale.US, "%.2f", f.procMs)).append(',')
-                .append(laserCamCount).append(',')
-                .append(poseStr).append(',')
+            appendFixed(row, f.procMs, 2)
+            row.append(',').append(laserCamCount).append(',')
+            if (hasPoseStr) row.append(metaPoseSb)
+            row.append(',')
             val vp = f.vioPose
-            val sb2 = StringBuilder(256)
             if (vp != null && vp.size == 16) {
-                for (k in 0 until 16) { if (k > 0) sb2.append(' '); sb2.append(vp[k]) }
+                for (k in 0 until 16) { if (k > 0) row.append(' '); row.append(vp[k]) }
             }
-            row.append(sb2.toString())
-            row.append(',').append(f.jpegName)
-            row.append(',').append(if (f.focusD.isFinite() && f.focusD > 0f) String.format(Locale.US, "%.3f", f.focusD) else "")
-            fun appendTwist(v: Float) {
-                row.append(',')
-                if (v.isFinite()) row.append(String.format(Locale.US, "%.5f", v))
-            }
-            appendTwist(f.omegaX)
-            appendTwist(f.omegaY)
-            appendTwist(f.omegaZ)
-            appendTwist(f.velX)
-            appendTwist(f.velY)
-            appendTwist(f.velZ)
+            row.append(',').append(f.jpegName).append(',')
+            if (f.focusD.isFinite() && f.focusD > 0f) appendFixed(row, f.focusD.toDouble(), 3)
+            appendTwist(row, f.omegaX)
+            appendTwist(row, f.omegaY)
+            appendTwist(row, f.omegaZ)
+            appendTwist(row, f.velX)
+            appendTwist(row, f.velY)
+            appendTwist(row, f.velZ)
             row.append(',')
             if (f.skewSec.isFinite() && f.skewSec > 0.0) {
-                row.append(String.format(Locale.US, "%.6f", f.skewSec))
+                appendFixed(row, f.skewSec, 6)
             }
             row.append('\n')
             synchronized(framesLock) {
-                framesWriter?.write(row.toString())
-                if (corners.isNotEmpty()) cornersWriter?.write(corners.toString())
+                framesWriter?.let { writeSb(it, row) }
+                if (metaCornersSb.isNotEmpty()) {
+                    cornersWriter?.let { writeSb(it, metaCornersSb) }
+                    cornersDirty = true
+                }
                 if (savedFrames % 10 == 0) {
                     framesWriter?.flush()
-                    cornersWriter?.flush()
+                    if (cornersDirty) {
+                        cornersWriter?.flush()
+                        cornersDirty = false
+                    }
                 }
             }
             savedFrames++
         } catch (e: Exception) {
             safeLogW("tracker frame write failed", e)
         }
+    }
+
+    /** Copies only header + layers actually persisted by [writeMetaFrame] (`LASER_CAM`, `POSE`, `CORNERS_ID`). */
+    private fun packResultForMeta(r: FrameResult): FloatArray {
+        val len = r.length.coerceAtMost(r.data.size)
+        val hdrLen = minOf(len, FrameResult.H.LEN)
+        val src = r.data
+        var total = hdrLen
+        var li = FrameResult.H.LEN
+        while (li + 3 <= len) {
+            val kind = src[li].toInt()
+            val stride = src[li + 1].toInt()
+            val count = src[li + 2].toInt()
+            if (stride <= 0 || count < 0 || li + 3 + stride * count > len) break
+            val span = 3 + stride * count
+            if ((kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) ||
+                (kind == FrameResult.Layer.POSE && stride == 16 && count > 0) ||
+                (kind == FrameResult.Layer.CORNERS_ID && stride == 3 && count > 0)
+            ) {
+                total += span
+            }
+            li += span
+        }
+        val out = FloatArray(total)
+        System.arraycopy(src, 0, out, 0, hdrLen)
+        var dst = hdrLen
+        li = FrameResult.H.LEN
+        while (li + 3 <= len) {
+            val kind = src[li].toInt()
+            val stride = src[li + 1].toInt()
+            val count = src[li + 2].toInt()
+            if (stride <= 0 || count < 0 || li + 3 + stride * count > len) break
+            val span = 3 + stride * count
+            if ((kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) ||
+                (kind == FrameResult.Layer.POSE && stride == 16 && count > 0) ||
+                (kind == FrameResult.Layer.CORNERS_ID && stride == 3 && count > 0)
+            ) {
+                System.arraycopy(src, li, out, dst, span)
+                dst += span
+            }
+            li += span
+        }
+        return out
+    }
+
+    private fun writeSb(w: BufferedWriter, sb: StringBuilder) {
+        val len = sb.length
+        if (len > metaCharBuf.size) metaCharBuf = CharArray(maxOf(len, metaCharBuf.size * 2))
+        sb.getChars(0, len, metaCharBuf, 0)
+        w.write(metaCharBuf, 0, len)
+    }
+
+    private fun appendTwist(sb: StringBuilder, v: Float) {
+        sb.append(',')
+        if (v.isFinite()) appendFixed(sb, v.toDouble(), 5)
+    }
+
+    private fun appendFixed(sb: StringBuilder, value: Double, decimals: Int) {
+        if (!value.isFinite() || abs(value) >= 1e9) {
+            sb.append(String.format(Locale.US, "%.${decimals}f", value))
+            return
+        }
+        val scale = when (decimals) {
+            2 -> 100L
+            3 -> 1_000L
+            5 -> 100_000L
+            6 -> 1_000_000L
+            else -> {
+                var s = 1L
+                repeat(decimals) { s *= 10L }
+                s
+            }
+        }
+        val scaled = (abs(value) * scale).roundToLong()
+        if (value < 0.0 && scaled != 0L) sb.append('-')
+        val intPart = scaled / scale
+        val fracPart = scaled % scale
+        sb.append(intPart).append('.')
+        var div = scale / 10L
+        while (div >= 1L) {
+            sb.append(('0'.code + ((fracPart / div) % 10L).toInt()).toChar())
+            div /= 10L
+        }
+    }
+
+    private fun formatFrameFileName(sb: StringBuilder, idx: Int, ext: String): String {
+        sb.setLength(0)
+        sb.append('f')
+        if (idx < 10_000) sb.append('0')
+        if (idx < 1_000) sb.append('0')
+        if (idx < 100) sb.append('0')
+        if (idx < 10) sb.append('0')
+        sb.append(idx).append(ext)
+        return sb.toString()
     }
 
     fun stop() {

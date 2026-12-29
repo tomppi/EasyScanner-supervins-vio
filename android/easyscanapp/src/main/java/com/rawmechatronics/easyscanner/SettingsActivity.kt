@@ -598,14 +598,39 @@ class SettingsActivity : AppCompatActivity() {
             val resPill = if (st.maxLongSide == 0) "Max ▾" else "${st.maxLongSide} px ▾"
             addActionRow(
                 scannerCard,
-                title = "Capture Resolution",
-                subtitle = resEntries.getOrElse(resIdx) { resPill },
+                title = "Laser / Wide Resolution",
+                subtitle = "${resEntries.getOrElse(resIdx) { resPill }} · Wide laser capture (2× sharper at 1920×1440)",
                 pillText = resPill,
             ) {
-                showObsidianPickerSheet("Capture Resolution", resEntries, resIdx) { which ->
+                showObsidianPickerSheet("Laser / Wide Resolution", resEntries, resIdx) { which ->
                     prefs.edit().putString("max_long_side", resValues[which]).apply()
                     rebuild()
                 }
+            }
+
+            val uwResEntries = resources.getStringArray(R.array.uw_long_side_labels)
+            val uwResValues = resources.getStringArray(R.array.uw_long_side_values)
+            val uwResIdx = uwResValues.indexOf(st.uwMaxLongSide.toString()).coerceAtLeast(0)
+            val uwResPill = if (st.uwMaxLongSide == 0) "Match ▾" else "${st.uwMaxLongSide} px ▾"
+            addActionRow(
+                scannerCard,
+                title = "VIO / Ultrawide Resolution",
+                subtitle = "Locks Stereo VIO + Ultrawide independently of Wide laser (960 px keeps 60 Hz VIO unchanged)",
+                pillText = uwResPill,
+            ) {
+                showObsidianPickerSheet("VIO / Ultrawide Resolution", uwResEntries, uwResIdx) { which ->
+                    prefs.edit().putString("uw_max_long_side", uwResValues[which]).apply()
+                    rebuild()
+                }
+            }
+
+            addSwitchRow(
+                scannerCard,
+                title = "Skip Preview During Laser Scan",
+                subtitle = "Drops live Wide camera preview while scanning (draws live laser + 3D box on black for higher FPS)",
+                checked = st.skipPreviewDuringScan,
+            ) { checked ->
+                prefs.edit().putBoolean("skip_preview_during_scan", checked).apply()
             }
 
             val fpsEntries = resources.getStringArray(R.array.fps_labels)

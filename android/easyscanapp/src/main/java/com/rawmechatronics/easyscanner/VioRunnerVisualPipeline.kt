@@ -245,14 +245,20 @@ fun VioRunner.dispatchVisualFramePair(
         u0Bytes.isNotEmpty() && v0Bytes.isNotEmpty() &&
         uv0Stride > 0 && uv0PixStride > 0
 
-    fun copyIntoSlot(slot: PairPlaneSlot): PendingStereoFrame {
+    fun copyIntoSlot(slot: PairPlaneSlot, copyY1Full: Boolean): PendingStereoFrame {
         if (slot.y0.size != y0Bytes.size) slot.y0 = ByteArray(y0Bytes.size)
         System.arraycopy(y0Bytes, 0, slot.y0, 0, y0Bytes.size)
         val y1Copy = if (y1Bytes != null) {
             if (y1Bytes.size > stereoPyrW * stereoPyrH) {
-                if (slot.y1Full.size != y1Bytes.size) slot.y1Full = ByteArray(y1Bytes.size)
-                System.arraycopy(y1Bytes, 0, slot.y1Full, 0, y1Bytes.size)
-                slot.y1Full
+                if (copyY1Full) {
+                    if (slot.y1Full.size != y1Bytes.size) slot.y1Full = ByteArray(y1Bytes.size)
+                    System.arraycopy(y1Bytes, 0, slot.y1Full, 0, y1Bytes.size)
+                    slot.y1Full
+                } else {
+                    // Immediate fast path: borrow FrameProcessor's 2-slot `wideFullYPools` ref
+                    // directly (~8 ms vio-vis processing << 33 ms 2-slot wrap) to skip 2.76 MB memcpy.
+                    y1Bytes
+                }
             } else {
                 if (slot.y1.size != y1Bytes.size) slot.y1 = ByteArray(y1Bytes.size)
                 System.arraycopy(y1Bytes, 0, slot.y1, 0, y1Bytes.size)
@@ -290,13 +296,13 @@ fun VioRunner.dispatchVisualFramePair(
         if (visualBusy.compareAndSet(false, true)) {
             pendingStereoPair = null
             lastVisualDispatchTs = timestampSec
-            copyIntoSlot(pairSlots[activePairSlot])
+            copyIntoSlot(pairSlots[activePairSlot], copyY1Full = false)
         } else {
             // Copy into the standby slot (never touching activePairSlot owned by vio-vis)
             // so 60 Hz camera ring wraps cannot corrupt the rescued Tick-3 pair.
             val existing = pendingStereoPair
             if (existing == null || timestampSec > existing.timestampSec) {
-                pendingStereoPair = copyIntoSlot(pairSlots[1 - activePairSlot])
+                pendingStereoPair = copyIntoSlot(pairSlots[1 - activePairSlot], copyY1Full = true)
             }
             null
         }
@@ -375,12 +381,14 @@ internal fun VioRunner.detectAndMaskFeatures(
     timestampNs: Long, timestampSec: Double,
     gray640Scratch: ByteArray,
     clearNpuBusyOnExit: Boolean = true,
+    useVisPools: Boolean = false,
 ): DetectedFeatureBatch? {
     val tFeat0 = System.nanoTime()
     val mode = detectorMode
     val activeCrop = if (stereoVioCamera != null) uwFovCrop else 1.0f
     var feat: FloatArray? = null
     var covs: FloatArray? = null
+    var hasInlineCovs = false
     var directKp: FloatArray? = null
     var directDesc: FloatArray? = null
     var racoInferMs = 0.0
@@ -485,9 +493,13 @@ internal fun VioRunner.detectAndMaskFeatures(
             ) ?: SpTflite.features(sHandle, ensureGray640())
             val fn = feat?.firstOrNull()?.toInt() ?: 0
             if (feat != null && fn > 0 && feat.size >= 1 + fn * 69) {
-                covs = feat.copyOfRange(1 + fn * 66, 1 + fn * 69)
+                // Read inline covariances directly from `feat[1 + fn*66 ..]` during compaction
+                // (avoids per-frame `copyOfRange` allocation on the 60 Hz Unified RaCo hot path).
+                hasInlineCovs = true
+                covs = null
                 detTag = "RaCo"
             } else {
+                hasInlineCovs = false
                 covs = null
                 detTag = VioDetectorMode.XFEAT.shortLabel
             }
@@ -515,8 +527,14 @@ internal fun VioRunner.detectAndMaskFeatures(
     val fgMask = fgKeepMask
     val fgW = fgKeepW
     val fgH = fgKeepH
-    val keep = BooleanArray(n)
-    val keepNoFg = BooleanArray(n)
+    val keep = if (useVisPools) {
+        if (visKeepPool.size < n) visKeepPool = BooleanArray(n)
+        visKeepPool
+    } else BooleanArray(n)
+    val keepNoFg = if (useVisPools) {
+        if (visKeepNoFgPool.size < n) visKeepNoFgPool = BooleanArray(n)
+        visKeepNoFgPool
+    } else BooleanArray(n)
     var nKeep = 0
     var nKeepNoFg = 0
     for (i in 0 until n) {
@@ -551,6 +569,8 @@ internal fun VioRunner.detectAndMaskFeatures(
     }
 
     val covSrc = covs
+    val haveCov = (covSrc != null && covSrc.size >= n * 3) || (hasInlineCovs && packed.size >= 1 + n * 69)
+    val inlineCovOff = 1 + n * 66
     val kpOut: FloatArray
     val descOut: FloatArray
     val covOut: FloatArray?
@@ -559,21 +579,53 @@ internal fun VioRunner.detectAndMaskFeatures(
         descOut = directDesc
         covOut = if (covSrc != null && covSrc.size == n * 3) covSrc else null
     } else {
-        kpOut = FloatArray(nKeep * 2)
-        descOut = FloatArray(nKeep * 64)
-        covOut = if (covSrc != null && covSrc.size >= n * 3) FloatArray(nKeep * 3) else null
-        var w = 0
-        for (i in 0 until n) {
-            if (!useKeep[i]) continue
-            kpOut[w * 2] = packed[1 + i * 2]
-            kpOut[w * 2 + 1] = packed[2 + i * 2]
-            System.arraycopy(packed, 1 + n * 2 + i * 64, descOut, w * 64, 64)
-            if (covOut != null && covSrc != null) {
-                covOut[w * 3] = covSrc[i * 3]
-                covOut[w * 3 + 1] = covSrc[i * 3 + 1]
-                covOut[w * 3 + 2] = covSrc[i * 3 + 2]
+        val kpLen = nKeep * 2
+        val descLen = nKeep * 64
+        val covLen = nKeep * 3
+        kpOut = if (useVisPools) {
+            if (visKpPool.size != kpLen) visKpPool = FloatArray(kpLen)
+            visKpPool
+        } else FloatArray(kpLen)
+        descOut = if (useVisPools) {
+            if (visDescPool.size != descLen) visDescPool = FloatArray(descLen)
+            visDescPool
+        } else FloatArray(descLen)
+        covOut = if (haveCov) {
+            if (useVisPools) {
+                if (visCovPool.size != covLen) visCovPool = FloatArray(covLen)
+                visCovPool
+            } else FloatArray(covLen)
+        } else null
+        if (nKeep == n) {
+            System.arraycopy(packed, 1, kpOut, 0, kpLen)
+            System.arraycopy(packed, 1 + n * 2, descOut, 0, descLen)
+            if (covOut != null) {
+                if (covSrc != null) {
+                    System.arraycopy(covSrc, 0, covOut, 0, covLen)
+                } else {
+                    System.arraycopy(packed, inlineCovOff, covOut, 0, covLen)
+                }
             }
-            w++
+        } else {
+            var w = 0
+            for (i in 0 until n) {
+                if (!useKeep[i]) continue
+                kpOut[w * 2] = packed[1 + i * 2]
+                kpOut[w * 2 + 1] = packed[2 + i * 2]
+                System.arraycopy(packed, 1 + n * 2 + i * 64, descOut, w * 64, 64)
+                if (covOut != null) {
+                    if (covSrc != null) {
+                        covOut[w * 3] = covSrc[i * 3]
+                        covOut[w * 3 + 1] = covSrc[i * 3 + 1]
+                        covOut[w * 3 + 2] = covSrc[i * 3 + 2]
+                    } else {
+                        covOut[w * 3] = packed[inlineCovOff + i * 3]
+                        covOut[w * 3 + 1] = packed[inlineCovOff + i * 3 + 1]
+                        covOut[w * 3 + 2] = packed[inlineCovOff + i * 3 + 2]
+                    }
+                }
+                w++
+            }
         }
     }
     val frameMaskMs = (System.nanoTime() - tMask0) / 1e6
@@ -584,7 +636,7 @@ internal fun VioRunner.detectAndMaskFeatures(
         desc = descOut,
         cov = covOut,
         rawPacked = packed,
-        rawCovs = covs,
+        rawCovs = covs ?: if (hasInlineCovs && nKeep == n) covOut else null,
         rawDetN = n,
         nKeep = nKeep,
         detectorTag = detTag,
@@ -871,6 +923,7 @@ internal fun VioRunner.runVisualFrame(
             timestampNs = timestampNs, timestampSec = timestampSec,
             gray640Scratch = vioGray0Pool,
             clearNpuBusyOnExit = false,
+            useVisPools = true,
         )
         if (batch == null) {
             tFeatMs = (System.nanoTime() - tSyncFeat0) / 1e6

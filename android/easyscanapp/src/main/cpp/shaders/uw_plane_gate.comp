@@ -586,6 +586,11 @@ void main() {
       extractBandCandidates(profLen, po, bu, bv, tx, ty, wideParallelToEpi, invSmWsum, foundN);
     }
     barrier();
+    // Both `validJob` and `s_hasClose` (written by tid==0 before the barrier above) are
+    // 100% workgroup-uniform, so exiting early skips up to 12 wasted barriers per ray.
+    if (!validJob || s_hasClose != 0u) {
+      break;
+    }
   }
 
   if (inBounds && tid == 0u) {

@@ -210,7 +210,8 @@ struct BackendJob {
   double stereo_ms = 0.0;
   std::vector<int> t_ids;
   std::vector<cv::Point2f> t_kp;
-  std::vector<std::vector<float>> t_desc;
+  std::vector<float> t_desc;
+  std::vector<uint8_t> t_desc_valid;
   std::vector<Eigen::Vector3f> t_cov;
   std::vector<float> raw_kp;
   std::vector<float> raw_desc;
@@ -243,8 +244,8 @@ struct StereoMatchJob {
   Eigen::Vector3d vel_cam0 = Eigen::Vector3d::Zero();
   std::map<int, Eigen::Vector3d> predicted_pts;
   std::unordered_set<int> new_born_ids;
-  std::vector<cv::Mat> pyr0;
-  std::vector<cv::Mat> pyr1;
+  supervins::VioPyr pyr0;
+  supervins::VioPyr pyr1;
   int pyr_levels = 3;
 };
 
@@ -303,6 +304,7 @@ struct VioState {
   std::vector<float> landmarks_world_xyz;
   std::vector<float> landmarks_world_cov6; // 6 floats/pt: symmetric Sigma_3D [xx,xy,xz,yy,yz,zz] (m^2)
   std::vector<float> live_landmarks_world_xyz;
+  std::atomic<int64_t> last_landmarks_query_ns{0};
   bool stereo_active = false;
   std::deque<PoseSnapshot> state_history;
   std::map<int, Eigen::Vector3d> predicted_pts_snapshot;
@@ -415,9 +417,9 @@ struct VioState {
   cv::Mat stereo_pre_saved_g0;
   cv::Mat stereo_pre_saved_g1;
   std::vector<cv::Mat> pre_gray_pool;
-  std::vector<cv::Mat> cam0_pyr;
-  std::vector<cv::Mat> stereo_pyr0;
-  std::vector<cv::Mat> stereo_pyr1;
+  supervins::VioPyr cam0_pyr;
+  supervins::VioPyr stereo_pyr0;
+  supervins::VioPyr stereo_pyr1;
 
   // Stage-2 pipelined `stereo0 <-> stereo1` PyrLK worker (`vio-st-match` on BIG_VIO): runs 100%
   // of stereo matching off `vio-vis` (PRIME) before handing completed packets to `vio-backend`.

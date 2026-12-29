@@ -526,11 +526,16 @@ def load_session_laser_frames_py(
 def refine_laser_plane_post_ba(
     session_dir: Path,
     prefer_cnn_laser: bool = True,
+    scan_box_aabb6: Optional[Sequence[float]] = None,
 ) -> Optional[Dict]:
     """
-    Session-only 3-DoF rigid laser plane refinement anchored to BA 3D landmarks (`ba_object_points.ply`),
+    Session-only rigid laser plane refinement anchored to BA 3D landmarks (`ba_object_points.ply`),
     with exact rolling-shutter compensation matching C++ `LaserPostBaRefiner`.
-    Never modifies phone calibration files.
+    First attempts the Zero-EIV 1-DoF BA-desk baseline refiner (locks calibrated normal `n0` and
+    solves the exact ray-plane baseline offset on the dominant horizontal BA support plane so
+    noisy 3D BA errors cannot induce EIV tilt or height drift). Falls back cleanly to the 3-DoF
+    Cauchy-IRLS plane solver when no horizontal support plane is present or the laser mount moved
+    by more than 3 mm. Never modifies phone calibration files.
     """
     ba_pts, ba_cov6 = load_ba_points_with_cov_meters(session_dir / "ba_object_points.ply")
     if ba_pts is None or len(ba_pts) < 40:
@@ -565,6 +570,167 @@ def refine_laser_plane_post_ba(
     init_baseline_mm = abs(d0) * 1000.0
     if init_baseline_mm < 15.0 or init_baseline_mm > 500.0:
         return None
+
+    # 1b. Zero-EIV 1-DoF BA-Desk Baseline Refiner (`C4`):
+    #     Auto-detects the dominant horizontal opaque support plane from BA landmarks (lowest 40% Z
+    #     within the expanded scan box), intersects RS-unwarped camera rays onto that noise-free
+    #     world plane, and estimates only the 1-DoF baseline shift along the calibrated normal `n0`.
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+
+        if len(ba_pts) >= 120:
+            bp = ba_pts
+            if scan_box_aabb6 is not None and len(scan_box_aabb6) == 6:
+                m_sb = (
+                    (bp[:, 0] >= float(scan_box_aabb6[0]) - 0.15)
+                    & (bp[:, 0] <= float(scan_box_aabb6[3]) + 0.15)
+                    & (bp[:, 1] >= float(scan_box_aabb6[1]) - 0.15)
+                    & (bp[:, 1] <= float(scan_box_aabb6[4]) + 0.15)
+                    & (bp[:, 2] >= float(scan_box_aabb6[2]) - 0.06)
+                    & (bp[:, 2] <= float(scan_box_aabb6[5]) + 0.06)
+                )
+                if int(np.count_nonzero(m_sb)) >= 120:
+                    bp = bp[m_sb]
+
+            z_cut = float(np.percentile(bp[:, 2], 40.0)) + 0.015
+            low_bp = bp[bp[:, 2] <= z_cut]
+            if len(low_bp) >= 80:
+                rng = np.random.default_rng(42)
+                best_cnt = 0
+                best_pl = None
+                sub_low = low_bp[:: max(1, len(low_bp) // 6000)]
+                for _ in range(250):
+                    p0, p1, p2 = sub_low[rng.choice(len(sub_low), 3, replace=False)]
+                    n_c = np.cross(p1 - p0, p2 - p0)
+                    ln = float(np.linalg.norm(n_c))
+                    if ln < 1e-9:
+                        continue
+                    n_c /= ln
+                    if n_c[2] < 0.0:
+                        n_c = -n_c
+                    if n_c[2] < 0.90:
+                        continue
+                    d_c = -float(np.dot(n_c, p0))
+                    cnt = int(np.count_nonzero(np.abs(sub_low @ n_c + d_c) < 0.0030))
+                    if cnt > best_cnt:
+                        best_cnt = cnt
+                        best_pl = (n_c, d_c)
+
+                if best_pl is not None and best_cnt >= 60:
+                    n_t, d_t = best_pl
+                    pin = bp[np.abs(bp @ n_t + d_t) < 0.0035]
+                    if len(pin) >= 60:
+                        cin = pin.mean(axis=0)
+                        _, _, vh = np.linalg.svd(pin - cin, full_matrices=False)
+                        sup_n = vh[-1]
+                        if sup_n[2] < 0.0:
+                            sup_n = -sup_n
+                        sup_d = -float(np.dot(sup_n, cin))
+                        sup_tree = cKDTree(pin)
+
+                        pf_vals: List[float] = []
+                        n_pts_1dof = 0
+                        for _, _, R_wc, p_wc, pts_c, rs in frames[::f_step]:
+                            if len(pts_c) < 12:
+                                continue
+                            ptv, _ = _unwarp_rs_points(
+                                pts_c[:: max(1, len(pts_c) // 160)].astype(np.float64), rs
+                            )
+                            ok = (
+                                np.all(np.isfinite(ptv), axis=1)
+                                & (ptv[:, 2] > 0.12)
+                                & (ptv[:, 2] < 0.50)
+                            )
+                            if not np.any(ok):
+                                continue
+                            ptv = ptv[ok]
+                            pw = ptv @ R_wc.T + p_wc[None, :]
+                            nh = np.abs(pw @ sup_n + sup_d) < 0.008
+                            if not np.any(nh):
+                                continue
+                            ptv = ptv[nh]
+                            pw = pw[nh]
+                            dists, _ = sup_tree.query(pw, k=1, distance_upper_bound=0.012)
+                            nb = np.isfinite(dists) & (dists < 0.012)
+                            if int(np.count_nonzero(nb)) < 4:
+                                continue
+                            ptv = ptv[nb]
+                            dirs_w = (ptv / ptv[:, 2:3]) @ R_wc.T
+                            denom = dirs_w @ sup_n
+                            okr = np.abs(denom) > 0.18
+                            if not np.any(okr):
+                                continue
+                            z_ba = -(float(np.dot(p_wc, sup_n)) + sup_d) / denom[okr]
+                            okz = (z_ba > 0.12) & (z_ba < 0.52)
+                            if not np.any(okz):
+                                continue
+                            ptv_ok = ptv[okr][okz]
+                            p_ba = (ptv_ok / ptv_ok[:, 2:3]) * z_ba[okz, None]
+                            r0 = (p_ba @ n0 + d0) * 1000.0
+                            r0 = r0[np.abs(r0) < 4.0]
+                            if len(r0) >= 3:
+                                pf_vals.append(float(np.median(r0)))
+                                n_pts_1dof += int(len(r0))
+
+                        if len(pf_vals) >= 12 and n_pts_1dof >= 60:
+                            pf_arr = np.asarray(pf_vals, dtype=np.float64)
+                            pf_med = float(np.median(pf_arr))
+                            pf_se = (
+                                1.4826
+                                * float(np.median(np.abs(pf_arr - pf_med)))
+                                / math.sqrt(len(pf_arr))
+                            )
+                            if pf_se <= 0.35 and abs(pf_med) <= 3.0:
+                                sig_thresh = max(0.03, 2.0 * pf_se)
+                                if abs(pf_med) >= sig_thresh:
+                                    d_new_mm = d0 * 1000.0 - pf_med
+                                    d_delta_mm = abs(d_new_mm) - abs(d0 * 1000.0)
+                                    return {
+                                        "accepted": True,
+                                        "method": "1dof_zero_eiv_desk",
+                                        "plane4": [
+                                            float(n0[0]),
+                                            float(n0[1]),
+                                            float(n0[2]),
+                                            float(d_new_mm),
+                                        ],
+                                        "init_err_mm": round(abs(pf_med), 3),
+                                        "final_err_mm": round(pf_se, 3),
+                                        "tilt_deg": 0.0,
+                                        "baseline_delta_mm": round(d_delta_mm, 3),
+                                        "pf_med_mm": round(pf_med, 4),
+                                        "pf_se_mm": round(pf_se, 4),
+                                        "n_frames": int(len(pf_arr)),
+                                        "anchors": int(n_pts_1dof),
+                                        "summary": (
+                                            f"Session 1-DoF BA-desk baseline refined: dB={d_delta_mm:+.2f} mm "
+                                            f"(res={pf_med:+.2f}+/-{pf_se:.2f} mm, {n_pts_1dof} pts/{len(pf_arr)} frames)"
+                                        ),
+                                    }
+                                return {
+                                    "accepted": True,
+                                    "method": "1dof_zero_eiv_desk_verified",
+                                    "plane4": [
+                                        float(n0[0]),
+                                        float(n0[1]),
+                                        float(n0[2]),
+                                        float(d0 * 1000.0),
+                                    ],
+                                    "init_err_mm": round(abs(pf_med), 3),
+                                    "final_err_mm": round(abs(pf_med), 3),
+                                    "tilt_deg": 0.0,
+                                    "baseline_delta_mm": 0.0,
+                                    "pf_med_mm": round(pf_med, 4),
+                                    "pf_se_mm": round(pf_se, 4),
+                                    "n_frames": int(len(pf_arr)),
+                                    "anchors": int(n_pts_1dof),
+                                    "summary": (
+                                        f"Session 1-DoF BA-desk baseline verified: dB=0.00 mm "
+                                        f"(res={pf_med:+.2f}+/-{pf_se:.2f} mm, {n_pts_1dof} pts/{len(pf_arr)} frames)"
+                                    ),
+                                }
+    except Exception:
+        pass
 
     # 2. Collect tight (BA_3D ∩ laser stripe) anchors in RS-unwarped camera frame,
     #    preserving exact normal-projected 3D covariance weight when available.
@@ -1937,7 +2103,6 @@ def _colorize_mesh_ply_in_place(mesh_ply_path: Path, session_dir: Path) -> bool:
     os.replace(tmp, mesh_ply_path)
     return True
 
-
 def export_poisson_mesh_ply(
     core: Any,
     world_xyz_f32_path: Path,
@@ -2127,7 +2292,7 @@ def map_q8_to_cloud_u8(
         stride = max(2, len(rp) // 4_000_000)
         rp = rp[::stride]
         rq = rq[::stride]
-    workers = max(1, min(8, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+    workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
     tree = cKDTree(rp)
     d, idx = tree.query(pts, k=1, workers=workers)
     max_d_m = max(0.0005, float(max_match_mm) * 1e-3)
@@ -2136,6 +2301,60 @@ def map_q8_to_cloud_u8(
     tmp_q = out_q8_path.with_suffix(".u8.tmp")
     out_q8.tofile(str(tmp_q))
     os.replace(tmp_q, out_q8_path)
+    return True
+
+
+def map_frame_quality_to_cloud_f32(
+    world_cam_f32_path: Path,
+    session_dir: Path,
+    out_wf_f32_path: Path,
+    max_match_mm: float = 5.0,
+    num_threads: int = 8,
+) -> bool:
+    """
+    Maps exact per-frame object-quality weights (`w_frame` in `[0.03, 1.0]` written by
+    `micro_lock_frames_6dof_post_p2pl` to `frame_quality_cam.npz`) onto a packed `[N, 3]`
+    float32 camera-center array (`world_cam_f32_path`). Writes packed float32 `[N]` to
+    `out_wf_f32_path` atomically. Returns True on success, False if quality weights are absent.
+    """
+    npz_path = session_dir / "frame_quality_cam.npz"
+    if not world_cam_f32_path.is_file() or not npz_path.is_file():
+        return False
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+    except Exception:
+        return False
+
+    try:
+        data = np.load(str(npz_path))
+        cam_centers = np.asarray(data["cam_centers"], dtype=np.float64)
+        w_frame = np.asarray(data["w_frame"], dtype=np.float32)
+    except Exception:
+        return False
+    if cam_centers.ndim != 2 or cam_centers.shape[1] != 3 or len(cam_centers) < 2 or len(w_frame) != len(cam_centers):
+        return False
+
+    raw_c = np.fromfile(str(world_cam_f32_path), dtype=np.float32)
+    n_pts = raw_c.size // 3
+    if n_pts < 16:
+        return False
+    cams = raw_c[: n_pts * 3].reshape(n_pts, 3).astype(np.float64, copy=False)
+    finite = np.all(np.isfinite(cams), axis=1)
+    out_wf = np.ones(n_pts, dtype=np.float32)
+    if np.any(finite):
+        workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+        tree = cKDTree(cam_centers)
+        max_m = max(0.0005, float(max_match_mm) * 1e-3)
+        dists, idx = tree.query(cams[finite], k=1, distance_upper_bound=max_m, workers=workers)
+        matched = np.isfinite(dists) & (idx < len(w_frame))
+        fin_idx = np.nonzero(finite)[0]
+        if np.any(matched):
+            out_wf[fin_idx[matched]] = np.clip(w_frame[idx[matched]], 0.03, 1.0)
+
+    out_wf_f32_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_wf_f32_path.with_suffix(".f32.tmp")
+    np.ascontiguousarray(out_wf, dtype=np.float32).tofile(str(tmp_p))
+    os.replace(tmp_p, out_wf_f32_path)
     return True
 
 
@@ -2273,7 +2492,7 @@ def estimate_visual_ba_sss_mm(
         d_d = -float(np.dot(n_d, cin))
 
         # Match BA landmarks within 6 mm of laser surface voxels and compute outward normals locally.
-        workers = max(1, min(8, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+        workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
         stree = cKDTree(sp)
         dba, iba = stree.query(ba_pts, k=1, distance_upper_bound=0.006, workers=workers)
         valid_ba = np.nonzero(iba < len(sp))[0]
@@ -2331,6 +2550,175 @@ def estimate_visual_ba_sss_mm(
         return out
 
 
+def estimate_post_p2pl_visual_ba_sss_mm(
+    pts_m: np.ndarray,
+    cam_m: np.ndarray,
+    ba_ply_path: Path,
+    num_threads: int = 8,
+) -> Dict[str, Any]:
+    """
+    Post-P2Pl differential Visual-BA vs Laser subsurface scattering (SSS) penetration estimator.
+    Measures signed normal penetration `(ba_pt - laser_surfel) · n_out` on the final P2Pl-aligned
+    cloud against dense UW+Wide Global BA landmarks (`ba_object_points.ply`), subtracting the opaque
+    horizontal desk bias (`wall_med - desk_med`) so residual pose/baseline offsets cancel cleanly.
+    """
+    out: Dict[str, Any] = {
+        "sss_est_mm": 0.0,
+        "raw_diff_mm": 0.0,
+        "z_sigma": 0.0,
+        "confident": False,
+        "n_desk": 0,
+        "n_wall": 0,
+        "n_obj": 0,
+        "desk_med_mm": None,
+        "wall_med_mm": None,
+        "obj_med_mm": None,
+        "stage": "post_p2pl",
+    }
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+
+        if pts_m is None or cam_m is None or len(pts_m) < 200 or len(cam_m) != len(pts_m):
+            return out
+        ba_pts, _ = load_ba_points_with_cov_meters(ba_ply_path)
+        if ba_pts is None or len(ba_pts) < 120:
+            return out
+
+        workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+        stride = max(1, len(pts_m) // 1_500_000)
+        rp = pts_m[::stride].astype(np.float64, copy=False)
+        rc = cam_m[::stride].astype(np.float64, copy=False)
+        fin = np.all(np.isfinite(rp), axis=1) & np.all(np.isfinite(rc), axis=1)
+        rp = rp[fin]
+        rc = rc[fin]
+        if len(rp) < 200:
+            return out
+
+        # 1.0 mm voxel surfels (min 3 hits)
+        ijk = np.floor(rp * 1000.0).astype(np.int64)
+        ijkr = ijk - ijk.min(axis=0)
+        sy = int(ijkr[:, 1].max()) + 2
+        sz = int(ijkr[:, 2].max()) + 2
+        keys = (ijkr[:, 0] * sy + ijkr[:, 1]) * sz + ijkr[:, 2]
+        _, inv_i, cnts = np.unique(keys, return_inverse=True, return_counts=True)
+        ok = cnts >= 3
+        if int(np.count_nonzero(ok)) < 200:
+            return out
+        ck = cnts[ok].astype(np.float64)
+        sp = np.column_stack([np.bincount(inv_i, weights=rp[:, c])[ok] / ck for c in range(3)])
+        sc = np.column_stack([np.bincount(inv_i, weights=rc[:, c])[ok] / ck for c in range(3)])
+
+        # Dominant horizontal desk plane via RANSAC + SVD on lowest 35% Z
+        z_cut = float(np.percentile(sp[:, 2], 35.0)) + 0.015
+        low_p = sp[sp[:, 2] <= z_cut]
+        if len(low_p) < 100:
+            return out
+        low_p = low_p[:: max(1, len(low_p) // 30_000)]
+        rng = np.random.default_rng(42)
+        best_cnt = 0
+        best_pl = None
+        for _ in range(200):
+            p0, p1, p2 = low_p[rng.choice(len(low_p), 3, replace=False)]
+            n = np.cross(p1 - p0, p2 - p0)
+            ln = float(np.linalg.norm(n))
+            if ln < 1e-9:
+                continue
+            n /= ln
+            if n[2] < 0.0:
+                n = -n
+            if n[2] < 0.90:
+                continue
+            d = -float(np.dot(n, p0))
+            inl = np.abs(low_p @ n + d) < 0.0025
+            cnt = int(np.count_nonzero(inl))
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_pl = (n, d, inl)
+        if best_pl is None or best_cnt < 80:
+            return out
+        n_desk, d_desk, inl_d = best_pl
+        pin = low_p[inl_d]
+        cin = pin.mean(axis=0)
+        _, _, vh = np.linalg.svd(pin - cin, full_matrices=False)
+        n_desk = vh[-1]
+        if n_desk[2] < 0.0:
+            n_desk = -n_desk
+        d_desk = -float(np.dot(n_desk, cin))
+
+        # Vectorized local PCA surfel normals oriented toward cameras
+        tree = cKDTree(sp)
+        dn, inb = tree.query(sp, k=min(16, len(sp)), distance_upper_bound=0.0035, workers=workers)
+        valid = (inb < len(sp)) & np.isfinite(dn)
+        safe = np.where(valid, inb, 0)
+        nb_p = sp[safe]
+        w = valid.astype(np.float64)
+        ws = np.maximum(w.sum(axis=1, keepdims=True), 1.0)
+        mu = (nb_p * w[:, :, None]).sum(axis=1) / ws
+        df = (nb_p - mu[:, None, :]) * w[:, :, None]
+        cov = np.einsum("mki,mkj->mij", df, df) / ws[:, :, None]
+        ev, vec = np.linalg.eigh(cov)
+        nrm = vec[:, :, 0]
+        nrm[np.sum(nrm * (sc - sp), axis=1) < 0.0] *= -1.0
+        planarity = (ev[:, 1] - ev[:, 0]) / np.maximum(ev[:, 2], 1e-12)
+        good_s = (valid.sum(axis=1) >= 8) & (planarity > 0.35)
+
+        # Signed penetration (positive = laser penetrated INTO surface behind visual BA texture)
+        dists, idx = tree.query(ba_pts, k=1, distance_upper_bound=0.0045, workers=workers)
+        hit = np.isfinite(dists) & (idx < len(sp))
+        if not np.any(hit):
+            return out
+        hit_idx = idx[hit]
+        ok_h = good_s[hit_idx]
+        if not np.any(ok_h):
+            return out
+        bp_h = ba_pts[hit][ok_h]
+        sp_h = sp[hit_idx[ok_h]]
+        nm_h = nrm[hit_idx[ok_h]]
+        signed_mm = np.sum((bp_h - sp_h) * nm_h, axis=1) * 1000.0
+        h_above_desk_mm = (sp_h @ n_desk + d_desk) * 1000.0
+        nz_abs = np.abs(nm_h @ n_desk)
+        in_r = np.abs(signed_mm) < 3.5
+
+        m_desk = in_r & (np.abs(h_above_desk_mm) < 4.0) & (nz_abs > 0.85)
+        m_wall = in_r & (h_above_desk_mm > 6.0) & (nz_abs < 0.45)
+        m_obj = in_r & (h_above_desk_mm > 6.0)
+
+        n_d = int(np.count_nonzero(m_desk))
+        n_w = int(np.count_nonzero(m_wall))
+        n_o = int(np.count_nonzero(m_obj))
+        out["n_desk"] = n_d
+        out["n_wall"] = n_w
+        out["n_obj"] = n_o
+        if n_d < 80 or n_w < 25:
+            return out
+
+        desk_med = float(np.median(signed_mm[m_desk]))
+        wall_med = float(np.median(signed_mm[m_wall]))
+        obj_med = float(np.median(signed_mm[m_obj])) if n_o >= 10 else wall_med
+        desk_mad = float(np.median(np.abs(signed_mm[m_desk] - desk_med)))
+        wall_mad = float(np.median(np.abs(signed_mm[m_wall] - wall_med)))
+        diff_mm = wall_med - desk_med
+        se_mm = math.hypot(
+            1.4826 * desk_mad / math.sqrt(n_d),
+            1.4826 * wall_mad / math.sqrt(n_w),
+        )
+        z_sig = diff_mm / max(se_mm, 1e-6)
+        confident = (z_sig >= 2.0) and (diff_mm > 0.08)
+        sss_est = float(np.clip(diff_mm, 0.0, 0.45)) if confident else 0.0
+
+        out["sss_est_mm"] = round(sss_est, 4)
+        out["raw_diff_mm"] = round(diff_mm, 4)
+        out["z_sigma"] = round(z_sig, 2)
+        out["se_mm"] = round(se_mm, 4)
+        out["confident"] = bool(confident)
+        out["desk_med_mm"] = round(desk_med, 4)
+        out["wall_med_mm"] = round(wall_med, 4)
+        out["obj_med_mm"] = round(obj_med, 4)
+        return out
+    except Exception:
+        return out
+
+
 def clean_cloud_anti_knot(
     world_xyz_f32_path: Path,
     world_cam_f32_path: Path,
@@ -2340,32 +2728,44 @@ def clean_cloud_anti_knot(
     voxel_fuse_mm: float = 0.0,
     min_voxel_hits: int = 1,
     sor_k: int = 16,
-    sor_sigma: float = 1.5,
+    sor_sigma: float = 0.0,
     mls_passes: int = 2,
-    mls_radius_mm: float = 2.5,
+    mls_radius_mm: float = 2.2,
     mls_max_shift_mm: float = 1.2,
     num_threads: int = 8,
     world_q8_u8_path: Optional[Path] = None,
-    albedo_step_filter: bool = True,
+    albedo_step_filter: bool = False,
     sss_comp_mm: float = 0.0,
-    sss_wall_only: bool = True,
+    sss_wall_only: bool = False,
+    bilateral_sigma_d_mm: float = 1.00,
+    bilateral_sigma_n_deg: float = 25.0,
+    stripe_1d_filter: bool = True,
+    quad_mls: bool = True,
+    quad_reg: float = 0.03,
+    quad_proxy_mm: float = 0.28,
+    quad_k: int = 160,
+    world_wf_f32_path: Optional[Path] = None,
+    quad_flat_snr: float = 1.6,
+    floater_cull_mm: float = 0.0,
+    preview_stride: int = 1,
+    out_nrm_f32_path: Optional[Path] = None,
+    out_sdist_f32_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Eliminates Poisson coral knots / double-walled noise blisters while preserving 100% of real walls:
-      1. Optional dim-edge suppression (`q8 < 75` within 4 mm of `q8 >= 85`) strips albedo-step spikes
-         without touching uniform dark surfaces.
-      2. Multi-hit voxel fusion (`min_voxel_hits`, with automatic fallback if a scan is sparse)
-         averages duplicate hits and drops single-hit off-wall halo voxels.
-      3. Local radius floater filter (`>= 8` neighbors within `max(2.5, 5.5 * voxel_fuse_mm)`)
-         prunes true isolated floaters without ever wiping sparse vertical walls when a flat desk
-         dominates the scene (replaces global MAD SOR).
-      4. Planarity-gated Moving Least Squares (MLS) pull-to-middle collapses wall scatter onto the
-         local mid-plane while gating by `(l1 - l0) / l2` and clamping shift to `<= mls_max_shift_mm`
-         so 90 deg corners, edges, and fine gaps stay sharp.
-      5. Optional strictly planarity-gated `q8` albedo-step bridge (`lambda0/lambda1 < 0.04`) flattens
-         sharp ink/albedo contrast dipoles using surrounding uniform-albedo wall neighbors.
-      6. Optional Visual-BA SSS outward compensation (`sss_comp_mm`) shifts translucent low/mid-`q8`
-         surfaces outward along camera-oriented surface normals.
+    Zero-drop detail-preserving pure point-cloud denoiser (1D Stripe + QuadMLS-Ray + Uniform SSS):
+      1. Optional voxel fusion / radius floater filter ONLY when explicitly enabled (`voxel_fuse_mm > 0`
+         or `sor_sigma > 0`); default keeps 100% of input points (never hard-deletes shadowed `q8 < 75`
+         groove points).
+      2. Tight-break 1D edge-preserving bilateral filter along each single-frame laser stripe (breaks
+         cleanly at depth steps >= 0.35 mm and 3D gaps >= 2.0 mm, moving strictly along each camera ray).
+      3. Full-neighborhood 2nd-order Quadratic MLS strictly along camera viewing rays (`QuadMLS-Ray`,
+         default `quad_mls=True`): fits a regularized local paraboloid `h(u, v)` per `0.28 mm` proxy cell
+         over up to `k=160` bilateral neighbors (`spatial * depth * normal * cos^2(incidence) * sqrt(density)`),
+         projecting every point strictly along its camera ray so curved details (1-2 mm bumps/grooves) and
+         sharp 90 deg edges survive while translucent PLA laser speckle is averaged flat.
+      4. Optional Visual-BA SSS outward compensation (`sss_comp_mm`) shifts surfaces uniformly outward
+         along camera-oriented surface normals (walls and top when `sss_wall_only=False`, never modulating
+         by `q8` intensity so zero brightness striping occurs).
     """
     t0 = time.time()
     raw_x = np.fromfile(str(world_xyz_f32_path), dtype=np.float32)
@@ -2392,34 +2792,28 @@ def clean_cloud_anti_knot(
         except Exception:
             q_arr = None
 
+    wf_arr: Optional[np.ndarray] = None
+    if world_wf_f32_path is not None and world_wf_f32_path.is_file():
+        try:
+            raw_wf = np.fromfile(str(world_wf_f32_path), dtype=np.float32)
+            if raw_wf.size >= n_in:
+                wf_loaded = raw_wf[:n_in][finite].astype(np.float64)
+                wf_arr = np.clip(np.nan_to_num(wf_loaded, nan=1.0), 0.03, 1.0)
+        except Exception:
+            wf_arr = None
+
     try:
         from scipy.spatial import cKDTree  # type: ignore
         has_kdtree = True
     except Exception:
         has_kdtree = False
-    workers = max(1, min(8, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+    workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
 
-    # 0. Optional dim-edge albedo-step spike filter before voxel fusion:
-    # Only drops dim points (q8 < 75) sitting within 4 mm of a crisp surface (q8 >= 85),
-    # preserving uniform dark objects completely while stripping black-Sharpie/albedo-edge spikes.
+    # 0. Never hard-drop shadowed/dim `q8 < 75` points (Smart Albedo weighting below handles ink
+    #    transitions softly while preserving 100% of shadowed micro-grooves and corners).
     q_edge_dropped = 0
-    if has_kdtree and albedo_step_filter and q_arr is not None and len(pts) > 64:
-        dim_m = q_arr < 75.0
-        hi_m = q_arr >= 85.0
-        n_dim = int(np.count_nonzero(dim_m))
-        if n_dim > 0 and int(np.count_nonzero(hi_m)) >= 64:
-            hi_tree = cKDTree(pts[hi_m])
-            d_hi, _ = hi_tree.query(pts[dim_m], k=1, workers=workers)
-            drop_loc = d_hi < 0.0040
-            if int(np.count_nonzero(drop_loc)) > 0 and (len(pts) - int(np.count_nonzero(drop_loc))) >= 64:
-                keep_q = np.ones(len(pts), dtype=bool)
-                keep_q[np.nonzero(dim_m)[0][drop_loc]] = False
-                q_edge_dropped = int(np.count_nonzero(drop_loc))
-                pts = pts[keep_q]
-                cams = cams[keep_q]
-                q_arr = q_arr[keep_q]
 
-    # 1. Multi-hit voxel fusion (averages duplicate hits & rejects sparse off-wall halo voxels).
+    # 1. Optional multi-hit voxel fusion (off by default when `voxel_fuse_mm <= 0.01`).
     eff_hits = max(1, int(min_voxel_hits))
     vox_mm = float(voxel_fuse_mm)
     if vox_mm > 0.01:
@@ -2450,18 +2844,21 @@ def clean_cloud_anti_knot(
         if q_arr is not None:
             sq = np.bincount(inv_idx, weights=q_arr)
             q_arr = sq[keep] / ck
+        if wf_arr is not None:
+            swf = np.bincount(inv_idx, weights=wf_arr)
+            wf_arr = np.clip(swf[keep] / ck, 0.03, 1.0)
     else:
         pts = pts.copy()
         cams = cams.copy()
         if q_arr is not None:
             q_arr = q_arr.copy()
+        if wf_arr is not None:
+            wf_arr = wf_arr.copy()
 
     after_vox = len(pts)
     sor_dropped = 0
 
-    # 2. Local Radius Floater Filter (100% wall-preserving replacement for global MAD SOR!):
-    # Keeps every point with >= 8 neighbors inside `rad_mm` so sparse vertical walls beside a
-    # hyper-dense flat desk are NEVER carved into holes, while true off-wall specks are stripped.
+    # 2. Optional Local Radius Floater Filter (off by default when `sor_sigma <= 0.0`).
     sig_sor = float(sor_sigma)
     if has_kdtree and int(sor_k) > 0 and sig_sor > 0.0 and len(pts) > 32:
         base_rad_mm = max(2.5, 5.5 * max(0.35, vox_mm if vox_mm > 0.05 else 0.55))
@@ -2477,192 +2874,592 @@ def clean_cloud_anti_knot(
             cams = cams[keep_rf]
             if q_arr is not None:
                 q_arr = q_arr[keep_rf]
+            if wf_arr is not None:
+                wf_arr = wf_arr[keep_rf]
 
-    # 2b. Optional local q8-contrast anomaly weights (for Sharpie/albedo transitions):
-    # Uniform dark or uniform bright surfaces keep anom_score = 0 (w_anchor = 1.0).
-    w_anchor: Optional[np.ndarray] = None
-    is_albedo_anom: Optional[np.ndarray] = None
-    if has_kdtree and albedo_step_filter and q_arr is not None and len(pts) > 128:
-        n_v = len(pts)
-        # For very dense clouds (> 350k pts), build the q8 reference tree on a fast 0.60 mm spatial
-        # proxy so `k=48` always spans the full ~8 mm contrast neighborhood and runs in < 0.5 s.
-        if n_v > 350_000:
-            ijk_q = np.floor(pts * (1000.0 / 0.60)).astype(np.int64)
-            ijk_qr = ijk_q - ijk_q.min(axis=0)
-            sy_q = int(ijk_qr[:, 1].max()) + 2
-            sz_q = int(ijk_qr[:, 2].max()) + 2
-            keys_q = (ijk_qr[:, 0] * sy_q + ijk_qr[:, 1]) * sz_q + ijk_qr[:, 2]
-            _, inv_q, cnts_q = np.unique(keys_q, return_inverse=True, return_counts=True)
-            ck_q = cnts_q.astype(np.float64)
-            q_ref_pts = np.column_stack([
-                np.bincount(inv_q, weights=pts[:, 0]) / ck_q,
-                np.bincount(inv_q, weights=pts[:, 1]) / ck_q,
-                np.bincount(inv_q, weights=pts[:, 2]) / ck_q,
-            ])
-            q_ref_val = np.bincount(inv_q, weights=q_arr) / ck_q
+    # 2a. 1D Edge-Preserving Bilateral along each single-frame laser stripe (zero points dropped!).
+    #     Operates along contiguous per-frame runs (identical camera origin) and breaks hard at any
+    #     depth step or 3D jump so sharp corners and micro-grooves never blur.
+    stripe_1d_applied = False
+    if stripe_1d_filter and vox_mm <= 0.01 and sor_dropped == 0 and len(pts) >= 16:
+        n_s = len(pts)
+        vecs_s = pts - cams
+        rs_s = np.linalg.norm(vecs_s, axis=1)
+        dirs_s = vecs_s / np.maximum(1e-6, rs_s[:, None])
+        same_cam = np.all(np.abs(np.diff(cams, axis=0)) < 1e-6, axis=1)
+        step_d3 = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        step_dr = np.abs(np.diff(rs_s))
+        if quad_mls:
+            sub_break = (~same_cam) | (step_d3 > 0.0020) | (step_dr > 0.00040)
+            offs_1d = (-2, -1, 1, 2)
+            d3_mult, d3_cap, dr_cap, sig_off, sig_dr = 1.5, 4.0, 0.35, 1.2, 0.25
         else:
-            q_ref_pts = pts
-            q_ref_val = q_arr
+            sub_break = (~same_cam) | (step_d3 > 0.0022) | (step_dr > 0.00055)
+            offs_1d = (-4, -3, -2, -1, 1, 2, 3, 4)
+            d3_mult, d3_cap, dr_cap, sig_off, sig_dr = 2.2, 4.5, 0.55, 2.0, 0.45
+        seg_id = np.empty(n_s, dtype=np.int32)
+        seg_id[0] = 0
+        seg_id[1:] = np.cumsum(sub_break)
+        r_acc = rs_s.copy()
+        w_sum = np.ones(n_s, dtype=np.float64)
+        for off in offs_1d:
+            if off > 0:
+                s0, s1 = slice(0, n_s - off), slice(off, n_s)
+            else:
+                s0, s1 = slice(-off, n_s), slice(0, n_s + off)
+            same_seg = seg_id[s0] == seg_id[s1]
+            if not np.any(same_seg):
+                continue
+            d3_mm = np.linalg.norm(pts[s1] - pts[s0], axis=1) * 1000.0
+            dr_mm = np.abs(rs_s[s1] - rs_s[s0]) * 1000.0
+            ok_1d = same_seg & (d3_mm < d3_mult * abs(off)) & (d3_mm < d3_cap) & (dr_mm < dr_cap)
+            w_1d = np.where(
+                ok_1d,
+                np.exp(-0.5 * ((off / sig_off) ** 2) - 0.5 * ((dr_mm / sig_dr) ** 2)),
+                0.0,
+            )
+            r_acc[s0] += w_1d * rs_s[s1]
+            w_sum[s0] += w_1d
+        pts = cams + dirs_s * (r_acc / w_sum)[:, None]
+        stripe_1d_applied = True
+
+    # Optional fast-preview uniform stride AFTER 1D stripe filter (keeps stripes unbroken while
+    # speeding up live interactive preview 2-3x; exact/save mode always uses preview_stride=1).
+    p_stride = max(1, min(6, int(preview_stride)))
+    if p_stride > 1 and len(pts) >= 4096:
+        pts = pts[::p_stride].copy()
+        cams = cams[::p_stride].copy()
+        if q_arr is not None:
+            q_arr = q_arr[::p_stride].copy()
+        if wf_arr is not None:
+            wf_arr = wf_arr[::p_stride].copy()
+
+    # 2b. Smart Albedo-Edge Soft Weighting (ZERO points dropped!):
+    #     Downweights ink/albedo-contrast dipoles ONLY when surrounded by bright material
+    #     (`q_med >= 82`), so uniform dark objects and shadowed micro-grooves stay w_alb = 1.0.
+    w_alb = np.ones(len(pts), dtype=np.float64)
+    albedo_weighted_pts = 0
+    if has_kdtree and albedo_step_filter and q_arr is not None and len(pts) > 128:
+        ijk_q = np.floor(pts * (1000.0 / 0.50)).astype(np.int64)
+        ijk_qr = ijk_q - ijk_q.min(axis=0)
+        sy_q = int(ijk_qr[:, 1].max()) + 2
+        sz_q = int(ijk_qr[:, 2].max()) + 2
+        keys_q = (ijk_qr[:, 0] * sy_q + ijk_qr[:, 1]) * sz_q + ijk_qr[:, 2]
+        _, inv_q, cnts_q = np.unique(keys_q, return_inverse=True, return_counts=True)
+        ck_q = cnts_q.astype(np.float64)
+        q_ref_pts = np.column_stack([
+            np.bincount(inv_q, weights=pts[:, 0]) / ck_q,
+            np.bincount(inv_q, weights=pts[:, 1]) / ck_q,
+            np.bincount(inv_q, weights=pts[:, 2]) / ck_q,
+        ])
+        q_ref_val = np.bincount(inv_q, weights=q_arr) / ck_q
         n_qr = len(q_ref_pts)
         tree_q = cKDTree(q_ref_pts)
-        k_q = min(48, n_qr)
+        k_q = min(36, n_qr)
+        _, inb_q = tree_q.query(q_ref_pts, k=k_q, distance_upper_bound=0.005, workers=workers)
         q_pad = np.append(q_ref_val, np.nan)
-        anom_score = np.zeros(n_v, dtype=np.float64)
-        chunk_q = 40_000
-        for st_i in range(0, n_v, chunk_q):
-            en_i = min(n_v, st_i + chunk_q)
-            _, inb_q = tree_q.query(pts[st_i:en_i], k=k_q, distance_upper_bound=0.008, workers=workers)
-            q_nb = q_pad[np.minimum(inb_q, n_qr)]
-            q_med = np.nanmedian(q_nb, axis=1)
-            q_iqr = np.nanpercentile(q_nb, 75, axis=1) - np.nanpercentile(q_nb, 25, axis=1)
-            q_dev = np.abs(q_arr[st_i:en_i] - q_med)
-            sc_blk = np.maximum((q_dev - 10.0) / 15.0, (q_iqr - 18.0) / 20.0)
-            anom_score[st_i:en_i] = np.clip(np.nan_to_num(sc_blk, nan=0.0), 0.0, 1.0)
-        if np.any(anom_score > 0.25):
-            is_albedo_anom = anom_score > 0.25
-            w_anchor = np.exp(-3.5 * anom_score)
+        q_nb = q_pad[np.minimum(inb_q, n_qr)]
+        q_med_ref = np.nanmedian(q_nb, axis=1)
+        q_iqr_ref = np.nanpercentile(q_nb, 75, axis=1) - np.nanpercentile(q_nb, 25, axis=1)
+        q_med_pt = q_med_ref[inv_q]
+        q_iqr_pt = q_iqr_ref[inv_q]
+        q_dev = np.abs(q_arr - q_med_pt)
+        sc = np.where(
+            q_med_pt >= 82.0,
+            np.maximum((q_dev - 14.0) / 16.0, (q_iqr_pt - 22.0) / 22.0),
+            0.0,
+        )
+        sc = np.clip(np.nan_to_num(sc, nan=0.0), 0.0, 1.0)
+        w_alb = np.exp(-3.0 * sc)
+        albedo_weighted_pts = int(np.count_nonzero(sc > 0.25))
 
-    # 3. True-Radius Spatial Proxy-Plane Planarity-Gated MLS Pull-to-Middle (zero points removed!).
-    # Fits local tangent planes on a density-weighted spatial proxy grid (`cell = radius / 4.2`) so
-    # `k_mls = 48` ALWAYS spans the true physical patch radius regardless of point density (fixes
-    # the dense-cloud bug where `k = 48` collapsed to a 0.78 mm sphere and disabled MLS), then
-    # projects 100% of all input points onto the Huber-centered plane with planarity edge gating.
+    # Combine smart-albedo weights with optional per-frame micro-lock quality weights (`w_frame`).
+    w_pt = (w_alb * wf_arr) if wf_arr is not None else w_alb
+
+    # 3. Ray-Direction MLS Denoiser (`QuadMLS-Ray` when `quad_mls=True`, legacy planar `RIMLS-Ray` otherwise):
+    #    Moves every point strictly along its own camera viewing ray (zero lateral blurring),
+    #    preserving razor-sharp 90 deg corners and curved 1-2 mm surface relief.
     passes = max(0, min(4, int(mls_passes)))
     r_m = max(0.0010, min(0.015, float(mls_radius_mm) * 0.001))
     max_shift_m = max(0.0002, min(0.004, float(mls_max_shift_mm) * 0.001))
+    sig_d_mm = float(np.clip(float(bilateral_sigma_d_mm), 0.10, 2.0))
+    sig_n_deg = float(np.clip(float(bilateral_sigma_n_deg), 5.0, 60.0))
+    flat_snr = max(0.0, min(6.0, float(quad_flat_snr)))
+    fcull_mm = max(0.0, min(5.0, float(floater_cull_mm)))
     out_nrm: Optional[np.ndarray] = None
-    need_normals = float(sss_comp_mm) > 0.01
+    need_normals = (float(sss_comp_mm) > 0.01) or (out_nrm_f32_path is not None)
     eff_passes = max(passes, 1 if need_normals else 0)
     if has_kdtree and eff_passes > 0 and len(pts) > 64:
-        sig2 = (0.55 * r_m) ** 2
-        chunk_sz = 40_000
-        proxy_mm = float(np.clip(float(mls_radius_mm) / 4.2, 0.30, 0.85))
-        inv_proxy = 1000.0 / proxy_mm
+        ray_vec = pts - cams
+        ray_dir = ray_vec / np.maximum(1e-6, np.linalg.norm(ray_vec, axis=1, keepdims=True))
+        sig_d2 = (sig_d_mm * 1e-3) ** 2
+        sig_n2 = float((2.0 * np.sin(np.deg2rad(sig_n_deg * 0.5))) ** 2)
         if need_normals:
             out_nrm = np.zeros_like(pts)
-        for p_i in range(eff_passes):
-            do_shift = p_i < passes
-            record_n = need_normals and (p_i == eff_passes - 1)
-            # Build density-weighted proxy cloud strictly for plane fitting (never drops output pts!).
-            ijk_p = np.floor(pts * inv_proxy).astype(np.int64)
-            ijk_pr = ijk_p - ijk_p.min(axis=0)
-            sy_p = int(ijk_pr[:, 1].max()) + 2
-            sz_p = int(ijk_pr[:, 2].max()) + 2
-            keys_p = (ijk_pr[:, 0] * sy_p + ijk_pr[:, 1]) * sz_p + ijk_pr[:, 2]
-            _, inv_p, cnts_p = np.unique(keys_p, return_inverse=True, return_counts=True)
-            kp = cnts_p >= 2
-            if int(np.count_nonzero(kp)) < min(400, max(64, len(cnts_p) // 3)):
-                kp = cnts_p >= 1
-            ck_p = cnts_p[kp].astype(np.float64)
-            p_ref = np.column_stack([
-                np.bincount(inv_p, weights=pts[:, 0])[kp] / ck_p,
-                np.bincount(inv_p, weights=pts[:, 1])[kp] / ck_p,
-                np.bincount(inv_p, weights=pts[:, 2])[kp] / ck_p,
-            ])
-            w_ref = np.sqrt(ck_p)
-            if w_anchor is not None:
-                wa_ref = np.bincount(inv_p, weights=w_anchor)[kp] / ck_p
-                w_ref = w_ref * np.clip(wa_ref, 0.05, 1.0)
 
-            n_ref = len(p_ref)
-            k_mls = min(48, n_ref)
-            tree = cKDTree(p_ref)
-            pts_next = pts.copy() if do_shift else pts
-            for start in range(0, len(pts), chunk_sz):
-                end = min(len(pts), start + chunk_sz)
-                q_pts = pts[start:end]
-                dists, idx_nb = tree.query(q_pts, k=k_mls, distance_upper_bound=r_m, workers=workers)
-                valid = (idx_nb < n_ref) & np.isfinite(dists)
-                ok = valid.sum(axis=1) >= 8
-                if not np.any(ok):
-                    continue
-                vi = np.nonzero(ok)[0]
-                safe_idx = np.where(valid[vi], idx_nb[vi], 0)
-                nb_pts = p_ref[safe_idx]
-                w = np.where(
-                    valid[vi],
-                    np.exp(-0.5 * (np.minimum(dists[vi], r_m) ** 2) / sig2) * w_ref[safe_idx],
+        if quad_mls:
+            sig_s2 = (0.48 * r_m) ** 2
+            # Scale proxy cell size with `r_m` so `k=160` cells actually span the full `mls_radius_mm`
+            # disk (prevents `k=160` from truncating `r=3.0-3.5 mm` back down to `~2.0 mm`!).
+            r_mm_val = r_m * 1000.0
+            eff_proxy_mm = float(np.clip(max(float(quad_proxy_mm), r_mm_val / 7.0), 0.20, 0.70))
+            if p_stride > 1:
+                eff_proxy_mm = max(eff_proxy_mm, 0.42)
+                passes = min(passes, 1)
+                eff_passes = max(passes, 1 if need_normals else 0)
+            if vox_mm > eff_proxy_mm:
+                eff_proxy_mm = float(np.clip(vox_mm, 0.28, 1.0))
+            inv_proxy = 1000.0 / eff_proxy_mm
+            r_n = min(0.0014, max(0.0008, 0.60 * r_m))
+            qreg = max(1e-4, float(quad_reg)) * (1.0 + 1.5 * flat_snr * flat_snr)
+            reg_diag = np.diag([1e-6, 1e-4, 1e-4, qreg, qreg, qreg])[None, :, :]
+            reg_eps = np.eye(6, dtype=np.float64)[None, :, :] * 1e-9
+            surf_off_mm = np.zeros(len(pts), dtype=np.float64)
+
+            for p_i in range(eff_passes):
+                do_shift = p_i < passes
+                record_n = need_normals and (p_i == eff_passes - 1)
+                ijk_p = np.floor(pts * inv_proxy).astype(np.int64)
+                ijk_pr = ijk_p - ijk_p.min(axis=0)
+                sy_p = int(ijk_pr[:, 1].max()) + 2
+                sz_p = int(ijk_pr[:, 2].max()) + 2
+                keys_p = (ijk_pr[:, 0] * sy_p + ijk_pr[:, 1]) * sz_p + ijk_pr[:, 2]
+                _, inv_p, cnts_p = np.unique(keys_p, return_inverse=True, return_counts=True)
+                ck_p = cnts_p.astype(np.float64)
+                w_cell = np.bincount(inv_p, weights=w_pt)
+                w_safe = np.maximum(w_cell, 1e-9)
+                p_ref = np.column_stack([
+                    np.bincount(inv_p, weights=pts[:, 0] * w_pt) / w_safe,
+                    np.bincount(inv_p, weights=pts[:, 1] * w_pt) / w_safe,
+                    np.bincount(inv_p, weights=pts[:, 2] * w_pt) / w_safe,
+                ])
+                c_ref = np.column_stack([
+                    np.bincount(inv_p, weights=cams[:, 0] * w_pt) / w_safe,
+                    np.bincount(inv_p, weights=cams[:, 1] * w_pt) / w_safe,
+                    np.bincount(inv_p, weights=cams[:, 2] * w_pt) / w_safe,
+                ])
+                n_ref = len(p_ref)
+                tree = cKDTree(p_ref)
+                dn, inb_n = tree.query(p_ref, k=min(24, n_ref), distance_upper_bound=r_n, workers=workers)
+                vn = (inb_n < n_ref) & np.isfinite(dn)
+                safe_in = np.where(vn, inb_n, 0)
+                nb_n_p = p_ref[safe_in]
+                wn_sp = np.where(
+                    vn,
+                    np.exp(-0.5 * (np.minimum(dn, r_n) ** 2) / ((0.55 * r_n) ** 2)) * np.sqrt(w_safe[safe_in]),
                     0.0,
                 )
-                wsum = np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
-                mu = (nb_pts * w[:, :, None]).sum(axis=1) / wsum
-                diff = nb_pts - mu[:, None, :]
-                cov = np.einsum("nk,nki,nkj->nij", w, diff, diff) / wsum[:, :, None]
-                evals, evecs = np.linalg.eigh(cov)
-                nrm = evecs[:, :, 0]
+                wnsum = np.maximum(wn_sp.sum(axis=1, keepdims=True), 1e-12)
+                mu_n = (nb_n_p * wn_sp[:, :, None]).sum(axis=1) / wnsum
+                df_n = nb_n_p - mu_n[:, None, :]
+                cov_n = np.einsum("mk,mki,mkj->mij", wn_sp, df_n, df_n) / wnsum[:, :, None]
+                _, ev_n = np.linalg.eigh(cov_n)
+                n_proxy = ev_n[:, :, 0]
+                n_proxy[np.sum(n_proxy * (c_ref - p_ref), axis=1) < 0.0] *= -1.0
+
+                v_cam_ref = c_ref - p_ref
+                v_cam_ref /= np.maximum(1e-6, np.linalg.norm(v_cam_ref, axis=1, keepdims=True))
+                cos_ref = np.clip(np.sum(n_proxy * v_cam_ref, axis=1), 0.15, 1.0)
+                w_mean = np.clip(w_cell / np.maximum(ck_p, 1.0), 0.03, 1.0)
+                w_ref_base = np.sqrt(ck_p) * w_mean * (cos_ref ** 2)
+
+                kq = min(max(24, int(quad_k if p_stride == 1 else min(quad_k, 72))), n_ref)
+                ref_n_out = n_proxy.copy()
+                p_t1 = np.zeros_like(p_ref)
+                p_t2 = np.zeros_like(p_ref)
+                p_coef = np.zeros((n_ref, 6), dtype=np.float64)
+                p_valid = np.zeros(n_ref, dtype=bool)
+                for st_i in range(0, n_ref, 12000):
+                    en_i = min(n_ref, st_i + 12000)
+                    qp = p_ref[st_i:en_i]
+                    qn = n_proxy[st_i:en_i]
+                    dists, idx_nb = tree.query(qp, k=kq, distance_upper_bound=r_m, workers=workers)
+                    valid = (idx_nb < n_ref) & np.isfinite(dists)
+                    ok = valid.sum(axis=1) >= 10
+                    if not np.any(ok):
+                        continue
+                    vi = np.nonzero(ok)[0]
+                    safe_i = np.where(valid[vi], idx_nb[vi], 0)
+                    nb_p = p_ref[safe_i]
+                    nb_n = n_proxy[safe_i]
+                    dp = nb_p - qp[vi, None, :]
+                    dh = np.sum(dp * qn[vi, None, :], axis=2)
+                    dn2 = np.sum((nb_n - qn[vi, None, :]) ** 2, axis=2)
+                    w = np.where(
+                        valid[vi],
+                        np.exp(
+                            -0.5 * (np.minimum(dists[vi], r_m) ** 2) / sig_s2
+                            - 0.5 * (dh * dh) / sig_d2
+                            - 0.5 * dn2 / sig_n2
+                        )
+                        * w_ref_base[safe_i],
+                        0.0,
+                    )
+                    wsum = w.sum(axis=1)
+                    good = wsum > 1e-6
+                    if not np.any(good):
+                        continue
+                    gi = vi[good]
+                    wg = w[good]
+                    dpg = dp[good]
+                    qng = qn[gi]
+                    ref = np.where(
+                        (np.abs(qng[:, 2]) < 0.9)[:, None],
+                        np.array([0.0, 0.0, 1.0]),
+                        np.array([1.0, 0.0, 0.0]),
+                    )
+                    t1 = np.cross(qng, ref)
+                    t1 /= np.maximum(1e-9, np.linalg.norm(t1, axis=1, keepdims=True))
+                    t2 = np.cross(qng, t1)
+                    ul = np.sum(dpg * t1[:, None, :], axis=2) * 1000.0
+                    vl = np.sum(dpg * t2[:, None, :], axis=2) * 1000.0
+                    hl = np.sum(dpg * qng[:, None, :], axis=2) * 1000.0
+                    B = np.stack([np.ones_like(ul), ul, vl, ul * ul, ul * vl, vl * vl], axis=2)
+                    Bw = B * wg[:, :, None]
+                    ATA = np.einsum("vki,vkj->vij", Bw, B)
+                    reg = reg_diag * wsum[good][:, None, None] + reg_eps
+                    ATy = np.einsum("vki,vk->vi", Bw, hl)
+                    coef = np.linalg.solve(ATA + reg, ATy[:, :, None])[:, :, 0]
+                    # Direct curvature-to-noise shrinkage (independent of correlated proxy cell count):
+                    # compares weighted RMS improvement of quadratic vs planar fit against local surface
+                    # noise & a small scale floor (`0.035 * flat_snr` mm). Flat faces with ~0.04-0.06mm
+                    # orange-peel bumps shrink cleanly to planar (`alpha_q=0`), while real curved features,
+                    # grooves, and seams keep full quadratic fidelity.
+                    if flat_snr > 0.01:
+                        coef_lin = np.linalg.solve(
+                            ATA[:, :3, :3] + reg[:, :3, :3],
+                            ATy[:, :3, None],
+                        )[:, :, 0]
+                        h_q = np.einsum("vki,vi->vk", B, coef)
+                        h_l = np.einsum("vki,vi->vk", B[:, :, :3], coef_lin)
+                        wsg_v = wsum[good]
+                        rss_q = np.sum(wg * ((hl - h_q) ** 2), axis=1) / wsg_v
+                        rss_l = np.sum(wg * ((hl - h_l) ** 2), axis=1) / wsg_v
+                        gain_mm = np.sqrt(np.maximum(0.0, rss_l - rss_q))
+                        noise_mm = np.sqrt(np.maximum(rss_q, 0.0025))
+                        snr_curv = gain_mm / np.maximum(noise_mm, 0.05)
+                        thr_snr = 0.45 * flat_snr
+                        thr_mm = 0.040 * flat_snr
+                        s_ratio = np.minimum(snr_curv / max(thr_snr, 1e-4), gain_mm / max(thr_mm, 1e-4))
+                        alpha_q = np.clip((s_ratio * s_ratio - 1.0) / np.maximum(s_ratio * s_ratio, 1e-6), 0.0, 1.0)
+                        coef_l6 = np.zeros_like(coef)
+                        coef_l6[:, :3] = coef_lin
+                        coef = (1.0 - alpha_q[:, None]) * coef_l6 + alpha_q[:, None] * coef
+                    nq = qng - coef[:, 1:2] * t1 - coef[:, 2:3] * t2
+                    nq /= np.maximum(1e-9, np.linalg.norm(nq, axis=1, keepdims=True))
+                    idx_g = st_i + gi
+                    p_t1[idx_g] = t1
+                    p_t2[idx_g] = t2
+                    p_coef[idx_g] = coef
+                    p_valid[idx_g] = True
+                    ref_n_out[idx_g] = nq
+
+                ok_pt = p_valid[inv_p]
+                if do_shift and np.any(ok_pt):
+                    inv_ok = inv_p[ok_pt]
+                    dp_pt = pts[ok_pt] - p_ref[inv_ok]
+                    t1_pt = p_t1[inv_ok]
+                    t2_pt = p_t2[inv_ok]
+                    n_pt = n_proxy[inv_ok]
+                    c_pt = p_coef[inv_ok]
+                    u_pt = np.sum(dp_pt * t1_pt, axis=1) * 1000.0
+                    v_pt = np.sum(dp_pt * t2_pt, axis=1) * 1000.0
+                    h_pt = np.sum(dp_pt * n_pt, axis=1) * 1000.0
+                    h_surf = (
+                        c_pt[:, 0]
+                        + c_pt[:, 1] * u_pt
+                        + c_pt[:, 2] * v_pt
+                        + c_pt[:, 3] * u_pt * u_pt
+                        + c_pt[:, 4] * u_pt * v_pt
+                        + c_pt[:, 5] * v_pt * v_pt
+                    )
+                    s_n = (h_surf - h_pt) * 1e-3
+                    den = np.sum(n_pt * ray_dir[ok_pt], axis=1)
+                    safe_den = np.where(np.abs(den) >= 0.35, den, -1.0)
+                    t_ray = np.where(np.abs(den) >= 0.35, s_n / safe_den, 0.0)
+                    t_ray = np.clip(t_ray, -max_shift_m, max_shift_m)
+                    pts[ok_pt] = pts[ok_pt] + t_ray[:, None] * ray_dir[ok_pt]
+                    # Residual perpendicular distance (mm) remaining off the fitted MLS surface after shift!
+                    if p_i == eff_passes - 1:
+                        rem_n_mm = np.abs(s_n - t_ray * den) * 1000.0
+                        surf_off_mm[:] = 2.5  # points without valid surface fit default to high offset
+                        surf_off_mm[ok_pt] = rem_n_mm
+                elif p_i == eff_passes - 1:
+                    surf_off_mm[:] = 0.0
                 if record_n and out_nrm is not None:
-                    vdir = cams[start + vi] - mu
-                    flip = np.sum(nrm * vdir, axis=1) < 0.0
-                    nrm_out = np.where(flip[:, None], -nrm, nrm)
-                    out_nrm[start + vi] = nrm_out
+                    out_nrm[:] = ref_n_out[inv_p]
+        else:
+            sig_s2 = (0.50 * r_m) ** 2
+            chunk_sz = 40_000
+            proxy_mm = float(np.clip(float(mls_radius_mm) / 4.5, 0.22, 0.45))
+            inv_proxy = 1000.0 / proxy_mm
+            r_n = min(0.0015, max(0.0009, 0.80 * r_m))
+            for p_i in range(eff_passes):
+                do_shift = p_i < passes
+                record_n = need_normals and (p_i == eff_passes - 1)
+                ijk_p = np.floor(pts * inv_proxy).astype(np.int64)
+                ijk_pr = ijk_p - ijk_p.min(axis=0)
+                sy_p = int(ijk_pr[:, 1].max()) + 2
+                sz_p = int(ijk_pr[:, 2].max()) + 2
+                keys_p = (ijk_pr[:, 0] * sy_p + ijk_pr[:, 1]) * sz_p + ijk_pr[:, 2]
+                _, inv_p, cnts_p = np.unique(keys_p, return_inverse=True, return_counts=True)
+                ck_p = cnts_p.astype(np.float64)
+                w_cell = np.bincount(inv_p, weights=w_pt)
+                w_safe = np.maximum(w_cell, 1e-9)
+                p_ref = np.column_stack([
+                    np.bincount(inv_p, weights=pts[:, 0] * w_pt) / w_safe,
+                    np.bincount(inv_p, weights=pts[:, 1] * w_pt) / w_safe,
+                    np.bincount(inv_p, weights=pts[:, 2] * w_pt) / w_safe,
+                ])
+                c_ref = np.column_stack([
+                    np.bincount(inv_p, weights=cams[:, 0] * w_pt) / w_safe,
+                    np.bincount(inv_p, weights=cams[:, 1] * w_pt) / w_safe,
+                    np.bincount(inv_p, weights=cams[:, 2] * w_pt) / w_safe,
+                ])
+
+                # Estimate tight local proxy normals on `r_n` so corners/grooves don't blur normals.
+                n_ref = len(p_ref)
+                tree = cKDTree(p_ref)
+                dn, inb_n = tree.query(p_ref, k=min(24, n_ref), distance_upper_bound=r_n, workers=workers)
+                vn = (inb_n < n_ref) & np.isfinite(dn)
+                safe_in = np.where(vn, inb_n, 0)
+                nb_n_p = p_ref[safe_in]
+                wn_sp = np.where(
+                    vn,
+                    np.exp(-0.5 * (np.minimum(dn, r_n) ** 2) / ((0.55 * r_n) ** 2)) * np.sqrt(w_safe[safe_in]),
+                    0.0,
+                )
+                wnsum = np.maximum(wn_sp.sum(axis=1, keepdims=True), 1e-12)
+                mu_n = (nb_n_p * wn_sp[:, :, None]).sum(axis=1) / wnsum
+                df_n = nb_n_p - mu_n[:, None, :]
+                cov_n = np.einsum("mk,mki,mkj->mij", wn_sp, df_n, df_n) / wnsum[:, :, None]
+                _, ev_n = np.linalg.eigh(cov_n)
+                n_proxy = ev_n[:, :, 0]
+                flip_n = np.sum(n_proxy * (c_ref - p_ref), axis=1) < 0.0
+                n_proxy[flip_n] *= -1.0
+
+                v_cam_ref = c_ref - p_ref
+                v_cam_ref /= np.maximum(1e-6, np.linalg.norm(v_cam_ref, axis=1, keepdims=True))
+                cos_ref = np.clip(np.sum(n_proxy * v_cam_ref, axis=1), 0.15, 1.0)
+                w_mean = np.clip(w_cell / np.maximum(ck_p, 1.0), 0.03, 1.0)
+                w_ref_base = np.sqrt(ck_p) * w_mean * (cos_ref ** 2)
+
+                k_q = min(48, n_ref)
+                pts_next = pts.copy() if do_shift else pts
+                for start in range(0, len(pts), chunk_sz):
+                    end = min(len(pts), start + chunk_sz)
+                    q_pts = pts[start:end]
+                    q_n = n_proxy[inv_p[start:end]]
+                    q_ray = ray_dir[start:end]
+                    dists, idx_nb = tree.query(q_pts, k=k_q, distance_upper_bound=r_m, workers=workers)
+                    valid = (idx_nb < n_ref) & np.isfinite(dists)
+                    ok = valid.sum(axis=1) >= 6
+                    if not np.any(ok):
+                        continue
+                    vi = np.nonzero(ok)[0]
+                    safe_idx = np.where(valid[vi], idx_nb[vi], 0)
+                    nb_pts = p_ref[safe_idx]
+                    nb_nrm = n_proxy[safe_idx]
+                    dp = nb_pts - q_pts[vi, None, :]
+                    dh = np.sum(dp * q_n[vi, None, :], axis=2)
+                    dn2 = np.sum((nb_nrm - q_n[vi, None, :]) ** 2, axis=2)
+                    w_sp = np.exp(-0.5 * (np.minimum(dists[vi], r_m) ** 2) / sig_s2)
+                    w_dh = np.exp(-0.5 * (dh * dh) / sig_d2)
+                    w_nr = np.exp(-0.5 * dn2 / sig_n2)
+                    w = np.where(valid[vi], w_sp * w_dh * w_nr * w_ref_base[safe_idx], 0.0)
+                    wsum = w.sum(axis=1)
+                    good = wsum > 1e-6
+                    if not np.any(good):
+                        continue
+                    gi = vi[good]
+                    wg = w[good]
+                    wsg = wsum[good]
+                    nb_g = nb_pts[good]
+                    mu_r = (nb_g * wg[:, :, None]).sum(axis=1) / wsg[:, None]
+                    df_r = nb_g - mu_r[:, None, :]
+                    cov_r = np.einsum("vk,vki,vkj->vij", wg, df_r, df_r) / wsg[:, None, None]
+                    _, ev_r = np.linalg.eigh(cov_r)
+                    n_r = ev_r[:, :, 0]
+                    fl = np.sum(n_r * q_n[gi], axis=1) < 0.0
+                    n_r[fl] *= -1.0
+                    if record_n and out_nrm is not None:
+                        out_nrm[start + gi] = n_r
+                    if do_shift:
+                        s_n = np.sum(n_r * (mu_r - q_pts[gi]), axis=1)
+                        denom = np.sum(n_r * q_ray[gi], axis=1)
+                        safe_den = np.where(np.abs(denom) >= 0.35, denom, -1.0)
+                        t_ray = np.where(np.abs(denom) >= 0.35, s_n / safe_den, 0.0)
+                        t_ray = np.clip(t_ray, -max_shift_m, max_shift_m)
+                        pts_next[start + gi] = q_pts[gi] + t_ray[:, None] * q_ray[gi]
                 if do_shift:
-                    planarity = (evals[:, 1] - evals[:, 0]) / np.maximum(evals[:, 2], 1e-12)
-                    alpha = np.clip((planarity - 0.20) / 0.35, 0.0, 1.0) * 0.90
-                    # 1-step Huber IRLS normal re-centering so drifted outer halos cannot bias the plane.
-                    h_nb = np.einsum("nki,ni->nk", diff, nrm)
-                    h_del = 0.00025
-                    wh = w * np.where(np.abs(h_nb) <= h_del, 1.0, h_del / np.maximum(np.abs(h_nb), 1e-9))
-                    h_c = np.sum(wh * h_nb, axis=1) / np.maximum(wh.sum(axis=1), 1e-12)
-                    dn = np.sum((q_pts[vi] - mu) * nrm, axis=1) - h_c
-                    shift = np.clip(dn, -max_shift_m, max_shift_m) * alpha
-                    pts_next[start + vi] = q_pts[vi] - shift[:, None] * nrm
-            if do_shift:
-                pts = pts_next
+                    pts = pts_next
 
-    # 3b. Strictly planarity-gated albedo-step bridge (only on high-contrast q8 transition zones
-    # surrounded laterally by >= 16 flat uniform-albedo neighbors; preserves corners & 0.5 mm gaps).
-    albedo_bridged = 0
-    if has_kdtree and passes > 0 and is_albedo_anom is not None and w_anchor is not None:
-        clean_mask = w_anchor > 0.65
-        if int(np.count_nonzero(clean_mask)) > 100:
-            clean_pts = pts[clean_mask]
-            clean_tree = cKDTree(clean_pts)
-            anom_idx = np.nonzero(is_albedo_anom)[0]
-            # Cap bridge query batch cleanly to keep interactive latency low on multi-million-pt scenes
-            if 0 < len(anom_idx) <= 80_000:
-                nc = len(clean_pts)
-                k_br = min(48, nc)
-                dc, ic = clean_tree.query(pts[anom_idx], k=k_br, distance_upper_bound=0.009, workers=workers)
-                for ka, idx_pt in enumerate(anom_idx):
-                    vld = ic[ka] < nc
-                    ii = ic[ka, vld]
-                    if len(ii) < 16:
-                        continue
-                    nb = clean_pts[ii]
-                    mu = nb.mean(axis=0)
-                    xc = nb - mu
-                    evals, evecs = np.linalg.eigh((xc.T @ xc) / len(nb))
-                    if evals[1] < 2e-6 or (evals[0] / evals[1]) > 0.04:
-                        continue
-                    dp = pts[idx_pt] - mu
-                    u1 = float(np.dot(dp, evecs[:, 1]))
-                    u2 = float(np.dot(dp, evecs[:, 2]))
-                    if (u1 * u1) / (evals[1] + 1e-12) + (u2 * u2) / (evals[2] + 1e-12) > 2.2:
-                        continue
-                    nrm = evecs[:, 0]
-                    if float(np.dot(nrm, cams[idx_pt] - mu)) < 0.0:
-                        nrm = -nrm
-                    dist_p = float(np.dot(pts[idx_pt] - mu, nrm))
-                    sh = float(np.clip(-dist_p, -0.0032, 0.0032))
-                    pts[idx_pt] = pts[idx_pt] + sh * nrm
-                    if out_nrm is not None:
-                        out_nrm[idx_pt] = nrm
-                    albedo_bridged += 1
+    # 3b. Compute perpendicular surface-normal offset & 3D support (`[eff_off_mm, local_nb]`)
+    #     for safe floater dust culling: measuring perpendicular distance `|dot(p - p_core, n_core)|`
+    #     to multi-hit core surface cells keeps 98%+ of real sparse walls/corners while cleanly
+    #     removing floating grazing-angle dust specks hovering above a surface.
+    sdist_arr: Optional[np.ndarray] = None
+    floaters_dropped = 0
+    if has_kdtree and (fcull_mm > 0.01 or out_sdist_f32_path is not None) and len(pts) > 64:
+        inv_fc = 1000.0 / 0.50
+        ijk_f = np.floor(pts * inv_fc).astype(np.int64)
+        ijk_fr = ijk_f - ijk_f.min(axis=0)
+        sy_f = int(ijk_fr[:, 1].max()) + 2
+        sz_f = int(ijk_fr[:, 2].max()) + 2
+        keys_f = (ijk_fr[:, 0] * sy_f + ijk_fr[:, 1]) * sz_f + ijk_fr[:, 2]
+        _, inv_f, cnts_f = np.unique(keys_f, return_inverse=True, return_counts=True)
+        ck_f = cnts_f.astype(np.float64)
+        c_pts = np.column_stack([
+            np.bincount(inv_f, weights=pts[:, 0]) / ck_f,
+            np.bincount(inv_f, weights=pts[:, 1]) / ck_f,
+            np.bincount(inv_f, weights=pts[:, 2]) / ck_f,
+        ])
+        if out_nrm is not None:
+            c_nrm = np.column_stack([
+                np.bincount(inv_f, weights=out_nrm[:, 0]) / ck_f,
+                np.bincount(inv_f, weights=out_nrm[:, 1]) / ck_f,
+                np.bincount(inv_f, weights=out_nrm[:, 2]) / ck_f,
+            ])
+            cn_len = np.linalg.norm(c_nrm, axis=1, keepdims=True)
+            c_nrm = np.where(cn_len > 1e-4, c_nrm / np.maximum(cn_len, 1e-6), np.array([0.0, 0.0, 1.0]))
+        else:
+            c_nrm = None
 
-    # 4. Optional Visual-BA SSS outward compensation on translucent low/mid-q8 plastic surfaces.
-    # When `sss_wall_only` is True, smoothly attenuates SSS on horizontal surfaces (`|n_z| > 0.65`)
-    # so translucent vertical walls are compensated without inflating overall Z height.
+        dense_min = 2 if (vox_mm > 0.01 or p_stride > 1) else 4
+        dense_mask = cnts_f >= dense_min
+        if int(np.count_nonzero(dense_mask)) >= 32:
+            dp_core = c_pts[dense_mask]
+            tree_dn = cKDTree(dp_core)
+            d3_m, ix_dn = tree_dn.query(pts, k=1, workers=workers)
+            d3_mm = d3_m * 1000.0
+            if c_nrm is not None:
+                dn_core = c_nrm[dense_mask]
+                perp_mm = np.abs(np.sum((pts - dp_core[ix_dn]) * dn_core[ix_dn], axis=1)) * 1000.0
+                # Also catch far isolated 3D floaters (> 1.8 mm from any dense core cell).
+                eff_off_mm = np.maximum(perp_mm, np.maximum(0.0, d3_mm - 1.2))
+            else:
+                eff_off_mm = d3_mm
+        else:
+            eff_off_mm = np.zeros(len(pts), dtype=np.float64)
+
+        sdist_arr = np.column_stack([eff_off_mm, ck_f[inv_f]]).astype(np.float32)
+
+        if fcull_mm > 0.01:
+            keep_fl = eff_off_mm <= fcull_mm
+            if int(np.count_nonzero(keep_fl)) >= max(200, len(pts) // 2):
+                floaters_dropped = int(len(pts) - np.count_nonzero(keep_fl))
+                pts = pts[keep_fl]
+                cams = cams[keep_fl]
+                if out_nrm is not None:
+                    out_nrm = out_nrm[keep_fl]
+                sdist_arr = sdist_arr[keep_fl]
+
+    # 4. Uniform Visual-BA SSS outward compensation (ZERO `q8` intensity striping!).
+    # When `sss_wall_only` is False (default), shifts walls AND top uniformly outward along surface
+    # normals while guarding downward-facing normals (`out_nrm.z >= -0.2`) so nothing pushes into the desk.
     sss_mm_clamped = float(np.clip(float(sss_comp_mm), 0.0, 0.50))
     if sss_mm_clamped > 0.01 and out_nrm is not None:
         has_n = np.linalg.norm(out_nrm, axis=1) > 0.5
-        if q_arr is not None:
-            sss_w = np.clip((200.0 - q_arr) / 70.0, 0.0, 1.0) * has_n
-        else:
-            sss_w = has_n.astype(np.float64)
         if sss_wall_only:
-            w_vert = np.clip((0.65 - np.abs(out_nrm[:, 2])) / 0.35, 0.0, 1.0)
-            sss_w = sss_w * w_vert
+            sss_w = np.clip((0.65 - np.abs(out_nrm[:, 2])) / 0.35, 0.0, 1.0) * has_n
+        else:
+            sss_w = np.where(has_n & (out_nrm[:, 2] >= -0.2), 1.0, 0.0)
         pts = pts + (sss_w * (sss_mm_clamped * 1e-3))[:, None] * out_nrm
+
+    out_xyz_f32_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_x = out_xyz_f32_path.with_suffix(".f32.tmp")
+    tmp_c = out_cam_f32_path.with_suffix(".f32.tmp")
+    np.ascontiguousarray(pts, dtype=np.float32).tofile(str(tmp_x))
+    np.ascontiguousarray(cams, dtype=np.float32).tofile(str(tmp_c))
+    os.replace(tmp_x, out_xyz_f32_path)
+    os.replace(tmp_c, out_cam_f32_path)
+    if out_nrm_f32_path is not None:
+        nrm_out = out_nrm if out_nrm is not None else np.zeros((len(pts), 3), dtype=np.float32)
+        tmp_n = out_nrm_f32_path.with_suffix(".f32.tmp")
+        np.ascontiguousarray(nrm_out, dtype=np.float32).tofile(str(tmp_n))
+        os.replace(tmp_n, out_nrm_f32_path)
+    if out_sdist_f32_path is not None:
+        sd_out = sdist_arr if sdist_arr is not None else np.zeros((len(pts), 2), dtype=np.float32)
+        tmp_s = out_sdist_f32_path.with_suffix(".f32.tmp")
+        np.ascontiguousarray(sd_out, dtype=np.float32).tofile(str(tmp_s))
+        os.replace(tmp_s, out_sdist_f32_path)
+
+    return {
+        "denoiser": "1d_stripe_quad_mls_ray" if quad_mls else "1d_stripe_rimls_ray_smart_albedo",
+        "quad_mls": bool(quad_mls),
+        "quad_flat_snr": round(flat_snr, 2),
+        "floater_cull_mm": round(fcull_mm, 2),
+        "floaters_dropped": int(floaters_dropped),
+        "preview_stride": int(p_stride),
+        "input_points": int(n_in),
+        "q_edge_dropped": int(q_edge_dropped),
+        "after_voxel_points": int(after_vox),
+        "output_points": int(len(pts)),
+        "effective_min_hits": int(eff_hits),
+        "sor_dropped": int(sor_dropped),
+        "stripe_1d_applied": bool(stripe_1d_applied),
+        "albedo_bridged": int(albedo_weighted_pts),
+        "bilateral_sigma_d_mm": round(sig_d_mm, 3),
+        "bilateral_sigma_n_deg": round(sig_n_deg, 1),
+        "sss_comp_mm": round(sss_mm_clamped, 3),
+        "sss_wall_only": bool(sss_wall_only),
+        "mls_passes": int(passes if has_kdtree else 0),
+        "mls_radius_mm": round(float(mls_radius_mm), 2),
+        "frame_quality_used": bool(wf_arr is not None),
+        "clean_ms": round((time.time() - t0) * 1000.0, 1),
+    }
+
+
+def apply_cloud_post_sss_cull(
+    base_xyz_f32_path: Path,
+    base_cam_f32_path: Path,
+    base_nrm_f32_path: Path,
+    base_sdist_f32_path: Optional[Path],
+    out_xyz_f32_path: Path,
+    out_cam_f32_path: Path,
+    sss_comp_mm: float = 0.0,
+    sss_wall_only: bool = False,
+    floater_cull_mm: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Instant Level-2 point-cloud post-stage (~40-80 ms): applies density-gated floater dust cull
+    and uniform outward Visual-BA SSS compensation onto cached post-MLS base arrays without
+    re-running KDTree/QuadMLS.
+    """
+    t0 = time.time()
+    pts = np.fromfile(str(base_xyz_f32_path), dtype=np.float32).reshape(-1, 3).astype(np.float64)
+    cams = np.fromfile(str(base_cam_f32_path), dtype=np.float32).reshape(-1, 3).astype(np.float64)
+    n_in = min(len(pts), len(cams))
+    pts = pts[:n_in]
+    cams = cams[:n_in]
+    nrm: Optional[np.ndarray] = None
+    if base_nrm_f32_path.is_file():
+        raw_n = np.fromfile(str(base_nrm_f32_path), dtype=np.float32)
+        if raw_n.size // 3 >= n_in:
+            nrm = raw_n[: n_in * 3].reshape(n_in, 3).astype(np.float64)
+
+    fcull_mm = max(0.0, min(5.0, float(floater_cull_mm)))
+    floaters_dropped = 0
+    if fcull_mm > 0.01 and base_sdist_f32_path is not None and base_sdist_f32_path.is_file():
+        raw_sd = np.fromfile(str(base_sdist_f32_path), dtype=np.float32)
+        if raw_sd.size // 2 >= n_in:
+            sd = raw_sd[: n_in * 2].reshape(n_in, 2)
+            keep = sd[:, 0] <= fcull_mm
+            if int(np.count_nonzero(keep)) >= max(200, n_in // 2):
+                floaters_dropped = int(n_in - np.count_nonzero(keep))
+                pts = pts[keep]
+                cams = cams[keep]
+                if nrm is not None:
+                    nrm = nrm[keep]
+
+    sss_mm_clamped = float(np.clip(float(sss_comp_mm), 0.0, 0.50))
+    if sss_mm_clamped > 0.01 and nrm is not None:
+        has_n = np.linalg.norm(nrm, axis=1) > 0.5
+        if sss_wall_only:
+            sss_w = np.clip((0.65 - np.abs(nrm[:, 2])) / 0.35, 0.0, 1.0) * has_n
+        else:
+            sss_w = np.where(has_n & (nrm[:, 2] >= -0.2), 1.0, 0.0)
+        pts = pts + (sss_w * (sss_mm_clamped * 1e-3))[:, None] * nrm
 
     out_xyz_f32_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_x = out_xyz_f32_path.with_suffix(".f32.tmp")
@@ -2674,17 +3471,12 @@ def clean_cloud_anti_knot(
 
     return {
         "input_points": int(n_in),
-        "q_edge_dropped": int(q_edge_dropped),
-        "after_voxel_points": int(after_vox),
         "output_points": int(len(pts)),
-        "effective_min_hits": int(eff_hits),
-        "sor_dropped": int(sor_dropped),
-        "albedo_bridged": int(albedo_bridged),
+        "floaters_dropped": int(floaters_dropped),
+        "floater_cull_mm": round(fcull_mm, 2),
         "sss_comp_mm": round(sss_mm_clamped, 3),
         "sss_wall_only": bool(sss_wall_only),
-        "mls_passes": int(passes if has_kdtree else 0),
-        "mls_radius_mm": round(float(mls_radius_mm), 2),
-        "clean_ms": round((time.time() - t0) * 1000.0, 1),
+        "post_ms": round((time.time() - t0) * 1000.0, 1),
     }
 
 
@@ -3274,7 +4066,6 @@ def imu_deteleport_frames_csv(
     except Exception as e:
         return {"applied": False, "reason": f"exception:{e}"}, None
 
-
 def align_sweeps_post_p2pl_submap(
     session_dir: Path,
     override_plane_4: Optional[Sequence[float]] = None,
@@ -3740,6 +4531,456 @@ def align_sweeps_post_p2pl_submap(
             "desk_med_final_mm": round(desk_med_fin, 3),
             "max_shift_mm": round(max_t_mm, 2),
             "max_rot_deg": round(max_r_deg, 2),
+            "elapsed_s": round(time.time() - t0_wall, 2),
+        }
+        return stats, deltas_out
+    except Exception as e:
+        return {"applied": False, "reason": f"exception:{e}"}, None
+
+
+def micro_lock_frames_6dof_post_p2pl(
+    session_dir: Path,
+    override_plane_4: Optional[Sequence[float]] = None,
+    scan_box_aabb6: Optional[Sequence[float]] = None,
+    wide_to_vio_td_shift_sec: float = 0.0,
+    prefer_cnn_laser: bool = False,
+    num_threads: int = 8,
+) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
+    """
+    Post-P2Pl 6-DoF+ Coarse-to-Fine Per-Frame Rigid Micro-Lock (`S1+`).
+
+    Eliminates residual short-term VIO pose wobble (e.g. slow-sweep 0.5-2.0 mm drift waves)
+    by solving a coupled per-frame 6-DoF rigid point-to-plane lock against the iteratively
+    refined weighted consensus surfel field:
+      - 10:1 vertical/curved wall & 4:1 above-desk object balancing against dominant flat desk
+      - Batched `(M, 6, 6)` inversion + 14 vectorized red-black Gauss-Seidel temporal sweeps
+      - Object-only per-frame quality weighting `w_frame` in `[0.03, 1.0]` (never diluted by
+        dominant flat desk points), saved to `frame_quality_cam.npz` for quality-weighted QuadMLS-Ray
+      - Runs BEFORE C++ reflection cleaning (`export_laser_ply`) so reflection cleaning operates
+        on the crisp micro-locked trajectory and preserves fine surface relief
+      - Strictly improvement-gated on apples-to-apples multi-pass surface residual reduction
+    """
+    t0_wall = time.time()
+    csv_path = session_dir / "frames.csv"
+    if not csv_path.is_file() or not (session_dir / "laser").is_dir():
+        return {"applied": False, "reason": "missing_frames_or_laser"}, None
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+    except Exception:
+        return {"applied": False, "reason": "scipy_unavailable"}, None
+
+    try:
+        frames = load_session_laser_frames_py(
+            session_dir=session_dir,
+            prefer_cnn_laser=prefer_cnn_laser,
+            with_rs=True,
+        )
+        if len(frames) < 30:
+            return {"applied": False, "reason": f"too_few_laser_frames_{len(frames)}"}, None
+
+        use_p4 = (
+            override_plane_4 is not None
+            and len(override_plane_4) == 4
+            and abs(float(override_plane_4[3])) >= 15.0
+        )
+        pn = np.zeros(3, dtype=np.float64)
+        ndm = 0.0
+        if use_p4:
+            pn = np.array(override_plane_4[:3], dtype=np.float64)
+            pn /= max(1e-9, float(np.linalg.norm(pn)))
+            ndm = -float(override_plane_4[3]) * 1e-3
+
+        use_aabb = (
+            scan_box_aabb6 is not None
+            and len(scan_box_aabb6) == 6
+            and all(math.isfinite(float(v)) for v in scan_box_aabb6)
+        )
+        if use_aabb:
+            aabb_lo = np.array(scan_box_aabb6[:3], dtype=np.float64) - 0.015
+            aabb_hi = np.array(scan_box_aabb6[3:], dtype=np.float64) + 0.015
+        else:
+            aabb_lo = None
+            aabb_hi = None
+
+        fr_pts_w: List[np.ndarray] = []
+        fr_cam_w: List[np.ndarray] = []
+        fr_fids: List[int] = []
+        fr_ts: List[float] = []
+        for fid, ts, R_wc, p_wc, pts_c, rs in frames:
+            if len(pts_c) < 8:
+                continue
+            pts_f64 = pts_c.astype(np.float64)
+            if use_p4:
+                p_tv, dt_row = _unwarp_rs_points(pts_f64, rs)
+                denom = p_tv @ pn
+                ok = np.all(np.isfinite(p_tv), axis=1) & (p_tv[:, 2] > 0.06) & (np.abs(denom) > 1e-4)
+                if not np.any(ok):
+                    continue
+                scale = ndm / denom[ok]
+                ok2 = (scale > 0.5) & (scale < 2.0)
+                if not np.any(ok2):
+                    continue
+                p_tv = p_tv[ok][ok2] * scale[ok2, None]
+                if rs is not None and dt_row is not None:
+                    dt_ok = dt_row[ok][ok2]
+                    p_cam = (
+                        p_tv
+                        + np.cross(rs["om"][None, :] * dt_ok[:, None], p_tv)
+                        + rs["vel"][None, :] * dt_ok[:, None]
+                    )
+                else:
+                    p_cam = p_tv
+            else:
+                p_cam = pts_f64
+            pw = p_cam @ R_wc.T + p_wc[None, :]
+            if aabb_lo is not None and aabb_hi is not None:
+                in_roi = np.all((pw >= aabb_lo) & (pw <= aabb_hi), axis=1)
+                if int(np.count_nonzero(in_roi)) < 6:
+                    continue
+                pw = pw[in_roi]
+            elif len(pw) < 6:
+                continue
+            fr_pts_w.append(pw)
+            fr_cam_w.append(p_wc.copy())
+            fr_fids.append(int(fid))
+            fr_ts.append(float(ts))
+
+        n_fr = len(fr_pts_w)
+        if n_fr < 30:
+            return {"applied": False, "reason": f"too_few_roi_frames_{n_fr}"}, None
+
+        # Ensure strict chronological frame order for temporal adjacency coupling.
+        order_t = np.argsort(np.asarray(fr_ts, dtype=np.float64))
+        fr_pts_w = [fr_pts_w[i] for i in order_t]
+        fr_cam_w = [fr_cam_w[i] for i in order_t]
+        fr_fids_arr = np.asarray([fr_fids[i] for i in order_t], dtype=np.int32)
+        fr_ts_arr = np.asarray([fr_ts[i] for i in order_t], dtype=np.float64)
+
+        all_p = np.vstack(fr_pts_w)
+        if len(all_p) < 500:
+            return {"applied": False, "reason": f"too_few_roi_points_{len(all_p)}"}, None
+        all_c = np.vstack([np.repeat(fr_cam_w[i][None, :], len(fr_pts_w[i]), axis=0) for i in range(n_fr)])
+        all_fi = np.concatenate([np.full(len(fr_pts_w[i]), i, dtype=np.int32) for i in range(n_fr)])
+        fr_cent = np.array([x.mean(axis=0) for x in fr_pts_w], dtype=np.float64)
+        rel_p = all_p - fr_cent[all_fi]
+
+        # Automatic dominant flat-table Z height (100% general 3D; used solely to separate
+        # object surfaces from flat background table when balancing weights & scoring w_frame).
+        z_desk_auto = float(np.percentile(all_p[:, 2], 25.0))
+        low_z = all_p[all_p[:, 2] <= z_desk_auto + 0.015, 2]
+        if len(low_z) > 1000:
+            hb, edges = np.histogram(low_z, bins=60)
+            z_desk_auto = float(0.5 * (edges[np.argmax(hb)] + edges[np.argmax(hb) + 1]))
+
+        workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 6)))
+
+        def _apply_6dof(xi_arr: np.ndarray) -> np.ndarray:
+            dr = xi_arr[all_fi, :3]
+            dt_v = xi_arr[all_fi, 3:]
+            ang_n = np.linalg.norm(dr, axis=1, keepdims=True)
+            small = ang_n[:, 0] < 1e-7
+            k = np.where(small[:, None], 0.0, dr / np.maximum(ang_n, 1e-12))
+            ca_r = np.cos(ang_n)
+            sa_r = np.sin(ang_n)
+            kxr = np.cross(k, rel_p)
+            kdr = np.sum(k * rel_p, axis=1, keepdims=True)
+            rot_rel = rel_p * ca_r + kxr * sa_r + k * kdr * (1.0 - ca_r)
+            return fr_cent[all_fi] + rot_rel + dt_v
+
+        def _build_consensus_surfels(cur_pts: np.ndarray, w_f_pt: np.ndarray, vox_mm: float):
+            inv_v = 1000.0 / vox_mm
+            ijk = np.floor(cur_pts * inv_v).astype(np.int64)
+            ijkr = ijk - ijk.min(axis=0)
+            sy = int(ijkr[:, 1].max()) + 2
+            sz = int(ijkr[:, 2].max()) + 2
+            keys = (ijkr[:, 0] * sy + ijkr[:, 1]) * sz + ijkr[:, 2]
+            _, inv_vidx, cnts = np.unique(keys, return_inverse=True, return_counts=True)
+            w_vox = np.bincount(inv_vidx, weights=w_f_pt)
+            ok_v = (cnts >= 6) & (w_vox >= 1.5)
+            if int(np.count_nonzero(ok_v)) < 40:
+                return None, None
+            ws_v = np.maximum(w_vox[ok_v], 1e-9)
+            sp = np.column_stack([
+                np.bincount(inv_vidx, weights=cur_pts[:, c] * w_f_pt)[ok_v] / ws_v for c in range(3)
+            ])
+            sc = np.column_stack([
+                np.bincount(inv_vidx, weights=all_c[:, c] * w_f_pt)[ok_v] / ws_v for c in range(3)
+            ])
+            tree = cKDTree(sp)
+            dn, inb = tree.query(sp, k=min(18, len(sp)), distance_upper_bound=0.0045, workers=workers)
+            vn_m = (inb < len(sp)) & np.isfinite(dn)
+            safe = np.where(vn_m, inb, 0)
+            nb = sp[safe]
+            w = vn_m.astype(np.float64)
+            ws = np.maximum(w.sum(axis=1, keepdims=True), 1.0)
+            mu = (nb * w[:, :, None]).sum(axis=1) / ws
+            df = (nb - mu[:, None, :]) * w[:, :, None]
+            cov = np.einsum("mki,mkj->mij", df, df) / ws[:, :, None]
+            ev, vec = np.linalg.eigh(cov)
+            sn = vec[:, :, 0]
+            sn[np.sum(sn * (sc - sp), axis=1) < 0.0] *= -1.0
+            planarity = (ev[:, 1] - ev[:, 0]) / np.maximum(ev[:, 2], 1e-12)
+            good_s = (vn_m.sum(axis=1) >= 8) & (planarity > 0.35)
+            if int(np.count_nonzero(good_s)) < 40:
+                return None, None
+            return sp[good_s], sn[good_s]
+
+        def _eval_residuals_mm(cur_pts: np.ndarray, w_eval: np.ndarray) -> Tuple[float, float]:
+            sp_e, sn_e = _build_consensus_surfels(cur_pts, w_eval, 1.4)
+            if sp_e is None or sn_e is None:
+                return float("nan"), float("nan")
+            gt = cKDTree(sp_e)
+            dm, im = gt.query(cur_pts, k=1, distance_upper_bound=0.0030, workers=workers)
+            hm = np.isfinite(dm) & (im < len(sp_e))
+            if int(np.count_nonzero(hm)) < 200:
+                return float("nan"), float("nan")
+            ih = im[hm]
+            ph = cur_pts[hm]
+            nh = sn_e[ih]
+            rn_mm = np.abs(np.sum((ph - sp_e[ih]) * nh, axis=1)) * 1000.0
+            all_med = float(np.median(rn_mm))
+            is_o = (np.abs(nh[:, 2]) < 0.72) | (ph[:, 2] > z_desk_auto + 0.004)
+            obj_med = float(np.median(rn_mm[is_o])) if int(np.count_nonzero(is_o)) >= 200 else all_med
+            return all_med, obj_med
+
+        xi = np.zeros((n_fr, 6), dtype=np.float64)
+        w_frame = np.ones(n_fr, dtype=np.float64)
+        fr_mad_obj_mm = np.full(n_fr, 0.14, dtype=np.float64)
+
+        init_med_mm, init_obj_med_mm = _eval_residuals_mm(all_p, np.ones(len(all_p), dtype=np.float64))
+        if not math.isfinite(init_med_mm) or init_med_mm <= 1e-4:
+            return {"applied": False, "reason": "insufficient_consensus_surfels"}, None
+
+        # Firmer temporal stiffness & 1.5mm final consensus voxel prevent frames from
+        # self-locking onto 3-4mm speckle humps while still absorbing slow multi-frame drift.
+        schedule = [
+            (2.2, 2.00, 0.0055, 0.40, 0.014, 1.10, 0.028),
+            (2.0, 1.10, 0.0042, 0.35, 0.012, 0.95, 0.024),
+            (1.8, 0.60, 0.0032, 0.30, 0.010, 0.90, 0.022),
+            (1.7, 0.38, 0.0025, 0.30, 0.010, 0.85, 0.020),
+            (1.6, 0.26, 0.0020, 0.30, 0.010, 0.80, 0.020),
+            (1.6, 0.22, 0.0018, 0.30, 0.010, 0.75, 0.018),
+            (1.5, 0.20, 0.0018, 0.30, 0.010, 0.75, 0.018),
+            (1.5, 0.18, 0.0016, 0.30, 0.010, 0.75, 0.018),
+        ]
+
+        adj_prev = np.zeros(n_fr, dtype=bool)
+        adj_prev[1:] = (fr_ts_arr[1:] - fr_ts_arr[:-1]) < 0.05
+        adj_next = np.zeros(n_fr, dtype=bool)
+        adj_next[:-1] = adj_prev[1:]
+        n_adj = adj_prev.astype(np.float64) + adj_next.astype(np.float64)
+        idx_even = np.arange(0, n_fr, 2)
+        idx_odd = np.arange(1, n_fr, 2)
+
+        for it, (vox_mm, cau_mm, max_d, lam_t, lam_r, lam_st, lam_sr) in enumerate(schedule):
+            cur_p = _apply_6dof(xi)
+            w_f_pt = w_frame[all_fi]
+            sp_g, sn_g = _build_consensus_surfels(cur_p, w_f_pt, vox_mm)
+            if sp_g is None or sn_g is None:
+                break
+            gtree = cKDTree(sp_g)
+            dist_m, idx_m = gtree.query(cur_p, k=1, distance_upper_bound=max_d, workers=workers)
+            hit = np.isfinite(dist_m) & (idx_m < len(sp_g))
+            if int(np.count_nonzero(hit)) < 200:
+                break
+            idx_h = idx_m[hit]
+            p_h = cur_p[hit]
+            n_h = sn_g[idx_h]
+            fi_h = all_fi[hit]
+            res_n = np.sum((p_h - sp_g[idx_h]) * n_h, axis=1)
+
+            is_obj_pt = (np.abs(n_h[:, 2]) < 0.72) | (p_h[:, 2] > z_desk_auto + 0.004)
+            w_orient = np.where(
+                np.abs(n_h[:, 2]) < 0.72,
+                10.0,
+                np.where(p_h[:, 2] > z_desk_auto + 0.004, 4.0, 1.0),
+            )
+            cvec = all_c[hit] - p_h
+            cvec /= np.maximum(1e-6, np.linalg.norm(cvec, axis=1, keepdims=True))
+            cos_i = np.clip(np.sum(n_h * cvec, axis=1), 0.12, 1.0)
+            w_pt_h = w_orient * (cos_i ** 2) / (1.0 + (res_n / (cau_mm * 1e-3)) ** 2)
+
+            r_arm = p_h - (fr_cent[fi_h] + xi[fi_h, 3:])
+            J = np.hstack([np.cross(r_arm, n_h), n_h])
+            wJ = J * w_pt_h[:, None]
+
+            H = np.zeros((n_fr, 6, 6), dtype=np.float64)
+            g = np.zeros((n_fr, 6), dtype=np.float64)
+            for a in range(6):
+                g[:, a] = np.bincount(fi_h, weights=wJ[:, a] * res_n, minlength=n_fr)
+                for b in range(a, 6):
+                    hab = np.bincount(fi_h, weights=wJ[:, a] * J[:, b], minlength=n_fr)
+                    H[:, a, b] = hab
+                    if b != a:
+                        H[:, b, a] = hab
+
+            prior_vec = np.array([lam_r, lam_r, lam_r, lam_t, lam_t, lam_t], dtype=np.float64)
+            smooth_vec = np.array([lam_sr, lam_sr, lam_sr, lam_st, lam_st, lam_st], dtype=np.float64)
+            H_tot = H.copy()
+            for a in range(6):
+                H_tot[:, a, a] += prior_vec[a] + n_adj * smooth_vec[a]
+            H_inv = np.linalg.inv(H_tot)
+            if not np.all(np.isfinite(H_inv)):
+                return {"applied": False, "reason": "solve_nonfinite"}, None
+
+            # 14 vectorized red-black Gauss-Seidel relaxation sweeps across the temporal chain.
+            rhs_base = -(g + xi * prior_vec[None, :])
+            dxi = np.zeros((n_fr, 6), dtype=np.float64)
+            for _ in range(14):
+                for sub_idx in (idx_even, idx_odd):
+                    if len(sub_idx) == 0:
+                        continue
+                    r_sub = rhs_base[sub_idx].copy()
+                    m_p = adj_prev[sub_idx]
+                    if np.any(m_p):
+                        ip = sub_idx[m_p]
+                        r_sub[m_p] += (xi[ip - 1] + dxi[ip - 1] - xi[ip]) * smooth_vec[None, :]
+                    m_n = adj_next[sub_idx]
+                    if np.any(m_n):
+                        inxt = sub_idx[m_n]
+                        r_sub[m_n] += (xi[inxt + 1] + dxi[inxt + 1] - xi[inxt]) * smooth_vec[None, :]
+                    dxi[sub_idx] = np.einsum("nij,nj->ni", H_inv[sub_idx], r_sub)
+            if not np.all(np.isfinite(dxi)):
+                return {"applied": False, "reason": "relax_nonfinite"}, None
+
+            xi = xi + 0.85 * dxi
+            xi[:, :3] = np.clip(xi[:, :3], -math.radians(1.8), math.radians(1.8))
+            xi[:, 3:] = np.clip(xi[:, 3:], -0.0035, 0.0035)
+
+            # Object-only per-frame quality weight `w_frame` (never masked by dominant flat desk).
+            if it >= 1:
+                cur_p2 = _apply_6dof(xi)
+                res2_mm = np.abs(np.sum((cur_p2[hit] - sp_g[idx_h]) * n_h, axis=1)) * 1000.0
+                use_obj = int(np.count_nonzero(is_obj_pt)) >= 200
+                obj_f = fi_h[is_obj_pt] if use_obj else fi_h
+                obj_r = res2_mm[is_obj_pt] if use_obj else res2_mm
+                ord_o = np.argsort(obj_f)
+                fo = obj_f[ord_o]
+                ro = obj_r[ord_o]
+                uq_o, st_o, cn_o = np.unique(fo, return_index=True, return_counts=True)
+                fr_mad_obj_mm[:] = 0.14
+                for uf, s_i, c_i in zip(uq_o, st_o, cn_o):
+                    if c_i >= 10:
+                        fr_mad_obj_mm[uf] = float(np.median(ro[s_i : s_i + c_i]))
+                excess = np.maximum(0.0, fr_mad_obj_mm - 0.13)
+                w_frame = np.clip(1.0 / (1.0 + (excess / 0.11) ** 2), 0.03, 1.0)
+
+        # Lock global world anchor via w_frame-weighted zero-mean translation removal.
+        w_sum_f = max(float(w_frame.sum()), 1e-6)
+        xi[:, 3:] -= np.sum(xi[:, 3:] * w_frame[:, None], axis=0) / w_sum_f
+
+        locked_p = _apply_6dof(xi)
+        # Apples-to-apples evaluation with uniform weights so w_frame cannot game the metric.
+        final_med_mm, final_obj_med_mm = _eval_residuals_mm(locked_p, np.ones(len(locked_p), dtype=np.float64))
+        max_shift_mm = float(np.max(np.linalg.norm(xi[:, 3:], axis=1)) * 1000.0)
+        max_rot_deg = float(np.max(np.linalg.norm(xi[:, :3], axis=1)) * (180.0 / math.pi))
+
+        if (
+            not math.isfinite(final_med_mm)
+            or not math.isfinite(final_obj_med_mm)
+            or final_med_mm >= init_med_mm * 0.96
+            or final_obj_med_mm > init_obj_med_mm * 0.99
+            or max_shift_mm > 5.0
+            or max_rot_deg > 3.0
+        ):
+            return {
+                "applied": False,
+                "reason": (
+                    f"gate_rejected_all={init_med_mm:.3f}->{final_med_mm:.3f}mm"
+                    f"_obj={init_obj_med_mm:.3f}->{final_obj_med_mm:.3f}mm"
+                    f"_maxT={max_shift_mm:.2f}mm_maxR={max_rot_deg:.2f}deg"
+                ),
+                "frames": n_fr,
+                "init_med_mm": round(init_med_mm, 4),
+                "final_med_mm": round(final_med_mm, 4) if math.isfinite(final_med_mm) else None,
+                "init_obj_med_mm": round(init_obj_med_mm, 4),
+                "final_obj_med_mm": round(final_obj_med_mm, 4) if math.isfinite(final_obj_med_mm) else None,
+                "elapsed_s": round(time.time() - t0_wall, 2),
+            }, None
+
+        # Build per-frame SE(3) world deltas: p_new = R_d @ (p - c_f) + c_f + dt = R_d @ p + t_d
+        fid_to_tf: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+        deltas_out = np.empty((n_fr, 8), dtype=np.float64)
+        cam_centers_new = np.empty((n_fr, 3), dtype=np.float64)
+        for i in range(n_fr):
+            R_d = _so3_exp(xi[i, :3])
+            t_d = fr_cent[i] - (R_d @ fr_cent[i]) + xi[i, 3:]
+            fid_i = int(fr_fids_arr[i])
+            fid_to_tf[fid_i] = (R_d, t_d)
+            cam_centers_new[i] = R_d @ fr_cam_w[i] + t_d
+            deltas_out[i, 0] = fr_ts_arr[i] + float(wide_to_vio_td_shift_sec)
+            deltas_out[i, 1:5] = _rotmat_to_quat(R_d)
+            deltas_out[i, 5:8] = t_d
+
+        # Atomically update frames.csv poses.
+        with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+            rows = list(csv.reader(f))
+        if len(rows) < 2:
+            return {"applied": False, "reason": "empty_frames_csv"}, None
+        hdr = rows[0]
+        i_fr, i_vio = hdr.index("frame"), hdr.index("vio_pose16")
+        updated_rows = 0
+        for ri in range(1, len(rows)):
+            r = rows[ri]
+            if len(r) <= max(i_fr, i_vio) or len(r[i_vio].strip()) < 20:
+                continue
+            try:
+                fid = int(r[i_fr])
+            except Exception:
+                continue
+            tf = fid_to_tf.get(fid)
+            if tf is None:
+                continue
+            m16 = np.fromstring(r[i_vio].strip(), sep=" ", dtype=np.float64)
+            if m16.size != 16 or not np.all(np.isfinite(m16)):
+                continue
+            R_d, t_d = tf
+            M = m16.reshape(4, 4)
+            R_wc = M[:3, :3].T
+            p_wc = -(R_wc @ M[:3, 3])
+            R_wc_n = R_d @ R_wc
+            p_wc_n = R_d @ p_wc + t_d
+            R_cw_n = R_wc_n.T
+            t_cw_n = -(R_cw_n @ p_wc_n)
+            M_n = np.eye(4, dtype=np.float64)
+            M_n[:3, :3] = R_cw_n
+            M_n[:3, 3] = t_cw_n
+            r[i_vio] = " ".join(f"{v:.9g}" for v in M_n.ravel())
+            updated_rows += 1
+
+        tmp_csv = csv_path.with_suffix(".csv.tmp")
+        with open(tmp_csv, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerows(rows)
+        os.replace(tmp_csv, csv_path)
+
+        # Persist post-lock camera centers + object-only w_frame for quality-weighted QuadMLS-Ray.
+        tmp_npz = session_dir / "_tmp_frame_quality_cam.npz"
+        final_npz = session_dir / "frame_quality_cam.npz"
+        np.savez(
+            str(tmp_npz),
+            cam_centers=cam_centers_new.astype(np.float64),
+            w_frame=w_frame.astype(np.float32),
+            frame_ids=fr_fids_arr.astype(np.int32),
+            fr_mad_obj_mm=fr_mad_obj_mm.astype(np.float32),
+        )
+        os.replace(tmp_npz, final_npz)
+
+        wf_p5, wf_p25, wf_p50 = [round(float(v), 3) for v in np.percentile(w_frame, [5, 25, 50])]
+        stats = {
+            "applied": True,
+            "frames": int(n_fr),
+            "rows_updated": int(updated_rows),
+            "auto_desk_z_mm": round(z_desk_auto * 1000.0, 2),
+            "init_med_mm": round(init_med_mm, 4),
+            "final_med_mm": round(final_med_mm, 4),
+            "init_obj_med_mm": round(init_obj_med_mm, 4),
+            "final_obj_med_mm": round(final_obj_med_mm, 4),
+            "max_shift_mm": round(max_shift_mm, 3),
+            "max_rot_deg": round(max_rot_deg, 3),
+            "w_frame_p5": wf_p5,
+            "w_frame_p25": wf_p25,
+            "w_frame_p50": wf_p50,
+            "w_frame_mean": round(float(w_frame.mean()), 3),
             "elapsed_s": round(time.time() - t0_wall, 2),
         }
         return stats, deltas_out

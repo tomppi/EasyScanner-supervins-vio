@@ -37,9 +37,6 @@ object LaserCnnNpu {
     private var hwAccelerated = false
 
     @Volatile
-    private var warmingUp = false
-
-    @Volatile
     private var cachedBackend: String = "OFF"
 
     @JvmStatic
@@ -112,25 +109,6 @@ object LaserCnnNpu {
             Log.w(TAG, "LaserCnnNpu init failed for ${modelFile.absolutePath}")
         }
         return ok
-    }
-
-    /** Non-blocking background warm-up so live NPU detection activates cleanly without blocking camera open. */
-    fun warmUpAsync(ctx: Context) {
-        if (!available || initialized || warmingUp) return
-        warmingUp = true
-        val appCtx = ctx.applicationContext
-        Thread({
-            runCatching {
-                if (NativeLib.hasSuperVins) {
-                    NativeLib.nativePinCurrentThreadToLaserPrime("es-laser-cnn-init", 4)
-                }
-            }
-            try {
-                ensureReady(appCtx)
-            } finally {
-                warmingUp = false
-            }
-        }, "es-laser-cnn-init").start()
     }
 
     /** True only when QNN-HTP / QNN-GPU hardware acceleration is loaded (never runs slow CPU fallback live at 60 Hz). */
