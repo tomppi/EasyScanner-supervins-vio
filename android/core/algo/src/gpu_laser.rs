@@ -13,9 +13,16 @@ use std::ptr;
 
 use crate::laser::{Roi, YuvFrame};
 use crate::laser_pass1_spv::{
-    LASER_COL_PEAKS_SPV, LASER_COL_REDUCE_SPV, LASER_COL_SAT_APPLY_SPV, LASER_COL_SAT_FIND_SPV,
-    LASER_HIST_THRESH_SPV, LASER_PASS1_SPV, LASER_ROW_PEAKS_SPV, LASER_STEGER_1D_SPV,
+    LASER_COL_PEAKS_HI_SPV, LASER_COL_PEAKS_SPV, LASER_COL_REDUCE_HI_SPV, LASER_COL_REDUCE_SPV,
+    LASER_COL_SAT_APPLY_SPV, LASER_COL_SAT_FIND_HI_SPV, LASER_COL_SAT_FIND_SPV,
+    LASER_HIST_THRESH_SPV, LASER_PASS1_HI_SPV, LASER_PASS1_SPV, LASER_RIDGE_HI_SPV,
+    LASER_ROW_PEAKS_HI_SPV, LASER_ROW_PEAKS_SPV, LASER_STEGER_1D_HI_SPV, LASER_STEGER_1D_SPV,
 };
+
+/// Only high-res frames (`max(w, h) > 2048`, e.g. 4000x3000 12 MP) dispatch the optimized
+/// `*_hi.comp` peak pipelines; lower resolutions (`<= 2048`, e.g. 1920x1440) stay on the
+/// exact untouched confirmed `LASER_ROW_PEAKS_SPV` and `LASER_COL_PEAKS_SPV` shaders.
+const HIGH_RES_LASER_OPT_MIN_DIM: usize = 2048;
 
 // ── Dynamic loader FFI (zero Cargo dependencies) ─────────────────────────────
 
@@ -643,6 +650,29 @@ pub struct GpuStegerUniforms {
 
 const _: () = assert!(std::mem::size_of::<GpuStegerUniforms>() == 960);
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct RidgeHiPush {
+    count: u32,
+    width: i32,
+    height: i32,
+    y_row_base: i32,
+    y_stride: i32,
+    y_band_len: i32,
+    uv_row_base: i32,
+    uv_stride: i32,
+    uv_pix_stride: i32,
+    uv_band_len: i32,
+    core_off: i32,
+    mid_dist: i32,
+    sh_dist: i32,
+    sh_outer: i32,
+    mode: i32,
+    uv_interleaved: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<RidgeHiPush>() == 64);
+
 // ── Vulkan function pointer table ────────────────────────────────────────────
 
 type PfnGetInstanceProcAddr = unsafe extern "C" fn(VkInstance, *const c_char) -> *mut c_void;
@@ -935,14 +965,19 @@ pub struct GpuStage1Output<'a> {
 #[derive(Clone, Copy)]
 struct StagedWideYuvCache {
     valid: bool,
+    gpu_owner: usize,
     src_y_ptr: usize,
     y_mapped: usize,
     y_cache_off: usize,
     y_valid_bytes: usize,
+    y_row_base: i32,
+    y_row_hi: i32,
     y_stride: i32,
     uv_mapped: usize,
     uv_cache_off: usize,
     uv_valid_bytes: usize,
+    uv_row_base: i32,
+    uv_row_hi: i32,
     uv_stride: i32,
     uv_interleaved: i32,
     width: i32,
@@ -953,14 +988,19 @@ impl StagedWideYuvCache {
     const fn empty() -> Self {
         Self {
             valid: false,
+            gpu_owner: 0,
             src_y_ptr: 0,
             y_mapped: 0,
             y_cache_off: 0,
             y_valid_bytes: 0,
+            y_row_base: 0,
+            y_row_hi: 0,
             y_stride: 0,
             uv_mapped: 0,
             uv_cache_off: 0,
             uv_valid_bytes: 0,
+            uv_row_base: 0,
+            uv_row_hi: 0,
             uv_stride: 0,
             uv_interleaved: 0,
             width: 0,
@@ -975,6 +1015,7 @@ static STAGED_WIDE_YUV: std::sync::Mutex<StagedWideYuvCache> =
 fn invalidate_staged_wide_yuv() {
     if let Ok(mut guard) = STAGED_WIDE_YUV.lock() {
         guard.valid = false;
+        guard.gpu_owner = 0;
     }
 }
 
@@ -1088,6 +1129,370 @@ pub unsafe extern "C" fn easyscan_copy_cached_wide_yuv(
     1
 }
 
+/// Zero-copy read-only borrow of the Wide Y and interleaved UV planes already staged in
+/// `GpuLaserPass1`'s `HOST_CACHED` (`0xf`) Vulkan 1.3 buffers for the active `es-proc` frame.
+/// Returns `1` on exact cache hit (writing mapped pointers, full-image byte offsets, and valid
+/// byte lengths), or `0` on cache miss.
+///
+/// # Safety
+/// Returned pointers remain valid only on `es-proc` until the next `GpuLaserPass1::run_stage1`
+/// call or `GpuLaserPass1::drop`. All `out_*` pointers must be non-null and writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn easyscan_borrow_cached_wide_yuv(
+    src_y_ptr: *const u8,
+    width: i32,
+    height: i32,
+    y_stride: i32,
+    uv_stride: i32,
+    uv_interleaved: i32,
+    out_y_ptr: *mut *const u8,
+    out_y_cache_off: *mut i32,
+    out_y_valid_bytes: *mut i32,
+    out_uv_ptr: *mut *const u8,
+    out_uv_cache_off: *mut i32,
+    out_uv_valid_bytes: *mut i32,
+) -> i32 {
+    if src_y_ptr.is_null()
+        || out_y_ptr.is_null()
+        || out_y_cache_off.is_null()
+        || out_y_valid_bytes.is_null()
+        || out_uv_ptr.is_null()
+        || out_uv_cache_off.is_null()
+        || out_uv_valid_bytes.is_null()
+        || width <= 0
+        || height <= 0
+        || y_stride <= 0
+        || uv_stride <= 0
+        || (uv_interleaved != 1 && uv_interleaved != 2)
+    {
+        return 0;
+    }
+    let Ok(snap) = STAGED_WIDE_YUV.lock() else {
+        return 0;
+    };
+    if !snap.valid
+        || snap.src_y_ptr != src_y_ptr as usize
+        || snap.width != width
+        || snap.height != height
+        || snap.y_stride != y_stride
+        || snap.uv_stride != uv_stride
+        || snap.uv_interleaved != uv_interleaved
+        || snap.y_mapped == 0
+        || snap.uv_mapped == 0
+        || snap.y_valid_bytes == 0
+        || snap.uv_valid_bytes == 0
+    {
+        return 0;
+    }
+    let (Ok(y_off), Ok(y_len), Ok(uv_off), Ok(uv_len)) = (
+        i32::try_from(snap.y_cache_off),
+        i32::try_from(snap.y_valid_bytes),
+        i32::try_from(snap.uv_cache_off),
+        i32::try_from(snap.uv_valid_bytes),
+    ) else {
+        return 0;
+    };
+    unsafe {
+        *out_y_ptr = snap.y_mapped as *const u8;
+        *out_y_cache_off = y_off;
+        *out_y_valid_bytes = y_len;
+        *out_uv_ptr = snap.uv_mapped as *const u8;
+        *out_uv_cache_off = uv_off;
+        *out_uv_valid_bytes = uv_len;
+    }
+    1
+}
+
+/// VRAM-fused High-Resolution (`> 2048`) GPU narrow-ridge laser classifier.
+/// Runs `laser_ridge_hi.comp` directly against `GpuLaserPass1`'s already-uploaded VRAM
+/// `y_buf` and `uv_buf` with ZERO 18 MB YUV copy (only uploads `count * 16 B` of `(px,py,nx,ny)`
+/// points and reads back `count` int8 codes).
+/// Returns `1` on exact VRAM cache hit + GPU completion, or `0` on miss/fallback.
+///
+/// # Safety
+/// `pts_xy_nxny` must point to `count * 4` valid `f32`s and `out_codes` to `count` writable `i8`s.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn easyscan_gpu_classify_ridge_hi(
+    src_y_ptr: *const u8,
+    width: i32,
+    height: i32,
+    y_stride: i32,
+    uv_stride: i32,
+    uv_interleaved: i32,
+    y_row_lo: i32,
+    y_row_hi: i32,
+    uv_row_lo: i32,
+    uv_row_hi: i32,
+    core_off: i32,
+    mid_dist: i32,
+    sh_dist: i32,
+    sh_outer: i32,
+    mode: i32,
+    pts_xy_nxny: *const f32,
+    count: i32,
+    out_codes: *mut i8,
+) -> i32 {
+    if src_y_ptr.is_null()
+        || pts_xy_nxny.is_null()
+        || out_codes.is_null()
+        || count <= 0
+        || width <= 0
+        || height <= 0
+        || (width.max(height) as usize) <= HIGH_RES_LASER_OPT_MIN_DIM
+        || (uv_interleaved != 1 && uv_interleaved != 2)
+    {
+        return 0;
+    }
+    let Ok(guard) = STAGED_WIDE_YUV.lock() else {
+        return 0;
+    };
+    if !guard.valid
+        || guard.gpu_owner == 0
+        || guard.src_y_ptr != src_y_ptr as usize
+        || guard.width != width
+        || guard.height != height
+        || guard.y_stride != y_stride
+        || guard.uv_stride != uv_stride
+        || guard.uv_interleaved != uv_interleaved
+        || guard.y_valid_bytes == 0
+        || guard.uv_valid_bytes == 0
+        || y_row_lo < guard.y_row_base
+        || y_row_hi >= guard.y_row_hi
+        || uv_row_lo < guard.uv_row_base
+        || uv_row_hi > guard.uv_row_hi
+    {
+        return 0;
+    }
+    let (Ok(y_band_len), Ok(uv_band_len)) = (
+        i32::try_from(guard.y_valid_bytes),
+        i32::try_from(guard.uv_valid_bytes),
+    ) else {
+        return 0;
+    };
+    let push = RidgeHiPush {
+        count: count as u32,
+        width,
+        height,
+        y_row_base: guard.y_row_base,
+        y_stride,
+        y_band_len,
+        uv_row_base: guard.uv_row_base,
+        uv_stride,
+        uv_pix_stride: 2,
+        uv_band_len,
+        core_off,
+        mid_dist,
+        sh_dist,
+        sh_outer,
+        mode,
+        uv_interleaved,
+    };
+    // SAFETY: `STAGED_WIDE_YUV` lock is held throughout `classify_ridge_hi`, and
+    // `destroy_device_objects` / `run_stage1` acquire `STAGED_WIDE_YUV` before mutating or
+    // freeing `GpuLaserPass1`, so `gpu_owner` stays live and exclusively borrowed here.
+    let gpu = unsafe { &mut *(guard.gpu_owner as *mut GpuLaserPass1) };
+    let pts_slice = unsafe { std::slice::from_raw_parts(pts_xy_nxny as *const [f32; 4], count as usize) };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(out_codes, count as usize) };
+    if gpu.classify_ridge_hi(&push, pts_slice, out_slice) {
+        1
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CopySlice {
+    dst: usize,
+    src: usize,
+    len: usize,
+}
+
+struct CopySlot {
+    mu: std::sync::Mutex<(u64, Option<CopySlice>, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(target_os = "android")]
+fn pin_copy_thread_to_big_non_prime(name: &str) {
+    unsafe extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        fn pthread_self() -> usize;
+        fn pthread_setname_np(thread: usize, name: *const std::ffi::c_char) -> i32;
+    }
+    let mut caps = [(0usize, 0u32); 16];
+    let mut n_cpu = 0usize;
+    let mut min_cap = u32::MAX;
+    let mut max_cap = 0u32;
+    for cpu in 0..16usize {
+        if let Ok(s) = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity")) {
+            if let Ok(cap) = s.trim().parse::<u32>() {
+                caps[n_cpu] = (cpu, cap);
+                n_cpu += 1;
+                min_cap = min_cap.min(cap);
+                max_cap = max_cap.max(cap);
+            }
+        }
+    }
+    let mut mask: u64 = 0;
+    for &(cpu, cap) in &caps[..n_cpu] {
+        if cap > min_cap && cap < max_cap && cpu < 64 {
+            mask |= 1u64 << cpu;
+        }
+    }
+    if mask == 0 {
+        for &(cpu, cap) in &caps[..n_cpu] {
+            if cap > min_cap && cpu < 64 {
+                mask |= 1u64 << cpu;
+            }
+        }
+    }
+    unsafe {
+        if let Ok(cname) = std::ffi::CString::new(name) {
+            let _ = pthread_setname_np(pthread_self(), cname.as_ptr());
+        }
+        if mask != 0 {
+            let _ = sched_setaffinity(0, std::mem::size_of::<u64>(), &mask);
+        }
+        let _ = setpriority(0, 0, -4);
+    }
+}
+
+/// Persistent 2-worker non-PRIME BIG copy pool for high-res (`> 2048`) 18 MB Y+UV staging upload.
+/// Splits Y into two cache-line-aligned halves plus UV across 3 threads (caller + 2 helpers) for
+/// ~2x LPDDR5X uncached gralloc read throughput with 100% 0-ULP bit-exact output.
+struct HiResCopyPool {
+    slots: [std::sync::Arc<CopySlot>; 2],
+    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    done_mu: std::sync::Arc<std::sync::Mutex<()>>,
+    done_cv: std::sync::Arc<std::sync::Condvar>,
+    handles: [Option<std::thread::JoinHandle<()>>; 2],
+    generation: u64,
+}
+
+impl HiResCopyPool {
+    fn new() -> Self {
+        let slots = [
+            std::sync::Arc::new(CopySlot {
+                mu: std::sync::Mutex::new((0, None, false)),
+                cv: std::sync::Condvar::new(),
+            }),
+            std::sync::Arc::new(CopySlot {
+                mu: std::sync::Mutex::new((0, None, false)),
+                cv: std::sync::Condvar::new(),
+            }),
+        ];
+        let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done_mu = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let done_cv = std::sync::Arc::new(std::sync::Condvar::new());
+        let names = ["es-up0", "es-up1"];
+        let handles = std::array::from_fn(|idx| {
+            let slot = slots[idx].clone();
+            let rem = remaining.clone();
+            let dmu = done_mu.clone();
+            let dcv = done_cv.clone();
+            let tname = names[idx];
+            std::thread::Builder::new()
+                .name(tname.to_string())
+                .spawn(move || {
+                    #[cfg(target_os = "android")]
+                    pin_copy_thread_to_big_non_prime(tname);
+                    let mut last_gen = 0u64;
+                    loop {
+                        let job = {
+                            let mut g = slot.mu.lock().unwrap();
+                            while !g.2 && g.0 == last_gen {
+                                g = slot.cv.wait(g).unwrap();
+                            }
+                            if g.2 {
+                                break;
+                            }
+                            last_gen = g.0;
+                            g.1.take()
+                        };
+                        if let Some(j) = job {
+                            if j.len > 0 {
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        j.src as *const u8,
+                                        j.dst as *mut u8,
+                                        j.len,
+                                    );
+                                }
+                            }
+                        }
+                        if rem.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                            let _dg = dmu.lock().unwrap();
+                            dcv.notify_one();
+                        }
+                    }
+                })
+                .ok()
+        });
+        Self { slots, remaining, done_mu, done_cv, handles, generation: 0 }
+    }
+
+    /// SAFETY: All three `(dst, len)` ranges must be valid writable disjoint slices and all three
+    /// `(src, len)` ranges must be valid readable slices for the duration of this call.
+    unsafe fn copy_3way(
+        &mut self,
+        a_dst: *mut u8, a_src: *const u8, a_len: usize,
+        b_dst: *mut u8, b_src: *const u8, b_len: usize,
+        c_dst: *mut u8, c_src: *const u8, c_len: usize,
+    ) {
+        if self.handles[0].is_none() || self.handles[1].is_none() {
+            unsafe {
+                if a_len > 0 { ptr::copy_nonoverlapping(a_src, a_dst, a_len); }
+                if b_len > 0 { ptr::copy_nonoverlapping(b_src, b_dst, b_len); }
+                if c_len > 0 { ptr::copy_nonoverlapping(c_src, c_dst, c_len); }
+            }
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let cur_gen = self.generation;
+        self.remaining.store(2, std::sync::atomic::Ordering::Release);
+        {
+            let mut g0 = self.slots[0].mu.lock().unwrap();
+            g0.0 = cur_gen;
+            g0.1 = Some(CopySlice { dst: b_dst as usize, src: b_src as usize, len: b_len });
+            self.slots[0].cv.notify_one();
+        }
+        {
+            let mut g1 = self.slots[1].mu.lock().unwrap();
+            g1.0 = cur_gen;
+            g1.1 = Some(CopySlice { dst: c_dst as usize, src: c_src as usize, len: c_len });
+            self.slots[1].cv.notify_one();
+        }
+        if a_len > 0 {
+            unsafe { ptr::copy_nonoverlapping(a_src, a_dst, a_len); }
+        }
+        if self.remaining.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            let mut dg = self.done_mu.lock().unwrap();
+            while self.remaining.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                dg = self.done_cv.wait(dg).unwrap();
+            }
+        }
+    }
+}
+
+impl Drop for HiResCopyPool {
+    fn drop(&mut self) {
+        for slot in &self.slots {
+            if let Ok(mut g) = slot.mu.lock() {
+                g.2 = true;
+                slot.cv.notify_one();
+            }
+        }
+        for h in &mut self.handles {
+            if let Some(jh) = h.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
 pub struct GpuLaserPass1 {
     lib_handle: *mut c_void,
     destroy_instance: PfnDestroyInstance,
@@ -1098,27 +1503,45 @@ pub struct GpuLaserPass1 {
     mem_props: VkPhysicalDeviceMemoryProperties,
     non_coherent_atom_size: usize,
     shader_module: VkShaderModule,
+    pass1_hi_shader_module: VkShaderModule,
     row_peaks_shader_module: VkShaderModule,
+    row_peaks_hi_shader_module: VkShaderModule,
     col_shader_module: VkShaderModule,
+    col_hi_shader_module: VkShaderModule,
     hist_thresh_shader_module: VkShaderModule,
     col_sat_find_shader_module: VkShaderModule,
+    col_sat_find_hi_shader_module: VkShaderModule,
     col_peaks_shader_module: VkShaderModule,
+    col_peaks_hi_shader_module: VkShaderModule,
     col_sat_apply_shader_module: VkShaderModule,
     steger_1d_shader_module: VkShaderModule,
+    steger_1d_hi_shader_module: VkShaderModule,
+    ridge_hi_shader_module: VkShaderModule,
     pipeline_cache: VkPipelineCache,
     desc_set_layout: VkDescriptorSetLayout,
     pipeline_layout: VkPipelineLayout,
+    ridge_desc_set_layout: VkDescriptorSetLayout,
+    ridge_pipeline_layout: VkPipelineLayout,
     pipeline: VkPipeline,
+    pass1_hi_pipeline: VkPipeline,
     row_peaks_pipeline: VkPipeline,
+    row_peaks_hi_pipeline: VkPipeline,
     col_pipeline: VkPipeline,
+    col_hi_pipeline: VkPipeline,
     hist_thresh_pipeline: VkPipeline,
     col_sat_find_pipeline: VkPipeline,
+    col_sat_find_hi_pipeline: VkPipeline,
     col_peaks_pipeline: VkPipeline,
+    col_peaks_hi_pipeline: VkPipeline,
     col_sat_apply_pipeline: VkPipeline,
     row_steger_pipeline: VkPipeline,
     col_steger_pipeline: VkPipeline,
+    row_steger_hi_pipeline: VkPipeline,
+    col_steger_hi_pipeline: VkPipeline,
+    ridge_hi_pipeline: VkPipeline,
     desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
+    ridge_desc_set: VkDescriptorSet,
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
@@ -1128,7 +1551,7 @@ pub struct GpuLaserPass1 {
     full_subgroups: bool,
     subgroup_size: u32,
 
-    // Persistent grow-only buffers (bindings 0..=10)
+    // Persistent grow-only buffers (bindings 0..=10 + VRAM-fused ridge pts/codes)
     y_buf: MappedBuf,
     uv_buf: MappedBuf,
     roi_buf: MappedBuf,
@@ -1140,6 +1563,8 @@ pub struct GpuLaserPass1 {
     steger_kern_buf: MappedBuf,
     steger_pts_buf: MappedBuf,
     col_sat_buf: MappedBuf,
+    ridge_pts_buf: MappedBuf,
+    ridge_codes_buf: MappedBuf,
 
     last_push: PushConstants,
     pub device_name: String,
@@ -1163,6 +1588,10 @@ pub struct GpuLaserPass1 {
     pub last_steger_gpu_ms: f32,
     ts_frame_counter: u64,
     descriptors_dirty: bool,
+    ridge_descriptors_dirty: bool,
+    ridge_frames: u64,
+    ridge_gpu_ms_sum: f64,
+    hi_res_copy_pool: Option<HiResCopyPool>,
 }
 
 // Exclusive single-owner handle: never shared concurrently across threads (`&mut self` on all ops).
@@ -1644,27 +2073,45 @@ impl GpuLaserPass1 {
             mem_props,
             non_coherent_atom_size,
             shader_module: 0,
+            pass1_hi_shader_module: 0,
             row_peaks_shader_module: 0,
+            row_peaks_hi_shader_module: 0,
             col_shader_module: 0,
+            col_hi_shader_module: 0,
             hist_thresh_shader_module: 0,
             col_sat_find_shader_module: 0,
+            col_sat_find_hi_shader_module: 0,
             col_peaks_shader_module: 0,
+            col_peaks_hi_shader_module: 0,
             col_sat_apply_shader_module: 0,
             steger_1d_shader_module: 0,
+            steger_1d_hi_shader_module: 0,
+            ridge_hi_shader_module: 0,
             pipeline_cache: 0,
             desc_set_layout: 0,
             pipeline_layout: 0,
+            ridge_desc_set_layout: 0,
+            ridge_pipeline_layout: 0,
             pipeline: 0,
+            pass1_hi_pipeline: 0,
             row_peaks_pipeline: 0,
+            row_peaks_hi_pipeline: 0,
             col_pipeline: 0,
+            col_hi_pipeline: 0,
             hist_thresh_pipeline: 0,
             col_sat_find_pipeline: 0,
+            col_sat_find_hi_pipeline: 0,
             col_peaks_pipeline: 0,
+            col_peaks_hi_pipeline: 0,
             col_sat_apply_pipeline: 0,
             row_steger_pipeline: 0,
             col_steger_pipeline: 0,
+            row_steger_hi_pipeline: 0,
+            col_steger_hi_pipeline: 0,
+            ridge_hi_pipeline: 0,
             desc_pool: 0,
             desc_set: 0,
+            ridge_desc_set: 0,
             cmd_pool: 0,
             cmd_buf: ptr::null_mut(),
             fence: 0,
@@ -1684,6 +2131,8 @@ impl GpuLaserPass1 {
             steger_kern_buf: MappedBuf::default(),
             steger_pts_buf: MappedBuf::default(),
             col_sat_buf: MappedBuf::default(),
+            ridge_pts_buf: MappedBuf::default(),
+            ridge_codes_buf: MappedBuf::default(),
             last_push: PushConstants::default(),
             device_name,
             readback_cached: false,
@@ -1706,6 +2155,10 @@ impl GpuLaserPass1 {
             last_steger_gpu_ms: 0.0,
             ts_frame_counter: 0,
             descriptors_dirty: true,
+            ridge_descriptors_dirty: true,
+            ridge_frames: 0,
+            ridge_gpu_ms_sum: 0.0,
+            hi_res_copy_pool: None,
         };
 
         if !ctx.init_pipeline_and_cmd(qf_idx) {
@@ -2020,20 +2473,34 @@ impl GpuLaserPass1 {
     fn init_pipeline_and_cmd(&mut self, qf_idx: u32) -> bool {
         let Some(sm0) = self.create_shader_mod(LASER_PASS1_SPV) else { return false };
         self.shader_module = sm0;
+        let Some(sm0_hi) = self.create_shader_mod(LASER_PASS1_HI_SPV) else { return false };
+        self.pass1_hi_shader_module = sm0_hi;
         let Some(sm1) = self.create_shader_mod(LASER_ROW_PEAKS_SPV) else { return false };
         self.row_peaks_shader_module = sm1;
+        let Some(sm1_hi) = self.create_shader_mod(LASER_ROW_PEAKS_HI_SPV) else { return false };
+        self.row_peaks_hi_shader_module = sm1_hi;
         let Some(sm2) = self.create_shader_mod(LASER_COL_REDUCE_SPV) else { return false };
         self.col_shader_module = sm2;
+        let Some(sm2_hi) = self.create_shader_mod(LASER_COL_REDUCE_HI_SPV) else { return false };
+        self.col_hi_shader_module = sm2_hi;
         let Some(sm_ht) = self.create_shader_mod(LASER_HIST_THRESH_SPV) else { return false };
         self.hist_thresh_shader_module = sm_ht;
         let Some(sm_sf) = self.create_shader_mod(LASER_COL_SAT_FIND_SPV) else { return false };
         self.col_sat_find_shader_module = sm_sf;
+        let Some(sm_sf_hi) = self.create_shader_mod(LASER_COL_SAT_FIND_HI_SPV) else { return false };
+        self.col_sat_find_hi_shader_module = sm_sf_hi;
         let Some(sm3) = self.create_shader_mod(LASER_COL_PEAKS_SPV) else { return false };
         self.col_peaks_shader_module = sm3;
+        let Some(sm3_hi) = self.create_shader_mod(LASER_COL_PEAKS_HI_SPV) else { return false };
+        self.col_peaks_hi_shader_module = sm3_hi;
         let Some(sm4) = self.create_shader_mod(LASER_COL_SAT_APPLY_SPV) else { return false };
         self.col_sat_apply_shader_module = sm4;
         let Some(sm5) = self.create_shader_mod(LASER_STEGER_1D_SPV) else { return false };
         self.steger_1d_shader_module = sm5;
+        let Some(sm5_hi) = self.create_shader_mod(LASER_STEGER_1D_HI_SPV) else { return false };
+        self.steger_1d_hi_shader_module = sm5_hi;
+        let Some(sm_ridge) = self.create_shader_mod(LASER_RIDGE_HI_SPV) else { return false };
+        self.ridge_hi_shader_module = sm_ridge;
 
         let pc_ci = VkPipelineCacheCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -2110,16 +2577,26 @@ impl GpuLaserPass1 {
 
         let Some(p0) = self.create_compute_pipe(self.shader_module) else { return false };
         self.pipeline = p0;
+        let Some(p0_hi) = self.create_compute_pipe(self.pass1_hi_shader_module) else { return false };
+        self.pass1_hi_pipeline = p0_hi;
         let Some(p1) = self.create_compute_pipe(self.row_peaks_shader_module) else { return false };
         self.row_peaks_pipeline = p1;
+        let Some(p1_hi) = self.create_compute_pipe(self.row_peaks_hi_shader_module) else { return false };
+        self.row_peaks_hi_pipeline = p1_hi;
         let Some(p2) = self.create_compute_pipe(self.col_shader_module) else { return false };
         self.col_pipeline = p2;
+        let Some(p2_hi) = self.create_compute_pipe(self.col_hi_shader_module) else { return false };
+        self.col_hi_pipeline = p2_hi;
         let Some(p_ht) = self.create_compute_pipe(self.hist_thresh_shader_module) else { return false };
         self.hist_thresh_pipeline = p_ht;
         let Some(p_sf) = self.create_compute_pipe(self.col_sat_find_shader_module) else { return false };
         self.col_sat_find_pipeline = p_sf;
+        let Some(p_sf_hi) = self.create_compute_pipe(self.col_sat_find_hi_shader_module) else { return false };
+        self.col_sat_find_hi_pipeline = p_sf_hi;
         let Some(p3) = self.create_compute_pipe(self.col_peaks_shader_module) else { return false };
         self.col_peaks_pipeline = p3;
+        let Some(p3_hi) = self.create_compute_pipe(self.col_peaks_hi_shader_module) else { return false };
+        self.col_peaks_hi_pipeline = p3_hi;
         let Some(p4) = self.create_compute_pipe(self.col_sat_apply_shader_module) else { return false };
         self.col_sat_apply_pipeline = p4;
         let spec_entry = VkSpecializationMapEntry {
@@ -2149,16 +2626,110 @@ impl GpuLaserPass1 {
             return false;
         };
         self.col_steger_pipeline = p5_col;
+        let Some(p5_row_hi) = self.create_compute_pipe_spec(self.steger_1d_hi_shader_module, Some(&spec0)) else {
+            return false;
+        };
+        self.row_steger_hi_pipeline = p5_row_hi;
+        let Some(p5_col_hi) = self.create_compute_pipe_spec(self.steger_1d_hi_shader_module, Some(&spec1)) else {
+            return false;
+        };
+        self.col_steger_hi_pipeline = p5_col_hi;
+
+        // Dedicated 4-binding layout + pipeline for VRAM-fused high-res `laser_ridge_hi.comp`
+        // (reuses bindings 0=y_buf, 1=uv_buf + 2=ridge_pts_buf, 3=ridge_codes_buf; 64 B push).
+        let ridge_bindings: [VkDescriptorSetLayoutBinding; 4] = std::array::from_fn(|i| {
+            VkDescriptorSetLayoutBinding {
+                binding: i as u32,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            }
+        });
+        let r_dsl_ci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: ridge_bindings.len() as u32,
+            p_bindings: ridge_bindings.as_ptr(),
+        };
+        if unsafe {
+            (self.fns.create_descriptor_set_layout)(
+                self.device,
+                &r_dsl_ci,
+                ptr::null(),
+                &mut self.ridge_desc_set_layout,
+            )
+        } != VK_SUCCESS
+        {
+            return false;
+        }
+        let r_push_range = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: std::mem::size_of::<RidgeHiPush>() as u32,
+        };
+        let r_pl_ci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &self.ridge_desc_set_layout,
+            push_constant_range_count: 1,
+            p_push_constant_ranges: &r_push_range,
+        };
+        if unsafe {
+            (self.fns.create_pipeline_layout)(
+                self.device,
+                &r_pl_ci,
+                ptr::null(),
+                &mut self.ridge_pipeline_layout,
+            )
+        } != VK_SUCCESS
+        {
+            return false;
+        }
+        let entry = b"main\0";
+        let r_cp_ci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: self.ridge_hi_shader_module,
+                p_name: entry.as_ptr() as *const c_char,
+                p_specialization_info: ptr::null(),
+            },
+            layout: self.ridge_pipeline_layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        if unsafe {
+            (self.fns.create_compute_pipelines)(
+                self.device,
+                self.pipeline_cache,
+                1,
+                &r_cp_ci,
+                ptr::null(),
+                &mut self.ridge_hi_pipeline,
+            )
+        } != VK_SUCCESS
+        {
+            return false;
+        }
 
         let pool_size = VkDescriptorPoolSize {
             ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: 11,
+            descriptor_count: 15,
         };
         let dp_ci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            max_sets: 1,
+            max_sets: 2,
             pool_size_count: 1,
             p_pool_sizes: &pool_size,
         };
@@ -2183,6 +2754,19 @@ impl GpuLaserPass1 {
         };
         if unsafe {
             (self.fns.allocate_descriptor_sets)(self.device, &ds_ai, &mut self.desc_set)
+        } != VK_SUCCESS
+        {
+            return false;
+        }
+        let r_ds_ai = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: self.desc_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &self.ridge_desc_set_layout,
+        };
+        if unsafe {
+            (self.fns.allocate_descriptor_sets)(self.device, &r_ds_ai, &mut self.ridge_desc_set)
         } != VK_SUCCESS
         {
             return false;
@@ -2373,6 +2957,8 @@ impl GpuLaserPass1 {
             BufSlot::StegerKern => self.steger_kern_buf.cap_bytes,
             BufSlot::StegerPts => self.steger_pts_buf.cap_bytes,
             BufSlot::ColSat => self.col_sat_buf.cap_bytes,
+            BufSlot::RidgePts => self.ridge_pts_buf.cap_bytes,
+            BufSlot::RidgeCodes => self.ridge_codes_buf.cap_bytes,
         };
         if cur_cap >= req_bytes {
             return true;
@@ -2460,10 +3046,17 @@ impl GpuLaserPass1 {
             BufSlot::StegerKern => std::mem::replace(&mut self.steger_kern_buf, new_b),
             BufSlot::StegerPts => std::mem::replace(&mut self.steger_pts_buf, new_b),
             BufSlot::ColSat => std::mem::replace(&mut self.col_sat_buf, new_b),
+            BufSlot::RidgePts => std::mem::replace(&mut self.ridge_pts_buf, new_b),
+            BufSlot::RidgeCodes => std::mem::replace(&mut self.ridge_codes_buf, new_b),
         };
         let mut old = old;
         self.destroy_mapped_buf(&mut old);
-        self.descriptors_dirty = true;
+        if matches!(slot, BufSlot::Y | BufSlot::Uv | BufSlot::RidgePts | BufSlot::RidgeCodes) {
+            self.ridge_descriptors_dirty = true;
+        }
+        if !matches!(slot, BufSlot::RidgePts | BufSlot::RidgeCodes) {
+            self.descriptors_dirty = true;
+        }
         true
     }
 
@@ -2503,6 +3096,195 @@ impl GpuLaserPass1 {
             );
         }
         self.descriptors_dirty = false;
+    }
+
+    fn update_ridge_descriptors(&mut self) {
+        let infos = [
+            VkDescriptorBufferInfo { buffer: self.y_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
+            VkDescriptorBufferInfo { buffer: self.uv_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
+            VkDescriptorBufferInfo { buffer: self.ridge_pts_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
+            VkDescriptorBufferInfo { buffer: self.ridge_codes_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
+        ];
+        let writes: [VkWriteDescriptorSet; 4] = std::array::from_fn(|i| VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ptr::null(),
+            dst_set: self.ridge_desc_set,
+            dst_binding: i as u32,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: ptr::null(),
+            p_buffer_info: &infos[i],
+            p_texel_buffer_view: ptr::null(),
+        });
+        unsafe {
+            (self.fns.update_descriptor_sets)(
+                self.device,
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                ptr::null(),
+            );
+        }
+        self.ridge_descriptors_dirty = false;
+    }
+
+    /// Executes `laser_ridge_hi.comp` directly against `self.y_buf` and `self.uv_buf` already
+    /// staged in VRAM from `run_stage1` (zero 18 MB Wide YUV copy).
+    fn classify_ridge_hi(
+        &mut self,
+        push: &RidgeHiPush,
+        pts: &[[f32; 4]],
+        out_codes: &mut [i8],
+    ) -> bool {
+        let count = pts.len();
+        if self.device.is_null()
+            || self.ridge_hi_pipeline == 0
+            || self.y_buf.buf == 0
+            || self.uv_buf.buf == 0
+            || count == 0
+            || out_codes.len() < count
+        {
+            return false;
+        }
+        let pt_bytes = count * std::mem::size_of::<[f32; 4]>();
+        let code_bytes = count * std::mem::size_of::<i32>();
+        if !self.ensure_buf(
+            BufSlot::RidgePts,
+            pt_bytes.max(256),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            MemUsage::HostUpload,
+        ) || !self.ensure_buf(
+            BufSlot::RidgeCodes,
+            code_bytes.max(256),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            MemUsage::HostReadback,
+        ) {
+            return false;
+        }
+        if self.ridge_descriptors_dirty {
+            self.update_ridge_descriptors();
+        }
+        let t0 = std::time::Instant::now();
+        unsafe {
+            ptr::copy_nonoverlapping(
+                pts.as_ptr() as *const u8,
+                self.ridge_pts_buf.mapped,
+                pt_bytes,
+            );
+        }
+        self.flush_buf_prefix(&self.ridge_pts_buf, pt_bytes);
+
+        if unsafe { (self.fns.reset_command_buffer)(self.cmd_buf, 0) } != VK_SUCCESS {
+            return false;
+        }
+        let begin_info = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+        if unsafe { (self.fns.begin_command_buffer)(self.cmd_buf, &begin_info) } != VK_SUCCESS {
+            return false;
+        }
+        unsafe {
+            (self.fns.cmd_bind_pipeline)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.ridge_hi_pipeline,
+            );
+            (self.fns.cmd_bind_descriptor_sets)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.ridge_pipeline_layout,
+                0,
+                1,
+                &self.ridge_desc_set,
+                0,
+                ptr::null(),
+            );
+            (self.fns.cmd_push_constants)(
+                self.cmd_buf,
+                self.ridge_pipeline_layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                std::mem::size_of::<RidgeHiPush>() as u32,
+                push as *const RidgeHiPush as *const c_void,
+            );
+            (self.fns.cmd_dispatch)(self.cmd_buf, count.div_ceil(64) as u32, 1, 1);
+
+            let mb2 = VkMemoryBarrier2 {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                p_next: ptr::null(),
+                src_stage_mask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                src_access_mask: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                dst_stage_mask: VK_PIPELINE_STAGE_2_HOST_BIT,
+                dst_access_mask: VK_ACCESS_2_HOST_READ_BIT,
+            };
+            let dep = VkDependencyInfo {
+                s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                p_next: ptr::null(),
+                dependency_flags: 0,
+                memory_barrier_count: 1,
+                p_memory_barriers: &mb2,
+                buffer_memory_barrier_count: 0,
+                p_buffer_memory_barriers: ptr::null(),
+                image_memory_barrier_count: 0,
+                p_image_memory_barriers: ptr::null(),
+            };
+            (self.fns.cmd_pipeline_barrier2)(self.cmd_buf, &dep);
+        }
+        if unsafe { (self.fns.end_command_buffer)(self.cmd_buf) } != VK_SUCCESS {
+            return false;
+        }
+        let cmd_submit_info = VkCommandBufferSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            p_next: ptr::null(),
+            command_buffer: self.cmd_buf,
+            device_mask: 0,
+        };
+        let submit2 = VkSubmitInfo2 {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            p_next: ptr::null(),
+            flags: 0,
+            wait_semaphore_info_count: 0,
+            p_wait_semaphore_infos: ptr::null(),
+            command_buffer_info_count: 1,
+            p_command_buffer_infos: &cmd_submit_info,
+            signal_semaphore_info_count: 0,
+            p_signal_semaphore_infos: ptr::null(),
+        };
+        if unsafe { (self.fns.queue_submit2)(self.queue, 1, &submit2, self.fence) } != VK_SUCCESS {
+            return false;
+        }
+        let wait_res =
+            unsafe { (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, 2_000_000_000) };
+        let _ = unsafe { (self.fns.reset_fences)(self.device, 1, &self.fence) };
+        if wait_res != VK_SUCCESS {
+            return false;
+        }
+        self.invalidate_buf_prefix(&self.ridge_codes_buf, code_bytes);
+        let src_codes =
+            unsafe { std::slice::from_raw_parts(self.ridge_codes_buf.mapped as *const i32, count) };
+        for i in 0..count {
+            out_codes[i] = src_codes[i] as i8;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.ridge_frames += 1;
+        self.ridge_gpu_ms_sum += ms;
+        if self.ridge_frames == 1 || self.ridge_frames % 120 == 0 {
+            let denom = if self.ridge_frames == 1 { 1.0 } else { 120.0 };
+            log::info!(
+                "GpuLaserRidgeHi (VRAM-fused) frames={} pts={} y={}..{} gpu={:.2}ms",
+                self.ridge_frames,
+                count,
+                push.y_row_base,
+                push.y_row_base + push.height.min(push.y_band_len / push.y_stride.max(1)),
+                self.ridge_gpu_ms_sum / denom,
+            );
+            self.ridge_gpu_ms_sum = 0.0;
+        }
+        true
     }
 
     fn flush_buf_prefix(&self, b: &MappedBuf, len_bytes: usize) {
@@ -2629,10 +3411,20 @@ impl GpuLaserPass1 {
         if rows > 65535 {
             return None;
         }
+        let use_high_res_shaders = w.max(h) > HIGH_RES_LASER_OPT_MIN_DIM;
+        // On high-res (> 2048), pad the Y/UV VRAM upload by ±152 rows (clamped to [0..h)) so
+        // downstream VRAM-fused `laser_ridge_hi` (±150 px bloom margin) and zero-copy `DiodeRayV3`
+        // (±24 px) hit 100% even on vertically cropped 3D-box ROI frames, while Pass 1 still
+        // dispatches strictly on `[y0..y1)` with zero extra compute or `resp_buf` VRAM.
+        let y_up_pad = if use_high_res_shaders { 152usize } else { 0usize };
+        let y_up0 = y0.saturating_sub(y_up_pad);
+        let y_up1 = (y1 + y_up_pad).min(h);
+        let y_up_rows = y_up1 - y_up0;
+        let y_pad_top = y0 - y_up0;
         let cw = (w / 2).max(1);
         let ch = (h / 2).max(1);
-        let cy_lo = (y0 >> 1).saturating_sub(1);
-        let cy_hi = (((y1 - 1) >> 1) + 1).min(ch - 1);
+        let cy_lo = (y_up0 >> 1).saturating_sub(1);
+        let cy_hi = (((y_up1 - 1) >> 1) + 1).min(ch - 1);
         let c_rows = cy_hi - cy_lo + 1;
 
         let y_direct = (f.y_stride & 3) == 0 && f.y_stride >= w;
@@ -2743,91 +3535,139 @@ impl GpuLaserPass1 {
             self.update_descriptors();
         }
 
-        // 1. Upload active Y rows [y0..y1)
+        // 1 & 2. Upload active Y rows [y_up0..y_up1) and chroma rows [cy_lo..=cy_hi].
+        // On high-res (`> 2048`) direct NV12/NV21 frames >= 4 MB, parallelize the 18 MB uncached
+        // Camera2 gralloc read across 3 non-PRIME BIG cores (2 halves of Y + UV simultaneously)
+        // for ~2x staging bandwidth with 100% 0-ULP bit-exact bytes.
         invalidate_staged_wide_yuv();
         let t_up0 = std::time::Instant::now();
-        let y_upload_bytes = rows * y_stride_bytes;
-        let y_dst = unsafe { std::slice::from_raw_parts_mut(self.y_buf.mapped, y_upload_bytes) };
-        let mut y_valid_bytes = 0usize;
-        if y_direct {
-            let src_start = y0 * f.y_stride;
-            let copy_len = ((y1 - 1) * f.y_stride + w) - src_start;
-            if src_start + copy_len > f.y.len() {
-                return None;
-            }
-            y_dst[..copy_len].copy_from_slice(&f.y[src_start..src_start + copy_len]);
-            y_valid_bytes = copy_len;
-        } else {
-            for ry in 0..rows {
-                let y = y0 + ry;
-                let s0 = y * f.y_stride;
-                let d0 = ry * y_stride_bytes;
-                y_dst[d0..d0 + w].copy_from_slice(&f.y[s0..s0 + w]);
-                for pad in w..y_stride_bytes {
-                    y_dst[d0 + pad] = 0;
-                }
-            }
-        }
-
-        // 2. Upload active chroma rows [cy_lo..=cy_hi]
+        let y_upload_bytes = y_up_rows * y_stride_bytes;
         let uv_upload_bytes = c_rows * uv_stride_bytes;
-        let uv_dst =
-            unsafe { std::slice::from_raw_parts_mut(self.uv_buf.mapped, uv_upload_bytes) };
+        let y_dst = unsafe { std::slice::from_raw_parts_mut(self.y_buf.mapped, y_upload_bytes) };
+        let uv_dst = unsafe { std::slice::from_raw_parts_mut(self.uv_buf.mapped, uv_upload_bytes) };
+        let mut y_valid_bytes = 0usize;
         let mut uv_valid_bytes = 0usize;
-        if uv_nv12 {
-            let src_start = cy_lo * f.uv_stride;
-            let last_u_end = cy_hi * f.uv_stride + 2 * (cw - 1) + 1;
-            let needed = (cy_hi - cy_lo) * f.uv_stride + 2 * cw;
-            if last_u_end > f.u.len() || last_u_end > f.v.len() {
+
+        let mut copied_parallel = false;
+        if use_high_res_shaders && y_direct && (uv_nv12 || uv_nv21) {
+            let y_src_start = y_up0 * f.y_stride;
+            let y_copy_len = ((y_up1 - 1) * f.y_stride + w) - y_src_start;
+            let uv_src_start = cy_lo * f.uv_stride;
+            let last_uv_end = cy_hi * f.uv_stride + 2 * (cw - 1) + 1;
+            let uv_needed = (cy_hi - cy_lo) * f.uv_stride + 2 * cw;
+            if y_src_start + y_copy_len > f.y.len()
+                || last_uv_end > f.u.len()
+                || last_uv_end > f.v.len()
+            {
                 return None;
             }
-            let bulk = needed.min(f.u.len() - src_start);
-            uv_dst[..bulk].copy_from_slice(&f.u[src_start..src_start + bulk]);
-            if bulk < needed {
-                uv_dst[needed - 1] = f.v[cy_hi * f.uv_stride + 2 * (cw - 1)];
+            let (uv_src_slice, uv_tail_slice) = if uv_nv12 {
+                (&f.u, &f.v)
+            } else {
+                (&f.v, &f.u)
+            };
+            let uv_bulk = uv_needed.min(uv_src_slice.len() - uv_src_start);
+            if y_copy_len + uv_bulk >= 4_000_000 {
+                let y_mid = (y_copy_len / 2) & !63usize;
+                let pool = self.hi_res_copy_pool.get_or_insert_with(HiResCopyPool::new);
+                unsafe {
+                    pool.copy_3way(
+                        y_dst.as_mut_ptr(),
+                        f.y.as_ptr().add(y_src_start),
+                        y_mid,
+                        y_dst.as_mut_ptr().add(y_mid),
+                        f.y.as_ptr().add(y_src_start + y_mid),
+                        y_copy_len - y_mid,
+                        uv_dst.as_mut_ptr(),
+                        uv_src_slice.as_ptr().add(uv_src_start),
+                        uv_bulk,
+                    );
+                }
+                if uv_bulk < uv_needed {
+                    uv_dst[uv_needed - 1] = uv_tail_slice[cy_hi * f.uv_stride + 2 * (cw - 1)];
+                }
+                y_valid_bytes = y_copy_len;
+                uv_valid_bytes = uv_needed;
+                copied_parallel = true;
             }
-            uv_valid_bytes = needed;
-        } else if uv_nv21 {
-            let src_start = cy_lo * f.uv_stride;
-            let last_v_end = cy_hi * f.uv_stride + 2 * (cw - 1) + 1;
-            let needed = (cy_hi - cy_lo) * f.uv_stride + 2 * cw;
-            if last_v_end > f.v.len() || last_v_end > f.u.len() {
-                return None;
-            }
-            let bulk = needed.min(f.v.len() - src_start);
-            uv_dst[..bulk].copy_from_slice(&f.v[src_start..src_start + bulk]);
-            if bulk < needed {
-                uv_dst[needed - 1] = f.u[cy_hi * f.uv_stride + 2 * (cw - 1)];
-            }
-            uv_valid_bytes = needed;
-        } else {
-            let ps = f.uv_pixel_stride;
-            for rcy in 0..c_rows {
-                let cy = cy_lo + rcy;
-                let row_off = cy * f.uv_stride;
-                let d0 = rcy * uv_stride_bytes;
-                if ps == 1 {
-                    let u_row = &f.u[row_off..row_off + cw];
-                    let v_row = &f.v[row_off..row_off + cw];
-                    for cx in 0..cw {
-                        uv_dst[d0 + (cx << 1)] = u_row[cx];
-                        uv_dst[d0 + (cx << 1) + 1] = v_row[cx];
-                    }
-                } else {
-                    for cx in 0..cw {
-                        let o = row_off + cx * ps;
-                        uv_dst[d0 + (cx << 1)] = f.u[o];
-                        uv_dst[d0 + (cx << 1) + 1] = f.v[o];
+        }
+
+        if !copied_parallel {
+            if y_direct {
+                let src_start = y_up0 * f.y_stride;
+                let copy_len = ((y_up1 - 1) * f.y_stride + w) - src_start;
+                if src_start + copy_len > f.y.len() {
+                    return None;
+                }
+                y_dst[..copy_len].copy_from_slice(&f.y[src_start..src_start + copy_len]);
+                y_valid_bytes = copy_len;
+            } else {
+                for ry in 0..y_up_rows {
+                    let y = y_up0 + ry;
+                    let s0 = y * f.y_stride;
+                    let d0 = ry * y_stride_bytes;
+                    y_dst[d0..d0 + w].copy_from_slice(&f.y[s0..s0 + w]);
+                    for pad in w..y_stride_bytes {
+                        y_dst[d0 + pad] = 0;
                     }
                 }
-                for pad in (2 * cw)..uv_stride_bytes {
-                    uv_dst[d0 + pad] = 0;
+            }
+
+            if uv_nv12 {
+                let src_start = cy_lo * f.uv_stride;
+                let last_u_end = cy_hi * f.uv_stride + 2 * (cw - 1) + 1;
+                let needed = (cy_hi - cy_lo) * f.uv_stride + 2 * cw;
+                if last_u_end > f.u.len() || last_u_end > f.v.len() {
+                    return None;
+                }
+                let bulk = needed.min(f.u.len() - src_start);
+                uv_dst[..bulk].copy_from_slice(&f.u[src_start..src_start + bulk]);
+                if bulk < needed {
+                    uv_dst[needed - 1] = f.v[cy_hi * f.uv_stride + 2 * (cw - 1)];
+                }
+                uv_valid_bytes = needed;
+            } else if uv_nv21 {
+                let src_start = cy_lo * f.uv_stride;
+                let last_v_end = cy_hi * f.uv_stride + 2 * (cw - 1) + 1;
+                let needed = (cy_hi - cy_lo) * f.uv_stride + 2 * cw;
+                if last_v_end > f.v.len() || last_v_end > f.u.len() {
+                    return None;
+                }
+                let bulk = needed.min(f.v.len() - src_start);
+                uv_dst[..bulk].copy_from_slice(&f.v[src_start..src_start + bulk]);
+                if bulk < needed {
+                    uv_dst[needed - 1] = f.u[cy_hi * f.uv_stride + 2 * (cw - 1)];
+                }
+                uv_valid_bytes = needed;
+            } else {
+                let ps = f.uv_pixel_stride;
+                for rcy in 0..c_rows {
+                    let cy = cy_lo + rcy;
+                    let row_off = cy * f.uv_stride;
+                    let d0 = rcy * uv_stride_bytes;
+                    if ps == 1 {
+                        let u_row = &f.u[row_off..row_off + cw];
+                        let v_row = &f.v[row_off..row_off + cw];
+                        for cx in 0..cw {
+                            uv_dst[d0 + (cx << 1)] = u_row[cx];
+                            uv_dst[d0 + (cx << 1) + 1] = v_row[cx];
+                        }
+                    } else {
+                        for cx in 0..cw {
+                            let o = row_off + cx * ps;
+                            uv_dst[d0 + (cx << 1)] = f.u[o];
+                            uv_dst[d0 + (cx << 1) + 1] = f.v[o];
+                        }
+                    }
+                    for pad in (2 * cw)..uv_stride_bytes {
+                        uv_dst[d0 + pad] = 0;
+                    }
                 }
             }
         }
 
-        // Publish HOST_CACHED (0xf) Y+UV staging view so GpuLaserRidge can copy from L2/L3 cache
-        // instead of issuing a second uncached Camera2 gralloc memcpy on the exact same frame.
+        // Publish HOST_CACHED (0xf) Y+UV staging view + owning GpuLaserPass1 pointer so both
+        // VRAM-fused `GpuLaserRidgeHi` (zero 18 MB copy!) and CPU fallback can reuse this frame.
         if y_direct
             && uv_direct
             && y_valid_bytes > 0
@@ -2838,14 +3678,19 @@ impl GpuLaserPass1 {
             if let Ok(mut guard) = STAGED_WIDE_YUV.lock() {
                 *guard = StagedWideYuvCache {
                     valid: true,
+                    gpu_owner: (self as *mut GpuLaserPass1) as usize,
                     src_y_ptr: f.y.as_ptr() as usize,
                     y_mapped: self.y_buf.mapped as usize,
-                    y_cache_off: y0 * f.y_stride,
+                    y_cache_off: y_up0 * f.y_stride,
                     y_valid_bytes,
+                    y_row_base: y_up0 as i32,
+                    y_row_hi: y_up1 as i32,
                     y_stride: f.y_stride as i32,
                     uv_mapped: self.uv_buf.mapped as usize,
                     uv_cache_off: cy_lo * f.uv_stride,
                     uv_valid_bytes,
+                    uv_row_base: cy_lo as i32,
+                    uv_row_hi: cy_hi as i32,
                     uv_stride: f.uv_stride as i32,
                     uv_interleaved: if uv_nv21 { 2 } else { 1 },
                     width: w as i32,
@@ -2855,12 +3700,17 @@ impl GpuLaserPass1 {
         }
 
         // 3. Upload ROI spans [y0..y1) and track active X bounds [roi_x0..roi_x1)
+        //    plus inscribed inner-ROI bounds [roi_inner_x0..roi_inner_x1) where every row
+        //    in [y0..y1) covers column x (lets `laser_col_peaks_hi.comp` skip per-pixel
+        //    `roi_spans[ry]` DRAM loads even on slanted epipolar ROIs).
         let roi_dst = unsafe { std::slice::from_raw_parts_mut(self.roi_buf.mapped as *mut [u32; 2], rows) };
         let mut full_width_roi = true;
         let mut uniform_rect_roi = true;
         let mut first_span: Option<(usize, usize)> = None;
         let mut roi_x0 = w;
         let mut roi_x1 = 0usize;
+        let mut roi_inner_x0 = 0usize;
+        let mut roi_inner_x1 = w;
         for ry in 0..rows {
             let (s0, s1) = roi.spans[(y0 + ry) - roi.y0];
             let a = (s0 as usize).min(w);
@@ -2868,6 +3718,8 @@ impl GpuLaserPass1 {
             if a < b {
                 roi_x0 = roi_x0.min(a);
                 roi_x1 = roi_x1.max(b);
+                roi_inner_x0 = roi_inner_x0.max(a);
+                roi_inner_x1 = roi_inner_x1.min(b);
                 match first_span {
                     None => first_span = Some((a, b)),
                     Some((fa, fb)) if fa != a || fb != b => uniform_rect_roi = false,
@@ -2875,6 +3727,8 @@ impl GpuLaserPass1 {
                 }
             } else {
                 uniform_rect_roi = false;
+                roi_inner_x0 = w;
+                roi_inner_x1 = 0;
             }
             if s0 != 0 || (s1 as usize) < w {
                 full_width_roi = false;
@@ -2885,12 +3739,15 @@ impl GpuLaserPass1 {
             roi_x0 = 0;
             roi_x1 = 0;
             uniform_rect_roi = false;
+            roi_inner_x0 = 0;
+            roi_inner_x1 = 0;
         }
         let uv_swap_flags = uv_swap
             | if full_width_roi { 2 } else { 0 }
-            | if uniform_rect_roi { 4 } else { 0 };
+            | if uniform_rect_roi { 4 } else { 0 }
+            | ((y_pad_top as u32) << 8);
 
-        // Write dynamic params for `laser_hist_thresh` + active column bounds into `hist_buf[256..264]`
+        // Write dynamic params for `laser_hist_thresh` + active/inner column bounds into `hist_buf[256..268]`
         let hist_u32 = unsafe {
             std::slice::from_raw_parts_mut(self.hist_buf.mapped as *mut u32, HIST_BUF_WORDS)
         };
@@ -2900,6 +3757,8 @@ impl GpuLaserPass1 {
         hist_u32[259] = roi_x0 as u32;
         hist_u32[260] = roi_x1 as u32;
         hist_u32[261] = 0;
+        hist_u32[266] = roi_inner_x0 as u32;
+        hist_u32[267] = roi_inner_x1 as u32;
 
         let mut st_u = *steger_uniforms;
         st_u.w = w as u32;
@@ -2908,6 +3767,11 @@ impl GpuLaserPass1 {
         st_u.rows = rows as u32;
         st_u.resp_stride_u32 = resp_stride_u32 as u32;
         st_u.col_peaks_off_u32 = col_peaks_off_u32 as u32;
+        st_u.pad1 = if use_high_res_shaders {
+            ((y_stride_u32 as u32) << 8) | ((y_pad_top as u32) & 0xFF)
+        } else {
+            0
+        };
         unsafe {
             ptr::copy_nonoverlapping(
                 &st_u as *const GpuStegerUniforms as *const u8,
@@ -3091,7 +3955,15 @@ impl GpuLaserPass1 {
             );
 
             // 1. Dense tiled YUV -> resp_u32, row_meta, transposed row_sub_pk, g_hist
-            (self.fns.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline);
+            (self.fns.cmd_bind_pipeline)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                if use_high_res_shaders {
+                    self.pass1_hi_pipeline
+                } else {
+                    self.pipeline
+                },
+            );
             (self.fns.cmd_dispatch)(self.cmd_buf, 1, rows as u32, 1);
             comp_barrier();
             if want_ts {
@@ -3107,7 +3979,11 @@ impl GpuLaserPass1 {
             (self.fns.cmd_bind_pipeline)(
                 self.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.row_peaks_pipeline,
+                if use_high_res_shaders {
+                    self.row_peaks_hi_pipeline
+                } else {
+                    self.row_peaks_pipeline
+                },
             );
             (self.fns.cmd_dispatch)(self.cmd_buf, rows.div_ceil(64) as u32, 1, 1);
             comp_barrier();
@@ -3126,7 +4002,11 @@ impl GpuLaserPass1 {
                 (self.fns.cmd_bind_pipeline)(
                     self.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.col_pipeline,
+                    if use_high_res_shaders {
+                        self.col_hi_pipeline
+                    } else {
+                        self.col_pipeline
+                    },
                 );
                 (self.fns.cmd_dispatch)(self.cmd_buf, col_red_wg_x, n_sub as u32, 1);
             }
@@ -3139,7 +4019,11 @@ impl GpuLaserPass1 {
             (self.fns.cmd_bind_pipeline)(
                 self.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.row_steger_pipeline,
+                if use_high_res_shaders {
+                    self.row_steger_hi_pipeline
+                } else {
+                    self.row_steger_pipeline
+                },
             );
             (self.fns.cmd_dispatch)(self.cmd_buf, rows.div_ceil(64) as u32, 1, 1);
             comp_barrier();
@@ -3157,7 +4041,11 @@ impl GpuLaserPass1 {
                 (self.fns.cmd_bind_pipeline)(
                     self.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.col_sat_find_pipeline,
+                    if use_high_res_shaders {
+                        self.col_sat_find_hi_pipeline
+                    } else {
+                        self.col_sat_find_pipeline
+                    },
                 );
                 (self.fns.cmd_dispatch)(self.cmd_buf, col_wg_x, 1, 1);
                 comp_barrier();
@@ -3195,7 +4083,11 @@ impl GpuLaserPass1 {
                 (self.fns.cmd_bind_pipeline)(
                     self.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.col_peaks_pipeline,
+                    if use_high_res_shaders {
+                        self.col_peaks_hi_pipeline
+                    } else {
+                        self.col_peaks_pipeline
+                    },
                 );
                 (self.fns.cmd_dispatch)(self.cmd_buf, col_wg_x, 1, 1);
                 comp_barrier();
@@ -3214,7 +4106,11 @@ impl GpuLaserPass1 {
                 (self.fns.cmd_bind_pipeline)(
                     self.cmd_buf,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.col_steger_pipeline,
+                    if use_high_res_shaders {
+                        self.col_steger_hi_pipeline
+                    } else {
+                        self.col_steger_pipeline
+                    },
                 );
                 (self.fns.cmd_dispatch)(self.cmd_buf, col_wg_x, 1, 1);
             }
@@ -3340,6 +4236,8 @@ impl GpuLaserPass1 {
         let mut sk = std::mem::take(&mut self.steger_kern_buf);
         let mut sp = std::mem::take(&mut self.steger_pts_buf);
         let mut csat = std::mem::take(&mut self.col_sat_buf);
+        let mut rpts = std::mem::take(&mut self.ridge_pts_buf);
+        let mut rcodes = std::mem::take(&mut self.ridge_codes_buf);
         self.destroy_mapped_buf(&mut y);
         self.destroy_mapped_buf(&mut uv);
         self.destroy_mapped_buf(&mut roi);
@@ -3351,6 +4249,8 @@ impl GpuLaserPass1 {
         self.destroy_mapped_buf(&mut sk);
         self.destroy_mapped_buf(&mut sp);
         self.destroy_mapped_buf(&mut csat);
+        self.destroy_mapped_buf(&mut rpts);
+        self.destroy_mapped_buf(&mut rcodes);
 
         unsafe {
             if self.query_pool != 0 {
@@ -3370,20 +4270,40 @@ impl GpuLaserPass1 {
                 self.desc_pool = 0;
             }
             for pipe in [
+                &mut self.ridge_hi_pipeline,
+                &mut self.col_steger_hi_pipeline,
+                &mut self.row_steger_hi_pipeline,
                 &mut self.col_steger_pipeline,
                 &mut self.row_steger_pipeline,
                 &mut self.col_sat_apply_pipeline,
+                &mut self.col_peaks_hi_pipeline,
                 &mut self.col_peaks_pipeline,
+                &mut self.col_sat_find_hi_pipeline,
                 &mut self.col_sat_find_pipeline,
                 &mut self.hist_thresh_pipeline,
+                &mut self.col_hi_pipeline,
                 &mut self.col_pipeline,
+                &mut self.row_peaks_hi_pipeline,
                 &mut self.row_peaks_pipeline,
+                &mut self.pass1_hi_pipeline,
                 &mut self.pipeline,
             ] {
                 if *pipe != 0 {
                     (self.fns.destroy_pipeline)(self.device, *pipe, ptr::null());
                     *pipe = 0;
                 }
+            }
+            if self.ridge_pipeline_layout != 0 {
+                (self.fns.destroy_pipeline_layout)(self.device, self.ridge_pipeline_layout, ptr::null());
+                self.ridge_pipeline_layout = 0;
+            }
+            if self.ridge_desc_set_layout != 0 {
+                (self.fns.destroy_descriptor_set_layout)(
+                    self.device,
+                    self.ridge_desc_set_layout,
+                    ptr::null(),
+                );
+                self.ridge_desc_set_layout = 0;
             }
             if self.pipeline_layout != 0 {
                 (self.fns.destroy_pipeline_layout)(self.device, self.pipeline_layout, ptr::null());
@@ -3402,13 +4322,20 @@ impl GpuLaserPass1 {
                 self.pipeline_cache = 0;
             }
             for sm in [
+                &mut self.ridge_hi_shader_module,
+                &mut self.steger_1d_hi_shader_module,
                 &mut self.steger_1d_shader_module,
                 &mut self.col_sat_apply_shader_module,
+                &mut self.col_peaks_hi_shader_module,
                 &mut self.col_peaks_shader_module,
+                &mut self.col_sat_find_hi_shader_module,
                 &mut self.col_sat_find_shader_module,
                 &mut self.hist_thresh_shader_module,
+                &mut self.col_hi_shader_module,
                 &mut self.col_shader_module,
+                &mut self.row_peaks_hi_shader_module,
                 &mut self.row_peaks_shader_module,
+                &mut self.pass1_hi_shader_module,
                 &mut self.shader_module,
             ] {
                 if *sm != 0 {
@@ -3452,4 +4379,703 @@ enum BufSlot {
     StegerKern,
     StegerPts,
     ColSat,
+    RidgePts,
+    RidgeCodes,
+}
+
+#[cfg(test)]
+mod ridge_hi_tests {
+    use super::*;
+    use crate::laser::{LaserDetector, LaserParams, Roi, YuvFrame};
+
+    // Exact bit-for-bit Rust mirror of `laser_ridge_filter::classifyRidgePointBitExact`
+    // (`stereo_laser_jni.cpp`) to verify `laser_ridge_hi.comp` against real Vulkan hardware.
+    fn k_round(v: f32) -> i32 {
+        (v + 0.5).floor() as i32
+    }
+
+    fn eff_sat_floor_ref(mx: i32, base_sat: i32) -> i32 {
+        if base_sat <= 22 || mx <= 165 {
+            base_sat
+        } else if mx >= 240 {
+            22
+        } else {
+            base_sat - ((base_sat - 22) * (mx - 165)) / 75
+        }
+    }
+
+    fn red_resp_ref(r: i32, g: i32, b: i32) -> i32 {
+        let mx = r.max(g.max(b));
+        let mn = r.min(g.min(b));
+        let c = mx - mn;
+        let sat = eff_sat_floor_ref(mx, 52);
+        if c == 0 || 510 * c < (2 * sat - 1) * mx {
+            return 0;
+        }
+        let ok = r == mx && if g >= b { 60 * (g - b) < 18 * c } else { r >= 165 || 10 * (r - b) >= 3 * c };
+        if ok { c } else { 0 }
+    }
+
+    fn green_resp_ref(r: i32, g: i32, b: i32) -> i32 {
+        let mx = r.max(g.max(b));
+        let mn = r.min(g.min(b));
+        let c = mx - mn;
+        let sat = eff_sat_floor_ref(mx, 52);
+        if c == 0 || 510 * c < (2 * sat - 1) * mx {
+            return 0;
+        }
+        let ok = if r == mx {
+            false
+        } else if g == mx {
+            60 * (b - r) >= -41 * c
+        } else if g >= 200 && b >= 230 && g > r + 40 {
+            60 * (r - g) < -42 * c
+        } else {
+            60 * (r - g) < -48 * c
+        };
+        if ok { c } else { 0 }
+    }
+
+    fn green_halo_ref(r: i32, g: i32, b: i32) -> i32 {
+        let mx = r.max(g.max(b));
+        let mn = r.min(g.min(b));
+        let c = mx - mn;
+        let sat = eff_sat_floor_ref(mx, 44);
+        if c == 0 || 510 * c < (2 * sat - 1) * mx {
+            return 0;
+        }
+        let ok = if r == mx {
+            false
+        } else if g == mx {
+            if g >= 230 { 60 * (b - r) >= -50 * c } else { 60 * (b - r) >= -41 * c }
+        } else if g >= 200 && b >= 230 && g > r + 40 {
+            60 * (r - g) < -42 * c
+        } else {
+            60 * (r - g) < -48 * c
+        };
+        if ok { c } else { 0 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify_ref(
+        y_buf: &[u8],
+        uv_buf: &[u8],
+        w: i32,
+        h: i32,
+        y_stride: i32,
+        uv_stride: i32,
+        uv_interleaved: i32,
+        core_off: i32,
+        mid_dist: i32,
+        sh_dist: i32,
+        sh_outer: i32,
+        mode: i32,
+        px: f32,
+        py: f32,
+        nx: f32,
+        ny: f32,
+    ) -> i8 {
+        if !px.is_finite() || !py.is_finite() {
+            return -1;
+        }
+        let sample = |x: i32, y: i32| -> (i32, i32, i32, i32) {
+            let y_idx = y * y_stride + x;
+            let cw = (w >> 1).max(1);
+            let ch = (h >> 1).max(1);
+            let cx = (x >> 1).min(cw - 1);
+            let cy = (y >> 1).min(ch - 1);
+            let i00 = cy * uv_stride + cx * 2;
+            let uv_max = uv_buf.len() as i32 - 1;
+            if y_idx < 0 || y_idx >= y_buf.len() as i32 || i00 < 0 || i00 >= uv_max {
+                return (0, 0, 0, 0);
+            }
+            let load_u = |idx: i32| -> i32 {
+                if uv_interleaved == 2 { uv_buf[(idx + 1) as usize] as i32 } else { uv_buf[idx as usize] as i32 }
+            };
+            let load_v = |idx: i32| -> i32 {
+                if uv_interleaved == 1 { uv_buf[(idx + 1) as usize] as i32 } else { uv_buf[idx as usize] as i32 }
+            };
+            let nx_c = if (x & 1) == 0 { (cx - 1).max(0) } else { (cx + 1).min(cw - 1) };
+            let ny_c = if (y & 1) == 0 { (cy - 1).max(0) } else { (cy + 1).min(ch - 1) };
+            let (u00, v00) = (load_u(i00), load_v(i00));
+            let i10 = cy * uv_stride + nx_c * 2;
+            let (u10, v10) = if i10 >= 0 && i10 < uv_max { (load_u(i10), load_v(i10)) } else { (u00, v00) };
+            let i01 = ny_c * uv_stride + cx * 2;
+            let (u01, v01) = if i01 >= 0 && i01 < uv_max { (load_u(i01), load_v(i01)) } else { (u00, v00) };
+            let i11 = ny_c * uv_stride + nx_c * 2;
+            let (u11, v11) = if i11 >= 0 && i11 < uv_max { (load_u(i11), load_v(i11)) } else { (u01, v01) };
+            let cb16 = 9 * u00 + 3 * u10 + 3 * u01 + u11 - 2048;
+            let cr16 = 9 * v00 + 3 * v10 + 3 * v01 + v11 - 2048;
+            let yv = y_buf[y_idx as usize] as i32;
+            let r = (yv + ((359 * cr16 + 2048) >> 12)).clamp(0, 255);
+            let g = (yv - ((88 * cb16 + 183 * cr16 + 2048) >> 12)).clamp(0, 255);
+            let b = (yv + ((454 * cb16 + 2048) >> 12)).clamp(0, 255);
+            (yv, r, g, b)
+        };
+        let px_resp = |r: i32, g: i32, b: i32| -> i32 {
+            if mode == 1 {
+                green_resp_ref(r, g, b)
+            } else if mode == 2 {
+                red_resp_ref(r, g, b).max(green_resp_ref(r, g, b))
+            } else {
+                red_resp_ref(r, g, b)
+            }
+        };
+        let lx1 = k_round(px - nx * sh_dist as f32);
+        let ly1 = k_round(py - ny * sh_dist as f32);
+        let rx1 = k_round(px + nx * sh_dist as f32);
+        let ry1 = k_round(py + ny * sh_dist as f32);
+        if lx1 < 0 || lx1 >= w || ly1 < 0 || ly1 >= h || rx1 < 0 || rx1 >= w || ry1 < 0 || ry1 >= h {
+            return 1;
+        }
+        let (_, c0r, c0g, c0b) = sample(k_round(px).clamp(0, w - 1), k_round(py).clamp(0, h - 1));
+        let c0_resp = px_resp(c0r, c0g, c0b);
+        let (mut peak_resp, mut peak_dom, mut peak_luma) = (0, 0, 0);
+        let (mut core_r, mut core_g, mut core_b) = (c0r, c0g, c0b);
+        let mut is_green_core = mode == 1;
+        for k in -1..=1 {
+            let sx = k_round(px + nx * (k * core_off) as f32).clamp(0, w - 1);
+            let sy = k_round(py + ny * (k * core_off) as f32).clamp(0, h - 1);
+            let (yv, r, g, b) = sample(sx, sy);
+            let (resp, dom, gh) = if mode == 1 {
+                (green_resp_ref(r, g, b), g, true)
+            } else if mode == 2 {
+                let rr = red_resp_ref(r, g, b);
+                let gg = green_resp_ref(r, g, b);
+                if rr >= gg { (rr, r, false) } else { (gg, g, true) }
+            } else {
+                (red_resp_ref(r, g, b), r, false)
+            };
+            if resp > peak_resp {
+                peak_resp = resp;
+                core_r = r;
+                core_g = g;
+                core_b = b;
+                is_green_core = gh;
+            }
+            peak_dom = peak_dom.max(dom);
+            peak_luma = peak_luma.max(yv);
+        }
+        let tight_core_ok = peak_resp >= if peak_dom >= 220 { 24 } else { 32 };
+        let (mut white_half_l, mut white_half_r, mut clip_half_l, mut clip_half_r) = (0, 0, 0, 0);
+        let (mut left_dropped, mut right_dropped, mut sat_halo_any) = (false, false, false);
+        let enter_bloom = (peak_luma >= 215 && peak_dom >= 235)
+            || ((mode == 1 || is_green_core) && peak_dom >= 245);
+        if enter_bloom {
+            let max_sat_half = sh_dist.max(core_off * 12);
+            let halo_probe_span = (core_off * 4).max(8);
+            let halo_thresh = if peak_dom >= 220 { 24 } else { 32 };
+            let (mut left_halo, mut right_halo) = (0, 0);
+            for side in 0..2 {
+                let dir = if side == 0 { -1.0f32 } else { 1.0f32 };
+                let (mut halo_resp, mut white_half, mut clip_half, mut dropped) = (0, 0, 0, false);
+                let mut d = 1;
+                while d <= max_sat_half {
+                    let sx = k_round(px + dir * nx * d as f32).clamp(0, w - 1);
+                    let sy = k_round(py + dir * ny * d as f32).clamp(0, h - 1);
+                    let (yv, r, g, b) = sample(sx, sy);
+                    let (resp, dom, gh) = if mode == 1 {
+                        (green_halo_ref(r, g, b), g, true)
+                    } else if mode == 2 {
+                        let rr = red_resp_ref(r, g, b);
+                        let gg = green_halo_ref(r, g, b);
+                        if rr >= gg { (rr, r, false) } else { (gg, g, true) }
+                    } else {
+                        (red_resp_ref(r, g, b), r, false)
+                    };
+                    halo_resp = halo_resp.max(resp);
+                    if resp > peak_resp {
+                        peak_resp = resp;
+                        core_r = r;
+                        core_g = g;
+                        core_b = b;
+                        is_green_core = gh;
+                    }
+                    peak_dom = peak_dom.max(dom);
+                    let is_white_sat = yv >= 210 && dom >= 235 && resp < halo_thresh;
+                    let is_clip = dom >= 240 && (yv >= 210 || resp >= halo_thresh);
+                    if is_white_sat || is_clip {
+                        if is_white_sat { white_half = d; }
+                        clip_half = d;
+                        d += 1;
+                    } else {
+                        dropped = true;
+                        let end_d = (max_sat_half + halo_probe_span).min(d + halo_probe_span);
+                        for hd in d..=end_d {
+                            let hx = k_round(px + dir * nx * hd as f32).clamp(0, w - 1);
+                            let hy = k_round(py + dir * ny * hd as f32).clamp(0, h - 1);
+                            let (_, hr, hg, hb) = sample(hx, hy);
+                            let (hresp, hdom, hgh) = if mode == 1 {
+                                (green_halo_ref(hr, hg, hb), hg, true)
+                            } else if mode == 2 {
+                                let rr = red_resp_ref(hr, hg, hb);
+                                let gg = green_halo_ref(hr, hg, hb);
+                                if rr >= gg { (rr, hr, false) } else { (gg, hg, true) }
+                            } else {
+                                (red_resp_ref(hr, hg, hb), hr, false)
+                            };
+                            halo_resp = halo_resp.max(hresp);
+                            if hresp > peak_resp {
+                                peak_resp = hresp;
+                                core_r = hr;
+                                core_g = hg;
+                                core_b = hb;
+                                is_green_core = hgh;
+                            }
+                            peak_dom = peak_dom.max(hdom);
+                            if halo_resp >= halo_thresh && hd > d + core_off {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if side == 0 {
+                    left_halo = halo_resp;
+                    white_half_l = white_half;
+                    clip_half_l = clip_half;
+                    left_dropped = dropped;
+                } else {
+                    right_halo = halo_resp;
+                    white_half_r = white_half;
+                    clip_half_r = clip_half;
+                    right_dropped = dropped;
+                }
+            }
+            let sat_both = left_halo >= halo_thresh && right_halo >= halo_thresh;
+            sat_halo_any = sat_both || (tight_core_ok && (left_halo >= halo_thresh || right_halo >= halo_thresh));
+            if !tight_core_ok && (white_half_l > core_off * 2 || white_half_r > core_off * 2) && !sat_both {
+                return 2;
+            }
+        }
+        if peak_resp < 24 || peak_dom < 54 {
+            return 3;
+        }
+        if peak_dom < 220 {
+            let (_, mlr, mlg, mlb) = sample(k_round(px - nx * mid_dist as f32).clamp(0, w - 1), k_round(py - ny * mid_dist as f32).clamp(0, h - 1));
+            let (_, mrr, mrg, mrb) = sample(k_round(px + nx * mid_dist as f32).clamp(0, w - 1), k_round(py + ny * mid_dist as f32).clamp(0, h - 1));
+            let rml = if is_green_core { green_resp_ref(mlr, mlg, mlb) } else { red_resp_ref(mlr, mlg, mlb) };
+            let rmr = if is_green_core { green_resp_ref(mrr, mrg, mrb) } else { red_resp_ref(mrr, mrg, mrb) };
+            let dom0 = if is_green_core { c0g } else { c0r };
+            let avg_mid = if is_green_core { (mlg + mrg) / 2 } else { (mlr + mrr) / 2 };
+            if rml.min(rmr) * 100 >= c0_resp.max(1) * 65 && dom0 <= avg_mid + 12 {
+                return 4;
+            }
+        }
+        let bloom_l = if sat_halo_any && left_dropped && clip_half_l > core_off {
+            clip_half_l + core_off * if is_green_core { 8 } else { 4 }
+        } else { 0 };
+        let bloom_r = if sat_halo_any && right_dropped && clip_half_r > core_off {
+            clip_half_r + core_off * if is_green_core { 8 } else { 4 }
+        } else { 0 };
+        let lx2 = k_round(px - nx * (sh_outer + bloom_l) as f32).clamp(0, w - 1);
+        let ly2 = k_round(py - ny * (sh_outer + bloom_l) as f32).clamp(0, h - 1);
+        let rx2 = k_round(px + nx * (sh_outer + bloom_r) as f32).clamp(0, w - 1);
+        let ry2 = k_round(py + ny * (sh_outer + bloom_r) as f32).clamp(0, h - 1);
+        let (l1y, l1r, l1g, l1b) = sample(lx1, ly1);
+        let (l2y, l2r, l2g, l2b) = sample(lx2, ly2);
+        let (r1y, r1r, r1g, r1b) = sample(rx1, ry1);
+        let (r2y, r2r, r2g, r2b) = sample(rx2, ry2);
+        if !is_green_core && peak_luma < 215 {
+            let lb = l1b.max(l2b);
+            let lr = l1r.min(l2r);
+            let rb = r1b.max(r2b);
+            let rr = r1r.min(r2r);
+            if lb > lr + 12 && rb > rr + 12 && core_b + 12 < lb.min(rb) {
+                return 5;
+            }
+        }
+        let resp_l1 = if is_green_core { green_resp_ref(l1r, l1g, l1b) } else { red_resp_ref(l1r, l1g, l1b) };
+        let resp_l2 = if is_green_core { green_resp_ref(l2r, l2g, l2b) } else { red_resp_ref(l2r, l2g, l2b) };
+        let resp_r1 = if is_green_core { green_resp_ref(r1r, r1g, r1b) } else { red_resp_ref(r1r, r1g, r1b) };
+        let resp_r2 = if is_green_core { green_resp_ref(r2r, r2g, r2b) } else { red_resp_ref(r2r, r2g, r2b) };
+        let max_sh_resp = resp_l1.min(resp_l2).max(resp_r1.min(resp_r2));
+        let left_dom = if is_green_core { l1g.min(l2g) } else { l1r.min(l2r) };
+        let right_dom = if is_green_core { r1g.min(r2g) } else { r1r.min(r2r) };
+        let max_sh_dom = left_dom.max(right_dom);
+        let d_dom = peak_dom - max_sh_dom;
+        let left_luma = if bloom_l > 0 { l1y.min(l2y) } else { (l1y + l2y) / 2 };
+        let right_luma = if bloom_r > 0 { r1y.min(r2y) } else { (r1y + r2y) / 2 };
+        let max_sh_luma = left_luma.max(right_luma);
+        if peak_luma < 215 && peak_dom < 205 {
+            let min_sh_y = l1y.min(l2y).min(r1y.min(r2y));
+            if is_green_core && d_dom < 90 {
+                let min_sh_r = l1r.min(l2r).min(r1r.min(r2r));
+                if peak_luma + 6 < min_sh_y || core_r + 8 < min_sh_r {
+                    return 5;
+                }
+            } else if !is_green_core && d_dom < 60 {
+                let min_sh_g = l1g.min(l2g).min(r1g.min(r2g));
+                let min_sh_b = l1b.min(l2b).min(r1b.min(r2b));
+                if peak_luma + 6 < min_sh_y || (core_g + 14 < min_sh_g && core_b + 14 < min_sh_b) {
+                    return 5;
+                }
+            }
+        }
+        if peak_dom < 95 {
+            let dark_ok = max_sh_dom <= 42
+                && max_sh_resp <= 10
+                && d_dom >= 28
+                && peak_dom * 10 >= max_sh_dom * 18
+                && peak_luma >= max_sh_luma + 10
+                && peak_resp >= 28;
+            if !dark_ok {
+                return 3;
+            }
+        }
+        if peak_resp < 32 {
+            let bright_ok = peak_dom >= 220 && d_dom >= 22 && max_sh_resp <= 10 && peak_luma >= max_sh_luma + 8;
+            let dark_ok = max_sh_dom <= 42 && max_sh_resp <= 10 && d_dom >= 28 && peak_resp >= 28;
+            if !bright_ok && !dark_ok {
+                return 3;
+            }
+        }
+        let max_sh_orth = if is_green_core {
+            l1r.min(l2r).max(r1r.min(r2r))
+        } else {
+            l1g.min(l2g).max(r1g.min(r2g))
+        };
+        let core_orth = if is_green_core { core_r } else { core_g };
+        let d_orth = (core_orth - max_sh_orth).max(0);
+        let cyan_ok = is_green_core && peak_dom >= 205 && core_b >= 215 && core_b > core_r + 55
+            && (d_orth as f32) <= 0.72 * (d_dom.max(1) as f32);
+        let spec_ok = peak_luma >= 215
+            || (is_green_core && peak_dom >= 245)
+            || cyan_ok
+            || (d_orth as f32) <= 0.32 * (d_dom.max(1) as f32);
+        let dom_prom = spec_ok && (d_dom >= 22 || (peak_dom >= 245 && max_sh_dom <= 232));
+        let min_c = if peak_dom >= 220 { 18 } else { 24 };
+        if dom_prom && peak_resp - max_sh_resp >= min_c && max_sh_resp <= ((peak_resp as f32) * 0.60) as i32 {
+            return 0;
+        }
+        if spec_ok && d_dom >= 36 && (peak_luma - max_sh_luma) >= 22 && peak_resp - max_sh_resp >= 16 {
+            return 0;
+        }
+        if peak_luma >= 215 && (peak_luma - max_sh_luma) >= 48 && peak_resp >= if peak_dom >= 220 { 24 } else { 32 } {
+            0
+        } else {
+            6
+        }
+    }
+
+    #[test]
+    fn vram_fused_gpu_ridge_hi_is_bit_exact_on_4k_nv21_and_nv12() {
+        let mut det = LaserDetector::default();
+        if !det.ensure_gpu_ready() {
+            eprintln!("SKIP vram_fused_gpu_ridge_hi test: no Vulkan GPU");
+            return;
+        }
+        let (w, h) = (4000usize, 3000usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let mut y_plane = vec![75u8; w * h];
+        // Synthetic 4K scene containing: blooming white-core green stripe, sharp red stripe,
+        // dim dark-surface stripe, flat green wash, wide white wall, and textured background.
+        let mut uv_nv21 = vec![128u8; cw * 2 * ch];
+        let mut uv_nv12 = vec![128u8; cw * 2 * ch];
+        let set_px = |y_p: &mut [u8], nv21: &mut [u8], nv12: &mut [u8], x: usize, y: usize, yv: u8, u: u8, v: u8| {
+            y_p[y * w + x] = yv;
+            let ci = (y / 2) * (cw * 2) + (x / 2) * 2;
+            nv21[ci] = v;
+            nv21[ci + 1] = u;
+            nv12[ci] = u;
+            nv12[ci + 1] = v;
+        };
+        for y in 0..h {
+            // 1. Blooming saturated green stripe around x = 2000 (white core + green wings)
+            for dx in -16isize..=16 {
+                let x = (2000isize + dx) as usize;
+                let ad = dx.abs();
+                let (yv, u, v) = if ad <= 4 {
+                    (254, 120, 118)
+                } else if ad <= 10 {
+                    (195, 70, 50)
+                } else {
+                    (120, 95, 82)
+                };
+                set_px(&mut y_plane, &mut uv_nv21, &mut uv_nv12, x, y, yv, u, v);
+            }
+            // 2. Sharp red stripe around x = 1100
+            for dx in -6isize..=6 {
+                let x = (1100isize + dx) as usize;
+                let (yv, u, v) = if dx.abs() <= 2 { (165, 82, 235) } else { (110, 108, 175) };
+                set_px(&mut y_plane, &mut uv_nv21, &mut uv_nv12, x, y, yv, u, v);
+            }
+            // 3. Wide white reflector without halo around x = 2800 (should fail FAIL_SAT_HALO)
+            for dx in -20isize..=20 {
+                let x = (2800isize + dx) as usize;
+                set_px(&mut y_plane, &mut uv_nv21, &mut uv_nv12, x, y, 252, 128, 128);
+            }
+            // 4. Broad flat green card around x = 3300 (should fail FAIL_PEAK / FAIL_SHOULDER)
+            for dx in -50isize..=50 {
+                let x = (3300isize + dx) as usize;
+                set_px(&mut y_plane, &mut uv_nv21, &mut uv_nv12, x, y, 145, 80, 65);
+            }
+        }
+
+        let mut pts: Vec<[f32; 4]> = Vec::new();
+        for &(cx, nx, ny) in &[
+            (2000.25f32, 1.0f32, 0.0f32),
+            (1100.4, 1.0, 0.0),
+            (2800.0, 1.0, 0.0),
+            (3300.0, 1.0, 0.0),
+            (500.0, 0.707, 0.707),
+            (4.0, 1.0, 0.0),
+        ] {
+            for k in 0..80 {
+                let py = 60.0 + (k as f32) * 35.0;
+                pts.push([cx + ((k % 5) as f32 - 2.0) * 0.4, py, nx, ny]);
+            }
+        }
+        pts.push([f32::NAN, 100.0, 1.0, 0.0]);
+
+        for &(uv_int, label) in &[(2i32, "NV21"), (1i32, "NV12")] {
+            let uv_buf = if uv_int == 2 { &uv_nv21 } else { &uv_nv12 };
+            let (u_slice, v_slice) = if uv_int == 2 {
+                (&uv_buf[1..], &uv_buf[..uv_buf.len() - 1])
+            } else {
+                (&uv_buf[..uv_buf.len() - 1], &uv_buf[1..])
+            };
+            let frame = YuvFrame {
+                y: &y_plane,
+                u: u_slice,
+                v: v_slice,
+                width: w,
+                height: h,
+                y_stride: w,
+                uv_stride: cw * 2,
+                uv_pixel_stride: 2,
+            };
+            let roi = Roi::full(w, h);
+            let mut out = Vec::new();
+            let mut p = LaserParams::default();
+            p.color = crate::laser::LaserColor::Green;
+            let _ = det.detect(&frame, &roi, &p, &mut out);
+
+            for mode in 0..=2 {
+                let mut gpu_codes = vec![99i8; pts.len()];
+                let ok = unsafe {
+                    easyscan_gpu_classify_ridge_hi(
+                        y_plane.as_ptr(),
+                        w as i32,
+                        h as i32,
+                        w as i32,
+                        (cw * 2) as i32,
+                        uv_int,
+                        0,
+                        (h - 1) as i32,
+                        0,
+                        (ch - 1) as i32,
+                        2,
+                        6,
+                        28,
+                        44,
+                        mode,
+                        pts.as_ptr() as *const f32,
+                        pts.len() as i32,
+                        gpu_codes.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(ok, 1, "{label} mode={mode}: VRAM-fused GPU ridge should hit cache");
+                let mut pass_cnt = 0usize;
+                for (i, pt) in pts.iter().enumerate() {
+                    let ref_code = classify_ref(
+                        &y_plane,
+                        uv_buf,
+                        w as i32,
+                        h as i32,
+                        w as i32,
+                        (cw * 2) as i32,
+                        uv_int,
+                        2,
+                        6,
+                        28,
+                        44,
+                        mode,
+                        pt[0],
+                        pt[1],
+                        pt[2],
+                        pt[3],
+                    );
+                    assert_eq!(
+                        gpu_codes[i], ref_code,
+                        "{label} mode={mode} pt[{i}]={pt:?}: gpu={} != ref={}",
+                        gpu_codes[i], ref_code
+                    );
+                    if ref_code == 0 {
+                        pass_cnt += 1;
+                    }
+                }
+                eprintln!(
+                    "VRAM-fused GPU ridge 4K {label} mode={mode} PASS: {}/{} exact (pass_pts={})",
+                    pts.len(),
+                    pts.len(),
+                    pass_cnt
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn high_res_cropped_box_roi_padded_vram_ridge_and_pass1_hi_are_bit_exact() {
+        let Some(_) = GpuLaserPass1::try_new() else {
+            eprintln!("SKIP cropped-box 4K test: no Vulkan GPU on host");
+            return;
+        };
+        let (w, h) = (4000usize, 3000usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let mut y_plane = vec![72u8; w * h];
+        let mut uv_nv21 = vec![128u8; cw * 2 * ch];
+
+        // Paint a saturated vertical green laser stripe + diagonal horizontal branch + bright white glare
+        // spanning across a cropped 3D-box vertical ROI [y0=600..y1=2200) and into the padded halo.
+        for y in 440..2360 {
+            let cx_stripe = 1980.0 + 40.0 * ((y as f32) * 0.004).sin();
+            for dx in -12i32..=12 {
+                let x = (cx_stripe.round() as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                let ad = dx.abs();
+                let (yv, u, v) = if ad <= 2 {
+                    (250u8, 126u8, 126u8) // saturated white core
+                } else if ad <= 7 {
+                    (210u8, 86u8, 62u8) // vivid green halo
+                } else {
+                    (115u8, 118u8, 108u8) // faint skirt
+                };
+                y_plane[y * w + x] = yv;
+                let cy = y / 2;
+                let cx = x / 2;
+                uv_nv21[cy * cw * 2 + cx * 2] = v;
+                uv_nv21[cy * cw * 2 + cx * 2 + 1] = u;
+            }
+        }
+        // Horizontal saturated stripe near y=1350 across x=1100..2600 (exercises col_reduce_hi + col_peaks_hi)
+        for x in 1100..2600 {
+            let cy_s = 1350 + (((x as f32) * 0.006).cos() * 18.0).round() as i32;
+            for dy in -8i32..=8 {
+                let y = (cy_s + dy).clamp(0, h as i32 - 1) as usize;
+                let ad = dy.abs();
+                let (yv, u, v) = if ad <= 2 {
+                    (248u8, 128u8, 128u8)
+                } else {
+                    (195u8, 88u8, 66u8)
+                };
+                y_plane[y * w + x] = yv;
+                let cy = y / 2;
+                let cx = x / 2;
+                uv_nv21[cy * cw * 2 + cx * 2] = v;
+                uv_nv21[cy * cw * 2 + cx * 2 + 1] = u;
+            }
+        }
+
+        let frame = YuvFrame {
+            y: &y_plane,
+            u: &uv_nv21[1..],
+            v: &uv_nv21,
+            width: w,
+            height: h,
+            y_stride: w,
+            uv_stride: cw * 2,
+            uv_pixel_stride: 2,
+        };
+        let y0 = 600usize;
+        let y1 = 2200usize;
+        let spans = vec![(900u32, 2900u32); y1 - y0];
+        let roi = Roi { y0, spans };
+
+        let mut p = LaserParams::default();
+        p.color = crate::laser::LaserColor::Green;
+
+        let mut det_cpu = LaserDetector::default();
+        det_cpu.set_gpu_mode(crate::laser::GpuLaserMode::ForceCpu);
+        let mut pts_cpu = Vec::new();
+        let _ = det_cpu.detect(&frame, &roi, &p, &mut pts_cpu);
+
+        let mut det_gpu = LaserDetector::default();
+        det_gpu.set_gpu_mode(crate::laser::GpuLaserMode::ForceGpu);
+        let mut pts_gpu = Vec::new();
+        let _ = det_gpu.detect(&frame, &roi, &p, &mut pts_gpu);
+
+        assert!(pts_cpu.len() > 1000, "expected >1000 laser pts, got {}", pts_cpu.len());
+        assert_eq!(pts_gpu.len(), pts_cpu.len(), "cropped 4K box ROI count mismatch");
+        let mut max_diff = 0.0f32;
+        for (i, (g, c)) in pts_gpu.iter().zip(pts_cpu.iter()).enumerate() {
+            let d = (g[0] - c[0]).abs().max((g[1] - c[1]).abs());
+            if d > max_diff {
+                max_diff = d;
+            }
+            assert!(d <= 1e-4, "cropped 4K box ROI pt[{i}] diff={d}: gpu={g:?} cpu={c:?}");
+        }
+
+        // Now verify VRAM-fused `easyscan_gpu_classify_ridge_hi` HITS the ±152-padded VRAM cache
+        // even for points sitting right at the top (y=602) and bottom (y=2198) of the 3D box!
+        let probe_pts: Vec<[f32; 4]> = vec![
+            [1980.0, 602.0, 0.0, 1.0],
+            [1980.0, 602.0, 1.0, 0.0],
+            [1980.0, 1350.0, 0.0, 1.0],
+            [1980.0, 2198.0, 0.0, 1.0],
+            [1980.0, 2198.0, 1.0, 0.0],
+            [1500.0, 1350.0, 0.0, 1.0],
+        ];
+        // Mirror stereo_laser_jni.cpp pad = max(46 + 6*16 + 8, 48) = 150
+        let y_row_lo = (602 - 150).max(0);
+        let y_row_hi = (2198 + 150).min(h as i32 - 1);
+        let uv_row_lo = ((y_row_lo >> 1) - 1).max(0);
+        let uv_row_hi = ((y_row_hi >> 1) + 1).min(ch as i32 - 1);
+        let mut gpu_codes = vec![99i8; probe_pts.len()];
+        let ok = unsafe {
+            easyscan_gpu_classify_ridge_hi(
+                y_plane.as_ptr(),
+                w as i32,
+                h as i32,
+                w as i32,
+                (cw * 2) as i32,
+                2, // NV21
+                y_row_lo,
+                y_row_hi,
+                uv_row_lo,
+                uv_row_hi,
+                6,
+                10,
+                27,
+                46,
+                1, // GREEN
+                probe_pts.as_ptr() as *const f32,
+                probe_pts.len() as i32,
+                gpu_codes.as_mut_ptr(),
+            )
+        };
+        assert_eq!(
+            ok, 1,
+            "cropped 3D-box ROI (±150 px ridge pad) MUST hit padded VRAM cache!"
+        );
+        for (i, pt) in probe_pts.iter().enumerate() {
+            let ref_code = classify_ref(
+                &y_plane,
+                &uv_nv21,
+                w as i32,
+                h as i32,
+                w as i32,
+                (cw * 2) as i32,
+                2,
+                6,
+                10,
+                27,
+                46,
+                1,
+                pt[0],
+                pt[1],
+                pt[2],
+                pt[3],
+            );
+            assert_eq!(
+                gpu_codes[i], ref_code,
+                "cropped box ridge pt[{i}]={pt:?}: gpu={} != ref={}",
+                gpu_codes[i], ref_code
+            );
+        }
+        eprintln!(
+            "Cropped 4K 3D-box ROI PASS: {} pts (max_diff={:.6}px), padded VRAM ridge 6/6 exact (y_pad_top=152)!",
+            pts_gpu.len(),
+            max_diff
+        );
+    }
 }

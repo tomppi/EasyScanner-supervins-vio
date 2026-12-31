@@ -117,6 +117,8 @@ object LaserStripeFilter {
      * `LASER_RAW`, `LASER_IN`, `LASER_OUT`, and `LASER_CAM`. If fewer than [MIN_PASS_POINTS]
      * survive overall, all laser layers are cleared.
      */
+    private val hiResDiagTl = ThreadLocal.withInitial { IntArray(13) }
+
     fun filterInPlace(
         result: FrameResult,
         planes: YuvPlanes,
@@ -124,6 +126,63 @@ object LaserStripeFilter {
         skipSpatialBand: Boolean = false,
         dist: DoubleArray? = null,
     ): Verdict {
+        // High-resolution (> 2048, e.g. 4000x3000) fused native fast path: runs VRAM-fused GPU
+        // ridge + bridging + contiguous-run + spatial-band + O(N) layer compaction in ONE JNI call
+        // with zero per-frame Kotlin array allocations (0-ULP bit-exact).
+        // Lower resolutions (<= 2048, e.g. 1920x1440) stay 100% on the confirmed path below.
+        if (max(planes.width, planes.height) > HIGH_RES_LASER_OPT_MIN_DIM &&
+            hasNativeRidgeFilter &&
+            planes.y.isDirect && planes.u.isDirect && planes.v.isDirect &&
+            result.length >= FrameResult.H.LEN
+        ) {
+            val mode = when (color.lowercase()) {
+                "green" -> MODE_GREEN
+                "auto" -> MODE_AUTO
+                else -> MODE_RED
+            }
+            val diag = hiResDiagTl.get()!!
+            val fusedOk = try {
+                NativeLib.nativeFilterLaserRidgeAndCompactHi(
+                    result.data, result.length,
+                    planes.y, planes.u, planes.v,
+                    planes.y.limit(), min(planes.u.limit(), planes.v.limit()),
+                    planes.width, planes.height, planes.yStride, planes.uvStride, planes.uvPixelStride,
+                    mode, skipSpatialBand, dist, diag,
+                )
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            }
+            if (fusedOk) {
+                lastGpuFailed = false
+                val accepted = diag[0] == 1
+                val newLen = diag[1]
+                val raw = diag[2]
+                val kept = diag[5]
+                lastDiag = FilterDiag(
+                    raw = raw,
+                    ridgePass = diag[3],
+                    afterSeg = diag[4],
+                    kept = kept,
+                    fEdge = diag[6],
+                    fSatHalo = diag[7],
+                    fCore = diag[8],
+                    fPeak = diag[9],
+                    fInk = diag[10],
+                    fShoulder = diag[11],
+                    fBand = diag[12],
+                )
+                if (raw > 0) {
+                    ScanFlightLog.recover("kt_ridge_native", "LASER_RIDGE", "Vulkan ridge filter active (count=$raw)")
+                    ScanFlightLog.recover("kt_ridge_nondirect", "LASER_RIDGE", "Vulkan ridge filter active")
+                }
+                if (!accepted) {
+                    result.clearLaserLayers()
+                    return Verdict(false, kept, raw)
+                }
+                result.length = newLen
+                return Verdict(true, kept, raw)
+            }
+        }
         var rawOffset = -1
         var rawCount = 0
         var hasAnyLaser = false
@@ -455,6 +514,97 @@ object LaserStripeFilter {
     }
 
     /**
+     * Resolution gate separating the confirmed `<= 2048` (`1920x1440` and below) laser compaction
+     * code from the bit-exact high-resolution (`4000x3000` / `4080x3060`) O(N) spatial hash grid.
+     */
+    private const val HIGH_RES_LASER_OPT_MIN_DIM = 2048
+
+    private class KeptSpatialGrid2Px {
+        private var mask = 0
+        private var head = IntArray(0)
+        private var next = IntArray(0)
+
+        private fun hashCell(cx: Int, cy: Int): Int =
+            (cx * 73856093) xor (cy * 19349663)
+
+        fun build(kx: FloatArray, ky: FloatArray, kCount: Int) {
+            var cap = 64
+            val need = max(64, kCount * 2)
+            while (cap < need) cap = cap shl 1
+            mask = cap - 1
+            if (head.size < cap) head = IntArray(cap)
+            head.fill(-1, 0, cap)
+            if (next.size < kCount) next = IntArray(kCount)
+            for (j in kCount - 1 downTo 0) {
+                val x = kx[j]
+                val y = ky[j]
+                if (!x.isFinite() || !y.isFinite()) {
+                    next[j] = -1
+                    continue
+                }
+                val cx = kotlin.math.floor(x * 0.25f).toInt()
+                val cy = kotlin.math.floor(y * 0.25f).toInt()
+                val slot = hashCell(cx, cy) and mask
+                next[j] = head[slot]
+                head[slot] = j
+            }
+        }
+
+        fun findNear(kx: FloatArray, ky: FloatArray, x: Float, y: Float, dist2: Float): Int {
+            if (!x.isFinite() || !y.isFinite()) return -1
+            val cx = kotlin.math.floor(x * 0.25f).toInt()
+            val cy = kotlin.math.floor(y * 0.25f).toInt()
+            for (dy in -1..1) {
+                for (dx in -1..1) {
+                    var j = head[hashCell(cx + dx, cy + dy) and mask]
+                    while (j >= 0) {
+                        val ddx = x - kx[j]
+                        val ddy = y - ky[j]
+                        if (ddx * ddx + ddy * ddy <= dist2) return j
+                        j = next[j]
+                    }
+                }
+            }
+            return -1
+        }
+
+        fun findNearestUnused(
+            kx: FloatArray,
+            ky: FloatArray,
+            used: BooleanArray,
+            x: Float,
+            y: Float,
+            dist2: Float,
+        ): Int {
+            if (!x.isFinite() || !y.isFinite()) return -1
+            val cx = kotlin.math.floor(x * 0.25f).toInt()
+            val cy = kotlin.math.floor(y * 0.25f).toInt()
+            var bestIdx = -1
+            var bestD2 = dist2
+            for (dy in -1..1) {
+                for (dx in -1..1) {
+                    var j = head[hashCell(cx + dx, cy + dy) and mask]
+                    while (j >= 0) {
+                        if (!used[j]) {
+                            val ddx = x - kx[j]
+                            val ddy = y - ky[j]
+                            val d2 = ddx * ddx + ddy * ddy
+                            if (d2 < bestD2 || (d2 == bestD2 && (bestIdx < 0 || j < bestIdx))) {
+                                bestD2 = d2
+                                bestIdx = j
+                            }
+                        }
+                        j = next[j]
+                    }
+                }
+            }
+            return bestIdx
+        }
+    }
+
+    private val highResGridTl = ThreadLocal.withInitial { KeptSpatialGrid2Px() }
+
+    /**
      * Compacts `LASER_RAW`, `LASER_IN`, `LASER_OUT`, `LASER_FIT`, and `LASER_CAM` layers in-place
      * to keep only points passing [keep], and emits `LASER_RAW` strictly before any `LASER_IN` /
      * `LASER_OUT` layer so downstream consumers never read unfiltered `LASER_IN`.
@@ -478,6 +628,12 @@ object LaserStripeFilter {
                 kw++
             }
         }
+        val frameW = if (r.length >= FrameResult.H.LEN) r[FrameResult.H.FRAME_W].toInt() else 0
+        val frameH = if (r.length >= FrameResult.H.LEN) r[FrameResult.H.FRAME_H].toInt() else 0
+        val useHighResGrid = max(frameW, frameH) > HIGH_RES_LASER_OPT_MIN_DIM && keptRawCount > 0
+        val highResGrid = if (useHighResGrid) {
+            highResGridTl.get()!!.also { it.build(keptX, keptY, keptRawCount) }
+        } else null
         val fx = r[FrameResult.H.FX]
         val fy = r[FrameResult.H.FY]
         val cx = r[FrameResult.H.CX]
@@ -509,7 +665,11 @@ object LaserStripeFilter {
                     for (i in 0 until count) {
                         val px = data[srcBase + i * 2]
                         val py = data[srcBase + i * 2 + 1]
-                        val hit = findNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f, hintIn)
+                        val hit = if (highResGrid != null) {
+                            highResGrid.findNear(keptX, keptY, px, py, 4f)
+                        } else {
+                            findNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f, hintIn)
+                        }
                         if (hit >= 0) {
                             hintIn = hit
                             inBuf[inCount * 2] = px
@@ -526,7 +686,11 @@ object LaserStripeFilter {
                     for (i in 0 until count) {
                         val px = data[srcBase + i * 2]
                         val py = data[srcBase + i * 2 + 1]
-                        val hit = findNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f, hintOut)
+                        val hit = if (highResGrid != null) {
+                            highResGrid.findNear(keptX, keptY, px, py, 4f)
+                        } else {
+                            findNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f, hintOut)
+                        }
                         if (hit >= 0) {
                             hintOut = hit
                             outBuf[outCount * 2] = px
@@ -588,7 +752,11 @@ object LaserStripeFilter {
                         val py = (fy * yd + cy).toFloat()
                         // Strict 1-to-1 nearest unused kept raw match within 2.0 px (dist2 <= 4.0)
                         // so rejected nearby speckles/twins never leak into LASER_CAM (cam <= raw).
-                        val hit = findNearestUnusedKeptPoint(keptX, keptY, usedRaw, keptRawCount, px, py, 4f, hintCam)
+                        val hit = if (highResGrid != null) {
+                            highResGrid.findNearestUnused(keptX, keptY, usedRaw, px, py, 4f)
+                        } else {
+                            findNearestUnusedKeptPoint(keptX, keptY, usedRaw, keptRawCount, px, py, 4f, hintCam)
+                        }
                         if (hit >= 0) {
                             usedRaw[hit] = true
                             hintCam = hit

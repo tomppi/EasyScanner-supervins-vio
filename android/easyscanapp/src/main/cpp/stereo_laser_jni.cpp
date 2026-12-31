@@ -5,6 +5,9 @@
 #include "vk_compute_hub.h"
 #endif
 
+#include "rust_wide_yuv_cache.h"
+#include "high_res_laser_pool.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -1067,11 +1070,29 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
   return outN;
 }
 
+#endif  // STEREO_LASER_HOST_TEST
+
 namespace laser_ridge_filter {
 
 constexpr int MODE_RED = 0;
 constexpr int MODE_GREEN = 1;
+constexpr int MODE_AUTO = 2;
+
+constexpr int RIDGE_PASS = 0;
+constexpr int FAIL_EDGE = 1;
+constexpr int FAIL_SAT_HALO = 2;
+constexpr int FAIL_CORE = 3;
+constexpr int FAIL_PEAK = 4;
+constexpr int FAIL_SUB_INK = 5;
+constexpr int FAIL_SHOULDER = 6;
+
 constexpr int MIN_CORE_SAT = 52;
+constexpr int MIN_HALO_SAT = 44;
+constexpr int MIN_CORE_RESPONSE = 32;
+constexpr int MIN_DOM_CHANNEL = 95;
+constexpr int MIN_CHROMA_CONTRAST = 24;
+constexpr int MIN_DOM_CONTRAST = 22;
+constexpr float MAX_SHOULDER_RATIO = 0.60f;
 constexpr uint8_t MIN_QUALITY_Q8 = 25u;
 
 struct QualityYuvView {
@@ -1088,6 +1109,36 @@ struct QualityYuvView {
   int yStride;
   int uvStride;
   int uvPixelStride;
+};
+
+struct RidgeYuvHybridView {
+  const uint8_t *srcY = nullptr;
+  const uint8_t *srcU = nullptr;
+  const uint8_t *srcV = nullptr;
+  const uint8_t *uvBasePtr = nullptr;
+  const uint8_t *cachedY = nullptr;
+  int yCacheOff = 0;
+  int yCacheEnd = 0;
+  const uint8_t *cachedUv = nullptr;
+  int uvCacheOff = 0;
+  int uvCacheEnd = 0;
+  int width = 0;
+  int height = 0;
+  int yRowBase = 0;
+  int yOff = 0;
+  int yStride = 0;
+  int yBandLen = 0;
+  int uvRowBase = 0;
+  int uvOff = 0;
+  int uvStride = 0;
+  int uvPixStride = 0;
+  int uvBandLen = 0;
+  int uvInterleaved = 0;  // 0=planar, 1=NV12, 2=NV21
+  int coreOff = 1;
+  int midDist = 2;
+  int shDist = 4;
+  int shOuter = 7;
+  int mode = MODE_RED;
 };
 
 inline int kRoundToInt(float v) {
@@ -1144,6 +1195,414 @@ inline int greenResponse(int r, int g, int b) {
   return ok ? c : 0;
 }
 
+inline int greenHaloResponse(int r, int g, int b) {
+  const int mx = std::max(r, std::max(g, b));
+  const int mn = std::min(r, std::min(g, b));
+  const int c = mx - mn;
+  const int sat = effSatFloor(mx, MIN_HALO_SAT);
+  if (c == 0 || 510 * c < (2 * sat - 1) * mx) return 0;
+  bool ok = false;
+  if (r != mx) {
+    if (g == mx) {
+      ok = (g >= 230) ? (60 * (b - r) >= -50 * c) : (60 * (b - r) >= -41 * c);
+    } else if (g >= 200 && b >= 230 && g > r + 40) {
+      ok = (60 * (r - g) < -42 * c);
+    } else {
+      ok = (60 * (r - g) < -48 * c);
+    }
+  }
+  return ok ? c : 0;
+}
+
+inline int pixelResponseMode(int r, int g, int b, int mode) {
+  if (mode == MODE_GREEN) return greenResponse(r, g, b);
+  if (mode == MODE_AUTO) return std::max(redResponse(r, g, b), greenResponse(r, g, b));
+  return redResponse(r, g, b);
+}
+
+inline int loadHybridY(const RidgeYuvHybridView &pc, int yIdx) {
+  const int yFull = pc.yOff + yIdx;
+  if (pc.cachedY && yFull >= pc.yCacheOff && yFull < pc.yCacheEnd) {
+    return static_cast<int>(pc.cachedY[yFull - pc.yCacheOff]);
+  }
+  return static_cast<int>(pc.srcY[yFull]);
+}
+
+inline int loadHybridU(const RidgeYuvHybridView &pc, int idx) {
+  if (pc.uvInterleaved == 2) {
+    const int uvFull = pc.uvOff + idx + 1;
+    if (pc.cachedUv && uvFull >= pc.uvCacheOff && uvFull < pc.uvCacheEnd) {
+      return static_cast<int>(pc.cachedUv[uvFull - pc.uvCacheOff]);
+    }
+    return static_cast<int>(pc.srcU[pc.uvOff + idx]);
+  }
+  const int uvFull = pc.uvOff + idx;
+  if (pc.uvInterleaved == 1 && pc.cachedUv && uvFull >= pc.uvCacheOff && uvFull < pc.uvCacheEnd) {
+    return static_cast<int>(pc.cachedUv[uvFull - pc.uvCacheOff]);
+  }
+  return static_cast<int>(pc.srcU[uvFull]);
+}
+
+inline int loadHybridV(const RidgeYuvHybridView &pc, int idx) {
+  if (pc.uvInterleaved == 1) {
+    const int uvFull = pc.uvOff + idx + 1;
+    if (pc.cachedUv && uvFull >= pc.uvCacheOff && uvFull < pc.uvCacheEnd) {
+      return static_cast<int>(pc.cachedUv[uvFull - pc.uvCacheOff]);
+    }
+    return static_cast<int>(pc.srcV[pc.uvOff + idx]);
+  }
+  if (pc.uvInterleaved == 2) {
+    const int uvFull = pc.uvOff + idx;
+    if (pc.cachedUv && uvFull >= pc.uvCacheOff && uvFull < pc.uvCacheEnd) {
+      return static_cast<int>(pc.cachedUv[uvFull - pc.uvCacheOff]);
+    }
+    return static_cast<int>(pc.srcV[uvFull]);
+  }
+  return static_cast<int>(pc.srcV[pc.uvOff + idx]);
+}
+
+// Bit-for-bit faithful port of `sampleRgbBilinear` in `shaders/laser_ridge_filter.comp`.
+inline uint32_t sampleRgbBilinearHybrid(const RidgeYuvHybridView &pc, int x, int y) {
+  const int yIdx = (y - pc.yRowBase) * pc.yStride + x;
+  const int cw = std::max(1, pc.width >> 1);
+  const int ch = std::max(1, pc.height >> 1);
+  const int cx = std::min(x >> 1, cw - 1);
+  const int cy = std::min(y >> 1, ch - 1);
+  const int cyRel = cy - pc.uvRowBase;
+  const int i00 = cyRel * pc.uvStride + cx * pc.uvPixStride;
+  const int uvMaxIdx = (pc.uvInterleaved != 0) ? (pc.uvBandLen - 1) : pc.uvBandLen;
+  if (yIdx < 0 || yIdx >= pc.yBandLen || cyRel < 0 || i00 < 0 || i00 >= uvMaxIdx) {
+    return 0u;
+  }
+  const int nx = ((x & 1) == 0) ? std::max(0, cx - 1) : std::min(cw - 1, cx + 1);
+  const int ny = ((y & 1) == 0) ? std::max(0, cy - 1) : std::min(ch - 1, cy + 1);
+  const int nyRel = ny - pc.uvRowBase;
+
+  const int u00 = loadHybridU(pc, i00);
+  const int v00 = loadHybridV(pc, i00);
+  const int i10 = cyRel * pc.uvStride + nx * pc.uvPixStride;
+  const int u10 = (i10 >= 0 && i10 < uvMaxIdx) ? loadHybridU(pc, i10) : u00;
+  const int v10 = (i10 >= 0 && i10 < uvMaxIdx) ? loadHybridV(pc, i10) : v00;
+  const int i01 = nyRel * pc.uvStride + cx * pc.uvPixStride;
+  const int u01 = (nyRel >= 0 && i01 >= 0 && i01 < uvMaxIdx) ? loadHybridU(pc, i01) : u00;
+  const int v01 = (nyRel >= 0 && i01 >= 0 && i01 < uvMaxIdx) ? loadHybridV(pc, i01) : v00;
+  const int i11 = nyRel * pc.uvStride + nx * pc.uvPixStride;
+  const int u11 = (nyRel >= 0 && i11 >= 0 && i11 < uvMaxIdx) ? loadHybridU(pc, i11) : u01;
+  const int v11 = (nyRel >= 0 && i11 >= 0 && i11 < uvMaxIdx) ? loadHybridV(pc, i11) : v01;
+
+  const int u16 = 9 * u00 + 3 * u10 + 3 * u01 + u11;
+  const int v16 = 9 * v00 + 3 * v10 + 3 * v01 + v11;
+  const int cb16 = u16 - 2048;
+  const int cr16 = v16 - 2048;
+  const int yv = loadHybridY(pc, yIdx);
+  const int r = clampInt(yv + ((359 * cr16 + 2048) >> 12), 0, 255);
+  const int g = clampInt(yv - ((88 * cb16 + 183 * cr16 + 2048) >> 12), 0, 255);
+  const int b = clampInt(yv + ((454 * cb16 + 2048) >> 12), 0, 255);
+  return (static_cast<uint32_t>(yv) << 24u) |
+         (static_cast<uint32_t>(r) << 16u) |
+         (static_cast<uint32_t>(g) << 8u) |
+         static_cast<uint32_t>(b);
+}
+
+// Bit-for-bit faithful C++ port of `classifyPoint` in `shaders/laser_ridge_filter.comp` for
+// high-resolution (> 2048) zero-copy classification directly from Rust's HOST_CACHED staging YUV.
+inline int8_t classifyRidgePointBitExact(
+    const RidgeYuvHybridView &pc, float px, float py, float nx, float ny) {
+  if (!std::isfinite(px) || !std::isfinite(py)) {
+    return static_cast<int8_t>(-1);
+  }
+  const int lx1 = kRoundToInt(px - nx * static_cast<float>(pc.shDist));
+  const int ly1 = kRoundToInt(py - ny * static_cast<float>(pc.shDist));
+  const int rx1 = kRoundToInt(px + nx * static_cast<float>(pc.shDist));
+  const int ry1 = kRoundToInt(py + ny * static_cast<float>(pc.shDist));
+  if (lx1 < 0 || lx1 >= pc.width || ly1 < 0 || ly1 >= pc.height ||
+      rx1 < 0 || rx1 >= pc.width || ry1 < 0 || ry1 >= pc.height) {
+    return static_cast<int8_t>(FAIL_EDGE);
+  }
+
+  const uint32_t c0 = sampleRgbBilinearHybrid(
+      pc, clampInt(kRoundToInt(px), 0, pc.width - 1),
+      clampInt(kRoundToInt(py), 0, pc.height - 1));
+  const int c0R = static_cast<int>((c0 >> 16u) & 0xFFu);
+  const int c0G = static_cast<int>((c0 >> 8u) & 0xFFu);
+  const int c0B = static_cast<int>(c0 & 0xFFu);
+  const int c0Resp = pixelResponseMode(c0R, c0G, c0B, pc.mode);
+
+  int peakResp = 0;
+  int peakDom = 0;
+  int peakLuma = 0;
+  int coreR = c0R;
+  int coreG = c0G;
+  int coreB = c0B;
+  bool isGreenCore = (pc.mode == MODE_GREEN);
+
+  for (int k = -1; k <= 1; ++k) {
+    const int sx = clampInt(kRoundToInt(px + nx * static_cast<float>(k * pc.coreOff)), 0, pc.width - 1);
+    const int sy = clampInt(kRoundToInt(py + ny * static_cast<float>(k * pc.coreOff)), 0, pc.height - 1);
+    const uint32_t rgb = sampleRgbBilinearHybrid(pc, sx, sy);
+    const int r = static_cast<int>((rgb >> 16u) & 0xFFu);
+    const int g = static_cast<int>((rgb >> 8u) & 0xFFu);
+    const int b = static_cast<int>(rgb & 0xFFu);
+    const int yv = static_cast<int>((rgb >> 24u) & 0xFFu);
+    int resp;
+    int dom;
+    bool greenHere;
+    if (pc.mode == MODE_GREEN) {
+      resp = greenResponse(r, g, b); dom = g; greenHere = true;
+    } else if (pc.mode == MODE_AUTO) {
+      const int rr = redResponse(r, g, b);
+      const int gg = greenResponse(r, g, b);
+      if (rr >= gg) { resp = rr; dom = r; greenHere = false; }
+      else { resp = gg; dom = g; greenHere = true; }
+    } else {
+      resp = redResponse(r, g, b); dom = r; greenHere = false;
+    }
+    if (resp > peakResp) {
+      peakResp = resp;
+      coreR = r; coreG = g; coreB = b;
+      isGreenCore = greenHere;
+    }
+    if (dom > peakDom) peakDom = dom;
+    if (yv > peakLuma) peakLuma = yv;
+  }
+
+  const bool tightCoreOk = (peakResp >= ((peakDom >= 220) ? 24 : MIN_CORE_RESPONSE));
+  int whiteHalfL = 0, whiteHalfR = 0;
+  int clipHalfL = 0, clipHalfR = 0;
+  bool leftDropped = false, rightDropped = false;
+  bool satHaloBothSides = false, satHaloAny = false;
+  const bool enterBloomWalk = (peakLuma >= 215 && peakDom >= 235) ||
+      ((pc.mode == MODE_GREEN || isGreenCore) && peakDom >= 245);
+
+  if (enterBloomWalk) {
+    const int maxSatHalf = std::max(pc.shDist, pc.coreOff * 12);
+    const int haloProbeSpan = std::max(pc.coreOff * 4, 8);
+    const int haloThresh = (peakDom >= 220) ? 24 : MIN_CORE_RESPONSE;
+    int leftHaloResp = 0, rightHaloResp = 0;
+
+    for (int side = 0; side < 2; ++side) {
+      const float dir = (side == 0) ? -1.0f : 1.0f;
+      int haloResp = 0;
+      int whiteHalf = 0;
+      int clipHalf = 0;
+      bool dropped = false;
+      int d = 1;
+      while (d <= maxSatHalf) {
+        const int sx = clampInt(kRoundToInt(px + dir * nx * static_cast<float>(d)), 0, pc.width - 1);
+        const int sy = clampInt(kRoundToInt(py + dir * ny * static_cast<float>(d)), 0, pc.height - 1);
+        const uint32_t rgb = sampleRgbBilinearHybrid(pc, sx, sy);
+        const int r = static_cast<int>((rgb >> 16u) & 0xFFu);
+        const int g = static_cast<int>((rgb >> 8u) & 0xFFu);
+        const int b = static_cast<int>(rgb & 0xFFu);
+        const int yv = static_cast<int>((rgb >> 24u) & 0xFFu);
+        int resp;
+        int dom;
+        bool greenHere;
+        if (pc.mode == MODE_GREEN) {
+          resp = greenHaloResponse(r, g, b); dom = g; greenHere = true;
+        } else if (pc.mode == MODE_AUTO) {
+          const int rr = redResponse(r, g, b);
+          const int gg = greenHaloResponse(r, g, b);
+          if (rr >= gg) { resp = rr; dom = r; greenHere = false; }
+          else { resp = gg; dom = g; greenHere = true; }
+        } else {
+          resp = redResponse(r, g, b); dom = r; greenHere = false;
+        }
+        if (resp > haloResp) haloResp = resp;
+        if (resp > peakResp) {
+          peakResp = resp;
+          coreR = r; coreG = g; coreB = b;
+          isGreenCore = greenHere;
+        }
+        if (dom > peakDom) peakDom = dom;
+        const bool isWhiteSat = yv >= 210 && dom >= 235 && resp < haloThresh;
+        const bool isClippedDom = dom >= 240 && (yv >= 210 || resp >= haloThresh);
+        if (isWhiteSat || isClippedDom) {
+          if (isWhiteSat) whiteHalf = d;
+          clipHalf = d;
+          d++;
+        } else {
+          dropped = true;
+          const int endD = std::min(maxSatHalf + haloProbeSpan, d + haloProbeSpan);
+          for (int hd = d; hd <= endD; ++hd) {
+            const int hx = clampInt(kRoundToInt(px + dir * nx * static_cast<float>(hd)), 0, pc.width - 1);
+            const int hy = clampInt(kRoundToInt(py + dir * ny * static_cast<float>(hd)), 0, pc.height - 1);
+            const uint32_t hrgb = sampleRgbBilinearHybrid(pc, hx, hy);
+            const int hr = static_cast<int>((hrgb >> 16u) & 0xFFu);
+            const int hg = static_cast<int>((hrgb >> 8u) & 0xFFu);
+            const int hb = static_cast<int>(hrgb & 0xFFu);
+            int hresp;
+            int hdom;
+            bool hGreen;
+            if (pc.mode == MODE_GREEN) {
+              hresp = greenHaloResponse(hr, hg, hb); hdom = hg; hGreen = true;
+            } else if (pc.mode == MODE_AUTO) {
+              const int rr = redResponse(hr, hg, hb);
+              const int gg = greenHaloResponse(hr, hg, hb);
+              if (rr >= gg) { hresp = rr; hdom = hr; hGreen = false; }
+              else { hresp = gg; hdom = hg; hGreen = true; }
+            } else {
+              hresp = redResponse(hr, hg, hb); hdom = hr; hGreen = false;
+            }
+            if (hresp > haloResp) haloResp = hresp;
+            if (hresp > peakResp) {
+              peakResp = hresp;
+              coreR = hr; coreG = hg; coreB = hb;
+              isGreenCore = hGreen;
+            }
+            if (hdom > peakDom) peakDom = hdom;
+            if (haloResp >= haloThresh && hd > d + pc.coreOff) break;
+          }
+          break;
+        }
+      }
+      if (side == 0) {
+        leftHaloResp = haloResp; whiteHalfL = whiteHalf; clipHalfL = clipHalf; leftDropped = dropped;
+      } else {
+        rightHaloResp = haloResp; whiteHalfR = whiteHalf; clipHalfR = clipHalf; rightDropped = dropped;
+      }
+    }
+
+    satHaloBothSides = leftHaloResp >= haloThresh && rightHaloResp >= haloThresh;
+    satHaloAny = satHaloBothSides ||
+        (tightCoreOk && (leftHaloResp >= haloThresh || rightHaloResp >= haloThresh));
+    if (!tightCoreOk && (whiteHalfL > pc.coreOff * 2 || whiteHalfR > pc.coreOff * 2) && !satHaloBothSides) {
+      return static_cast<int8_t>(FAIL_SAT_HALO);
+    }
+  }
+  if (peakResp < 24 || peakDom < 54) return static_cast<int8_t>(FAIL_CORE);
+
+  if (peakDom < 220) {
+    const uint32_t ml = sampleRgbBilinearHybrid(
+        pc, clampInt(kRoundToInt(px - nx * static_cast<float>(pc.midDist)), 0, pc.width - 1),
+        clampInt(kRoundToInt(py - ny * static_cast<float>(pc.midDist)), 0, pc.height - 1));
+    const uint32_t mr = sampleRgbBilinearHybrid(
+        pc, clampInt(kRoundToInt(px + nx * static_cast<float>(pc.midDist)), 0, pc.width - 1),
+        clampInt(kRoundToInt(py + ny * static_cast<float>(pc.midDist)), 0, pc.height - 1));
+    const int mlR = static_cast<int>((ml >> 16u) & 0xFFu);
+    const int mlG = static_cast<int>((ml >> 8u) & 0xFFu);
+    const int mlB = static_cast<int>(ml & 0xFFu);
+    const int mrR = static_cast<int>((mr >> 16u) & 0xFFu);
+    const int mrG = static_cast<int>((mr >> 8u) & 0xFFu);
+    const int mrB = static_cast<int>(mr & 0xFFu);
+    const int respMl = isGreenCore ? greenResponse(mlR, mlG, mlB) : redResponse(mlR, mlG, mlB);
+    const int respMr = isGreenCore ? greenResponse(mrR, mrG, mrB) : redResponse(mrR, mrG, mrB);
+    const int minMidResp = std::min(respMl, respMr);
+    const int dom0 = isGreenCore ? c0G : c0R;
+    const int avgMidDom = isGreenCore ? ((mlG + mrG) / 2) : ((mlR + mrR) / 2);
+    if (minMidResp * 100 >= std::max(1, c0Resp) * 65 && dom0 <= avgMidDom + 12) {
+      return static_cast<int8_t>(FAIL_PEAK);
+    }
+  }
+
+  const int bloomPadL = (satHaloAny && leftDropped && clipHalfL > pc.coreOff)
+      ? (clipHalfL + pc.coreOff * (isGreenCore ? 8 : 4)) : 0;
+  const int bloomPadR = (satHaloAny && rightDropped && clipHalfR > pc.coreOff)
+      ? (clipHalfR + pc.coreOff * (isGreenCore ? 8 : 4)) : 0;
+  const int effShOuterL = pc.shOuter + bloomPadL;
+  const int effShOuterR = pc.shOuter + bloomPadR;
+  const int lx2 = clampInt(kRoundToInt(px - nx * static_cast<float>(effShOuterL)), 0, pc.width - 1);
+  const int ly2 = clampInt(kRoundToInt(py - ny * static_cast<float>(effShOuterL)), 0, pc.height - 1);
+  const int rx2 = clampInt(kRoundToInt(px + nx * static_cast<float>(effShOuterR)), 0, pc.width - 1);
+  const int ry2 = clampInt(kRoundToInt(py + ny * static_cast<float>(effShOuterR)), 0, pc.height - 1);
+
+  const uint32_t l1 = sampleRgbBilinearHybrid(pc, lx1, ly1);
+  const uint32_t l2 = sampleRgbBilinearHybrid(pc, lx2, ly2);
+  const uint32_t r1 = sampleRgbBilinearHybrid(pc, rx1, ry1);
+  const uint32_t r2 = sampleRgbBilinearHybrid(pc, rx2, ry2);
+
+  const int l1R = static_cast<int>((l1 >> 16u) & 0xFFu), l1G = static_cast<int>((l1 >> 8u) & 0xFFu),
+            l1B = static_cast<int>(l1 & 0xFFu), l1Y = static_cast<int>((l1 >> 24u) & 0xFFu);
+  const int l2R = static_cast<int>((l2 >> 16u) & 0xFFu), l2G = static_cast<int>((l2 >> 8u) & 0xFFu),
+            l2B = static_cast<int>(l2 & 0xFFu), l2Y = static_cast<int>((l2 >> 24u) & 0xFFu);
+  const int r1R = static_cast<int>((r1 >> 16u) & 0xFFu), r1G = static_cast<int>((r1 >> 8u) & 0xFFu),
+            r1B = static_cast<int>(r1 & 0xFFu), r1Y = static_cast<int>((r1 >> 24u) & 0xFFu);
+  const int r2R = static_cast<int>((r2 >> 16u) & 0xFFu), r2G = static_cast<int>((r2 >> 8u) & 0xFFu),
+            r2B = static_cast<int>(r2 & 0xFFu), r2Y = static_cast<int>((r2 >> 24u) & 0xFFu);
+
+  if (!isGreenCore && peakLuma < 215) {
+    const int lb = std::max(l1B, l2B), lr = std::min(l1R, l2R);
+    const int rb = std::max(r1B, r2B), rr = std::min(r1R, r2R);
+    if (lb > lr + 12 && rb > rr + 12 && coreB + 12 < std::min(lb, rb)) {
+      return static_cast<int8_t>(FAIL_SUB_INK);
+    }
+  }
+
+  const int respL1 = isGreenCore ? greenResponse(l1R, l1G, l1B) : redResponse(l1R, l1G, l1B);
+  const int respL2 = isGreenCore ? greenResponse(l2R, l2G, l2B) : redResponse(l2R, l2G, l2B);
+  const int respR1 = isGreenCore ? greenResponse(r1R, r1G, r1B) : redResponse(r1R, r1G, r1B);
+  const int respR2 = isGreenCore ? greenResponse(r2R, r2G, r2B) : redResponse(r2R, r2G, r2B);
+  const int maxShoulderResp = std::max(std::min(respL1, respL2), std::min(respR1, respR2));
+
+  const int leftDom = isGreenCore ? std::min(l1G, l2G) : std::min(l1R, l2R);
+  const int rightDom = isGreenCore ? std::min(r1G, r2G) : std::min(r1R, r2R);
+  const int maxShoulderDom = std::max(leftDom, rightDom);
+  const int dDom = peakDom - maxShoulderDom;
+
+  const int leftLuma = (bloomPadL > 0) ? std::min(l1Y, l2Y) : ((l1Y + l2Y) / 2);
+  const int rightLuma = (bloomPadR > 0) ? std::min(r1Y, r2Y) : ((r1Y + r2Y) / 2);
+  const int maxShoulderLuma = std::max(leftLuma, rightLuma);
+
+  if (peakLuma < 215 && peakDom < 205) {
+    const int minShY = std::min(std::min(l1Y, l2Y), std::min(r1Y, r2Y));
+    if (isGreenCore && dDom < 90) {
+      const int minShR = std::min(std::min(l1R, l2R), std::min(r1R, r2R));
+      if (peakLuma + 6 < minShY || coreR + 8 < minShR) return static_cast<int8_t>(FAIL_SUB_INK);
+    } else if (!isGreenCore && dDom < 60) {
+      const int minShG = std::min(std::min(l1G, l2G), std::min(r1G, r2G));
+      const int minShB = std::min(std::min(l1B, l2B), std::min(r1B, r2B));
+      if (peakLuma + 6 < minShY || (coreG + 14 < minShG && coreB + 14 < minShB)) {
+        return static_cast<int8_t>(FAIL_SUB_INK);
+      }
+    }
+  }
+
+  if (peakDom < MIN_DOM_CHANNEL) {
+    const bool darkOk = maxShoulderDom <= 42 &&
+        maxShoulderResp <= 10 &&
+        dDom >= 28 &&
+        peakDom * 10 >= maxShoulderDom * 18 &&
+        peakLuma >= maxShoulderLuma + 10 &&
+        peakResp >= 28;
+    if (!darkOk) return static_cast<int8_t>(FAIL_CORE);
+  }
+  if (peakResp < MIN_CORE_RESPONSE) {
+    const bool brightOk = peakDom >= 220 && dDom >= 22 && maxShoulderResp <= 10 && peakLuma >= maxShoulderLuma + 8;
+    const bool darkOk = maxShoulderDom <= 42 && maxShoulderResp <= 10 && dDom >= 28 && peakResp >= 28;
+    if (!brightOk && !darkOk) return static_cast<int8_t>(FAIL_CORE);
+  }
+
+  const int maxShOrth = isGreenCore
+      ? std::max(std::min(l1R, l2R), std::min(r1R, r2R))
+      : std::max(std::min(l1G, l2G), std::min(r1G, r2G));
+  const int coreOrth = isGreenCore ? coreR : coreG;
+  const int dOrth = std::max(0, coreOrth - maxShOrth);
+  const bool cyanBrightOk = isGreenCore && peakDom >= 205 && coreB >= 215 && coreB > coreR + 55 &&
+      static_cast<float>(dOrth) <= 0.72f * static_cast<float>(std::max(1, dDom));
+  const bool spectralOk = peakLuma >= 215 || (isGreenCore && peakDom >= 245) || cyanBrightOk ||
+      static_cast<float>(dOrth) <= 0.32f * static_cast<float>(std::max(1, dDom));
+
+  const bool domProminent = spectralOk && (dDom >= MIN_DOM_CONTRAST ||
+      (peakDom >= 245 && maxShoulderDom <= 232));
+  const int minChromaContrast = (peakDom >= 220) ? 18 : MIN_CHROMA_CONTRAST;
+  if (domProminent &&
+      peakResp - maxShoulderResp >= minChromaContrast &&
+      maxShoulderResp <= static_cast<int>(static_cast<float>(peakResp) * MAX_SHOULDER_RATIO)) {
+    return static_cast<int8_t>(RIDGE_PASS);
+  }
+
+  if (spectralOk && dDom >= 36 && (peakLuma - maxShoulderLuma) >= 22 &&
+      peakResp - maxShoulderResp >= 16) {
+    return static_cast<int8_t>(RIDGE_PASS);
+  }
+
+  return static_cast<int8_t>(
+      (peakLuma >= 215 && (peakLuma - maxShoulderLuma) >= 48 &&
+       peakResp >= ((peakDom >= 220) ? 24 : MIN_CORE_RESPONSE))
+          ? RIDGE_PASS
+          : FAIL_SHOULDER);
+}
+
 // Single-tap BT.601 YUV_420_888 RGB read matching `LaserStripeFilter.sampleRgbFast` bit-for-bit,
 // supporting both zero-copy HOST_CACHED band views (yRowBase/uvRowBase > 0) and direct full planes.
 inline uint32_t sampleRgbFastView(const QualityYuvView &p, int x, int y) {
@@ -1168,6 +1627,8 @@ inline uint32_t sampleRgbFastView(const QualityYuvView &p, int x, int y) {
 }
 
 }  // namespace laser_ridge_filter
+
+#ifndef STEREO_LASER_HOST_TEST
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeClassifyLaserRidgePoints(
@@ -1313,6 +1774,111 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeClassifyLaserRidgePoints(
       uvOff, effUvBaseLim);
   const int uvBandLen = std::max(0, uvEnd - uvOff);
 
+  // High-resolution (> 2048, e.g. 4000x3000) zero-copy fast path: borrow Rust GpuLaserPass1's
+  // already-staged HOST_CACHED Wide YUV buffers directly with ZERO 18 MB copy, ZERO cache flush,
+  // and ZERO 2nd Vulkan submit/fence round-trip, running bit-exact `classifyRidgePointBitExact`
+  // across the non-PRIME BIG worker pool.
+  // Lower resolutions (<= 2048, e.g. 1920x1440) stay 100% on the untouched Vulkan ridge path.
+  if (std::max(static_cast<int>(width), static_cast<int>(height)) > rust_wide_yuv_cache::kHighResMinDim &&
+      yBandLen > 0) {
+    // Note: Android Camera2 YUV_420_888 NV21/NV12 gives BOTH uCap and vCap == (h/2-1)*stride + w - 1
+    // (1 byte short of the paired interleaved tail, because the trailing chroma byte sits at the
+    // end of the +1-shifted sibling plane). Use `detectUvInterleaved` directly so we don't fail
+    // the legacy `vCap >= effUvLim + 1` check; `loadHybridU`/`loadHybridV` fall back through
+    // `srcU`/`srcV` individually on cache misses so every byte access stays strictly in-bounds.
+    const int hiUvInterleaved = rust_wide_yuv_cache::detectUvInterleaved(
+        uPtr, vPtr, static_cast<int>(uvPixelStride));
+    if (hiUvInterleaved != 0) {
+      // Preferred on > 2048: VRAM-fused GPU ridge directly on Rust GpuLaserPass1's already-uploaded
+      // VRAM y_buf/uv_buf (proven ~1.5-2.0 ms faster than 3T CPU random-strided 12 MP cache misses
+      // on Fold 5, and frees BIG CPU cores for 48-50 Hz VIO; 0-ULP bit-exact).
+      static_assert(sizeof(supervins::VkComputeHub::LaserRidgePointIn) == 16,
+                    "LaserRidgePointIn must match vec4(px,py,nx,ny)");
+      codes.resize(static_cast<size_t>(count));
+      if (rust_wide_yuv_cache::tryGpuClassifyRidgeHi(
+              yPtr,
+              static_cast<int>(width), static_cast<int>(height),
+              static_cast<int>(yStride), static_cast<int>(uvStride), hiUvInterleaved,
+              yRowLo, yRowHi, uvRowLo, uvRowHi,
+              coreOff, midDist, shDist, shOuter, static_cast<int>(mode),
+              reinterpret_cast<const float*>(ptsIn.data()), static_cast<int>(count),
+              codes.data())) {
+        env->SetByteArrayRegion(outCodesJ, 0, count, reinterpret_cast<const jbyte *>(codes.data()));
+        return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+      }
+
+      // Fallback on > 2048: zero-copy 3T BIG CPU ridge borrowing Rust's HOST_CACHED Wide YUV buffer.
+      const uint8_t* hiUvBasePtr = (hiUvInterleaved == 1) ? uPtr : vPtr;
+      const int hiEffUvBaseLim = static_cast<int>(
+          std::min<jlong>(std::max<jlong>(uCap, vCap) + 1, static_cast<jlong>(effUvLim) + 1));
+      const int hiUvOff = std::clamp(uvRowLo * static_cast<int>(uvStride), 0, hiEffUvBaseLim);
+      const int hiUvEnd = std::clamp(
+          uvRowHi * static_cast<int>(uvStride) + (uvW - 1) * static_cast<int>(uvPixelStride) + 2,
+          hiUvOff, hiEffUvBaseLim);
+      const int hiUvBandLen = std::max(0, hiUvEnd - hiUvOff);
+      rust_wide_yuv_cache::BorrowedWideYuv borrowed;
+      if (hiUvBandLen > 0 &&
+          rust_wide_yuv_cache::tryBorrow(
+              yPtr, static_cast<int>(width), static_cast<int>(height),
+              static_cast<int>(yStride), static_cast<int>(uvStride), hiUvInterleaved,
+              borrowed)) {
+        laser_ridge_filter::RidgeYuvHybridView view;
+        view.srcY = yPtr;
+        view.srcU = uPtr;
+        view.srcV = vPtr;
+        view.uvBasePtr = hiUvBasePtr;
+        view.cachedY = borrowed.y;
+        view.yCacheOff = borrowed.yCacheOff;
+        view.yCacheEnd = borrowed.yCacheOff + borrowed.yValidBytes;
+        view.cachedUv = borrowed.uv;
+        view.uvCacheOff = borrowed.uvCacheOff;
+        view.uvCacheEnd = borrowed.uvCacheOff + borrowed.uvValidBytes;
+        view.width = static_cast<int>(width);
+        view.height = static_cast<int>(height);
+        view.yRowBase = yRowLo;
+        view.yOff = yOff;
+        view.yStride = static_cast<int>(yStride);
+        view.yBandLen = yBandLen;
+        view.uvRowBase = uvRowLo;
+        view.uvOff = hiUvOff;
+        view.uvStride = static_cast<int>(uvStride);
+        view.uvPixStride = static_cast<int>(uvPixelStride);
+        view.uvBandLen = hiUvBandLen;
+        view.uvInterleaved = hiUvInterleaved;
+        view.coreOff = coreOff;
+        view.midDist = midDist;
+        view.shDist = shDist;
+        view.shOuter = shOuter;
+        view.mode = static_cast<int>(mode);
+
+        const auto *ptsPtr = ptsIn.data();
+        int8_t *codesPtr = codes.data();
+        high_res_laser_pool::parallelFor(
+            static_cast<size_t>(count), 192u,
+            [&view, ptsPtr, codesPtr](size_t begin, size_t end) {
+              for (size_t i = begin; i < end; ++i) {
+                const auto &pt = ptsPtr[i];
+                codesPtr[i] = laser_ridge_filter::classifyRidgePointBitExact(
+                    view, pt.px, pt.py, pt.nx, pt.ny);
+              }
+            });
+
+        static std::atomic<uint32_t> sZeroCopyHits{0};
+        const uint32_t zhits = sZeroCopyHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (zhits == 1u || (zhits % 240u) == 0u) {
+          __android_log_print(
+              ANDROID_LOG_INFO, "StereoLaserJni",
+              "High-res zero-copy ridge hit #%u (%dx%d pts=%d uvInt=%d rustY=%d..%d)",
+              zhits, static_cast<int>(width), static_cast<int>(height), static_cast<int>(count),
+              hiUvInterleaved, borrowed.yRowBase, borrowed.yRowHi);
+        }
+
+        env->SetByteArrayRegion(outCodesJ, 0, count, reinterpret_cast<const jbyte *>(codes.data()));
+        return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+      }
+    }
+  }
+
   bool usedGpu = false;
   if (yBandLen > 0 && uvBandLen > 0) {
     supervins::VkComputeHub::LaserRidgeConfig rCfg;
@@ -1418,6 +1984,172 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeClassifyLaserRidgePoints(
   return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
 }
 
+// High-resolution (> 2048) fused C++ ridge classifier helper called directly by
+// `nativeFilterLaserRidgeAndCompactHi` in `native_live_pipeline_jni.cpp` (same shared library)
+// so post-ridge bridging, contiguous-run filtering, spatial band, and O(N) layer compaction
+// run in a single JNI call with zero intermediate ByteArray/BooleanArray allocations.
+bool classifyLaserRidgePointsHighRes(
+    const uint8_t* yPtr, const uint8_t* uPtr, const uint8_t* vPtr,
+    int effYLim, int effUvLim, jlong uCap, jlong vCap,
+    int width, int height, int yStride, int uvStride, int uvPixelStride,
+    const float* coords, int count, int mode,
+    std::vector<int8_t>& outCodes) {
+  if (!yPtr || !uPtr || !vPtr || !coords || count <= 0 ||
+      width < 16 || height < 16 || effYLim <= 0 || effUvLim <= 0 ||
+      std::max(width, height) <= rust_wide_yuv_cache::kHighResMinDim) {
+    return false;
+  }
+  const int hiUvInterleaved = rust_wide_yuv_cache::detectUvInterleaved(uPtr, vPtr, uvPixelStride);
+  if (hiUvInterleaved == 0) return false;
+
+  const float scale = std::max(0.6f, static_cast<float>(std::max(width, height)) / 960.0f);
+  const int coreOff = std::max(1, laser_ridge_filter::kRoundToInt(1.5f * scale));
+  const int midDist = std::max(2, laser_ridge_filter::kRoundToInt(2.5f * scale));
+  const int shDist = std::max(4, laser_ridge_filter::kRoundToInt(6.5f * scale));
+  const int shOuter = shDist + std::max(3, laser_ridge_filter::kRoundToInt(4.5f * scale));
+
+  float minX = std::numeric_limits<float>::infinity();
+  float maxX = -std::numeric_limits<float>::infinity();
+  float minY = std::numeric_limits<float>::infinity();
+  float maxY = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < count; ++i) {
+    const float px = coords[i * 2];
+    const float py = coords[i * 2 + 1];
+    if (!std::isfinite(px) || !std::isfinite(py)) continue;
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  }
+  outCodes.resize(static_cast<size_t>(count));
+  if (!std::isfinite(minY) || !std::isfinite(maxY)) {
+    std::fill(outCodes.begin(), outCodes.end(), static_cast<int8_t>(-1));
+    return true;
+  }
+
+  const float globalNx = ((maxX - minX) >= (maxY - minY)) ? 0.0f : 1.0f;
+  const float globalNy = ((maxX - minX) >= (maxY - minY)) ? 1.0f : 0.0f;
+
+  thread_local std::vector<supervins::VkComputeHub::LaserRidgePointIn> ptsIn;
+  ptsIn.resize(static_cast<size_t>(count));
+  const float maxTangentStep2 = (16.0f * scale) * (16.0f * scale);
+  for (int i = 0; i < count; ++i) {
+    const float px = coords[i * 2];
+    const float py = coords[i * 2 + 1];
+    if (!std::isfinite(px) || !std::isfinite(py)) {
+      ptsIn[i] = {px, py, globalNx, globalNy};
+      continue;
+    }
+    int i0 = i;
+    for (int k = 1; k <= 3 && i - k >= 0; ++k) {
+      const float dx = coords[(i - k) * 2] - coords[(i - k + 1) * 2];
+      const float dy = coords[(i - k) * 2 + 1] - coords[(i - k + 1) * 2 + 1];
+      if (!std::isfinite(dx) || !std::isfinite(dy) || dx * dx + dy * dy > maxTangentStep2) break;
+      i0 = i - k;
+    }
+    int i1 = i;
+    for (int k = 1; k <= 3 && i + k < count; ++k) {
+      const float dx = coords[(i + k) * 2] - coords[(i + k - 1) * 2];
+      const float dy = coords[(i + k) * 2 + 1] - coords[(i + k - 1) * 2 + 1];
+      if (!std::isfinite(dx) || !std::isfinite(dy) || dx * dx + dy * dy > maxTangentStep2) break;
+      i1 = i + k;
+    }
+    const float tx = coords[i1 * 2] - coords[i0 * 2];
+    const float ty = coords[i1 * 2 + 1] - coords[i0 * 2 + 1];
+    const float tlen = static_cast<float>(std::hypot(static_cast<double>(tx), static_cast<double>(ty)));
+    float nx, ny;
+    if (tlen > 2.0f) {
+      nx = -ty / tlen;
+      ny = tx / tlen;
+    } else {
+      nx = globalNx;
+      ny = globalNy;
+    }
+    ptsIn[i] = {px, py, nx, ny};
+  }
+
+  const int pad = std::max(shOuter + coreOff * 16 + 8, 48);
+  const int yRowLo = std::clamp(static_cast<int>(std::floor(minY)) - pad, 0, height - 1);
+  const int yRowHi = std::clamp(static_cast<int>(std::ceil(maxY)) + pad, yRowLo, height - 1);
+  const int yOff = std::clamp(yRowLo * yStride, 0, effYLim);
+  const int yEnd = std::clamp(yRowHi * yStride + width, yOff, effYLim);
+  const int yBandLen = std::max(0, yEnd - yOff);
+  if (yBandLen <= 0) return false;
+
+  const int uvH = std::max(1, height / 2);
+  const int uvW = std::max(1, width / 2);
+  const int uvRowLo = std::clamp((yRowLo >> 1) - 1, 0, uvH - 1);
+  const int uvRowHi = std::clamp((yRowHi >> 1) + 1, uvRowLo, uvH - 1);
+
+  // Preferred on > 2048: VRAM-fused GPU ridge directly on Rust GpuLaserPass1's VRAM y_buf/uv_buf
+  // (proven ~1.5-2.0 ms faster than 3T CPU random-strided 12 MP cache misses on Fold 5, and frees
+  // BIG CPU cores for 48-50 Hz VIO; 0-ULP bit-exact).
+  if (rust_wide_yuv_cache::tryGpuClassifyRidgeHi(
+          yPtr, width, height, yStride, uvStride, hiUvInterleaved,
+          yRowLo, yRowHi, uvRowLo, uvRowHi,
+          coreOff, midDist, shDist, shOuter, mode,
+          reinterpret_cast<const float*>(ptsIn.data()), count,
+          outCodes.data())) {
+    return true;
+  }
+
+  // Fallback on > 2048: 3T BIG zero-copy CPU ridge borrowing Rust's HOST_CACHED Wide YUV buffer.
+  const uint8_t* hiUvBasePtr = (hiUvInterleaved == 1) ? uPtr : vPtr;
+  const int hiEffUvBaseLim = static_cast<int>(
+      std::min<jlong>(std::max<jlong>(uCap, vCap) + 1, static_cast<jlong>(effUvLim) + 1));
+  const int hiUvOff = std::clamp(uvRowLo * uvStride, 0, hiEffUvBaseLim);
+  const int hiUvEnd = std::clamp(
+      uvRowHi * uvStride + (uvW - 1) * uvPixelStride + 2, hiUvOff, hiEffUvBaseLim);
+  const int hiUvBandLen = std::max(0, hiUvEnd - hiUvOff);
+  rust_wide_yuv_cache::BorrowedWideYuv borrowed;
+  if (hiUvBandLen > 0 &&
+      rust_wide_yuv_cache::tryBorrow(
+          yPtr, width, height, yStride, uvStride, hiUvInterleaved, borrowed)) {
+    laser_ridge_filter::RidgeYuvHybridView view;
+    view.srcY = yPtr;
+    view.srcU = uPtr;
+    view.srcV = vPtr;
+    view.uvBasePtr = hiUvBasePtr;
+    view.cachedY = borrowed.y;
+    view.yCacheOff = borrowed.yCacheOff;
+    view.yCacheEnd = borrowed.yCacheOff + borrowed.yValidBytes;
+    view.cachedUv = borrowed.uv;
+    view.uvCacheOff = borrowed.uvCacheOff;
+    view.uvCacheEnd = borrowed.uvCacheOff + borrowed.uvValidBytes;
+    view.width = width;
+    view.height = height;
+    view.yRowBase = yRowLo;
+    view.yOff = yOff;
+    view.yStride = yStride;
+    view.yBandLen = yBandLen;
+    view.uvRowBase = uvRowLo;
+    view.uvOff = hiUvOff;
+    view.uvStride = uvStride;
+    view.uvPixStride = uvPixelStride;
+    view.uvBandLen = hiUvBandLen;
+    view.uvInterleaved = hiUvInterleaved;
+    view.coreOff = coreOff;
+    view.midDist = midDist;
+    view.shDist = shDist;
+    view.shOuter = shOuter;
+    view.mode = mode;
+
+    const auto* ptsPtr = ptsIn.data();
+    int8_t* codesPtr = outCodes.data();
+    high_res_laser_pool::parallelFor(
+        static_cast<size_t>(count), 192u,
+        [&view, ptsPtr, codesPtr](size_t begin, size_t end) {
+          for (size_t i = begin; i < end; ++i) {
+            const auto& pt = ptsPtr[i];
+            codesPtr[i] = laser_ridge_filter::classifyRidgePointBitExact(
+                view, pt.px, pt.py, pt.nx, pt.ny);
+          }
+        });
+    return true;
+  }
+  return false;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeComputeLaserQualityQ8(
     JNIEnv *env, jclass /*clazz*/,
@@ -1510,18 +2242,45 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeComputeLaserQualityQ8(
         static_cast<int>(std::floor(minInY)) - needPad, 0, hMax);
     const int needYRowHi = laser_ridge_filter::clampInt(
         static_cast<int>(std::ceil(maxInY)) + needPad, needYRowLo, hMax);
-    supervins::VkComputeHub::CachedWideYuvBand cachedBand;
-    if (supervins::VkComputeHub::instance().tryBorrowCachedWideYuvBand(
-            yPtr, w, h, static_cast<int>(yStride), static_cast<int>(uvStride),
-            static_cast<int>(uvPixelStride), needYRowLo, needYRowHi, cachedBand)) {
-      yuv.y = cachedBand.y;
-      yuv.u = cachedBand.u;
-      yuv.v = cachedBand.v;
-      yuv.yLimit = cachedBand.yBandLen;
-      yuv.uLimit = cachedBand.uvBandLen;
-      yuv.vLimit = cachedBand.uvBandLen;
-      yuv.yRowBase = cachedBand.yRowBase;
-      yuv.uvRowBase = cachedBand.uvRowBase;
+    bool borrowedRust = false;
+    if (std::max(w, h) > rust_wide_yuv_cache::kHighResMinDim) {
+      const int uvInt = rust_wide_yuv_cache::detectUvInterleaved(
+          uPtr, vPtr, static_cast<int>(uvPixelStride));
+      rust_wide_yuv_cache::BorrowedWideYuv rb;
+      if (uvInt != 0 &&
+          rust_wide_yuv_cache::tryBorrow(
+              yPtr, w, h, static_cast<int>(yStride), static_cast<int>(uvStride), uvInt, rb)) {
+        const int needUvLo = needYRowLo >> 1;
+        const int needUvHi = needYRowHi >> 1;
+        if (needYRowLo >= rb.yRowBase && needYRowHi <= rb.yRowHi &&
+            needUvLo >= rb.uvRowBase && needUvHi <= rb.uvRowHi &&
+            rb.uvValidBytes > 1) {
+          yuv.y = rb.y;
+          yuv.u = (uvInt == 1) ? rb.uv : (rb.uv + 1);
+          yuv.v = (uvInt == 1) ? (rb.uv + 1) : rb.uv;
+          yuv.yLimit = rb.yValidBytes;
+          yuv.uLimit = rb.uvValidBytes - 1;
+          yuv.vLimit = rb.uvValidBytes - 1;
+          yuv.yRowBase = rb.yRowBase;
+          yuv.uvRowBase = rb.uvRowBase;
+          borrowedRust = true;
+        }
+      }
+    }
+    if (!borrowedRust) {
+      supervins::VkComputeHub::CachedWideYuvBand cachedBand;
+      if (supervins::VkComputeHub::instance().tryBorrowCachedWideYuvBand(
+              yPtr, w, h, static_cast<int>(yStride), static_cast<int>(uvStride),
+              static_cast<int>(uvPixelStride), needYRowLo, needYRowHi, cachedBand)) {
+        yuv.y = cachedBand.y;
+        yuv.u = cachedBand.u;
+        yuv.v = cachedBand.v;
+        yuv.yLimit = cachedBand.yBandLen;
+        yuv.uLimit = cachedBand.uvBandLen;
+        yuv.vLimit = cachedBand.uvBandLen;
+        yuv.yRowBase = cachedBand.yRowBase;
+        yuv.uvRowBase = cachedBand.uvRowBase;
+      }
     }
   }
 

@@ -155,6 +155,10 @@ pub struct Engine {
     /// Dynamic external laser plane override (`n·X = d`, camera frame mm) injected from Kotlin
     /// (e.g. calibration-free `AutoLaserPlane`).
     ext_plane: Option<(V3, f64)>,
+    /// When true (during Board-Free Guided Plane Calibration or before an auto plane locks in
+    /// Board-Free mode), suppress fallback to any stale saved `laser_plane.json` so epipolar ROI
+    /// cropping stays 100% full-frame and stale-plane `LASER_CAM` depths are not emitted.
+    suppress_saved_plane: bool,
     scan_on: bool,
     /// Pose comes from an external tracker (ARCore): no board, plane model check skipped.
     ar_mode: bool,
@@ -193,6 +197,8 @@ pub struct Engine {
     ext_roi_empty: bool,
     ext_roi_paced_skip: bool,
     ext_roi: Roi,
+    /// Optional one-shot 3D Scan Box camera-space depth hint `(z_min_mm, z_max_mm)` for `> 2048` epipolar ROI tightening.
+    ext_roi_z_range_mm: Option<(f64, f64)>,
     last_wh: (u32, u32),
     focus_max: f64,
     msgs: Messages,
@@ -236,6 +242,7 @@ impl Engine {
             plane_solved_at: 0,
             live_k_override: None,
             ext_plane: None,
+            suppress_saved_plane: false,
             scan_on: false,
             ar_mode: false,
             skip_board: false,
@@ -268,6 +275,7 @@ impl Engine {
             ext_roi_empty: false,
             ext_roi_paced_skip: false,
             ext_roi: Roi::default(),
+            ext_roi_z_range_mm: None,
             last_wh: (0, 0),
             focus_max: 1e-6,
             msgs: Messages::default(),
@@ -429,6 +437,16 @@ impl Engine {
         self.ext_roi.spans.resize(uy1 - uy0, (ux0, ux1));
     }
 
+    /// One-shot camera-space depth hint `(z_min_mm, z_max_mm)` from the locked 3D Scan Box for
+    /// high-resolution (`> 2048`) epipolar corridor tightening. Ignored on `<= 2048`.
+    pub fn set_next_laser_roi_depth_mm(&mut self, z_min_mm: f64, z_max_mm: f64) {
+        if z_min_mm.is_finite() && z_max_mm.is_finite() && z_max_mm > z_min_mm && z_max_mm > 80.0 {
+            self.ext_roi_z_range_mm = Some((z_min_mm.max(50.0), z_max_mm));
+        } else {
+            self.ext_roi_z_range_mm = None;
+        }
+    }
+
     /// Apply per-frame focus-dependent K(D) correction `(fx_scale, fy_scale, d_cx_px, d_cy_px)`
     /// atop `k_base.for_frame(w, h)` without mutating `k_base`. When `active == false`, clears
     /// the override back to static `k_base`.
@@ -470,6 +488,16 @@ impl Engine {
             return;
         }
         self.ext_plane = Some(([nx / len, ny / len, nz / len], d_mm / len));
+    }
+
+    /// Suppresses fallback to the saved ChArUco `laser_plane.json` (both for epipolar ROI
+    /// cropping and `LASER_CAM` triangulation) while recalibrating a new mount in Board-Free mode.
+    pub fn set_suppress_saved_laser_plane(&mut self, suppress: bool) {
+        if self.suppress_saved_plane != suppress {
+            self.suppress_saved_plane = suppress;
+            self.tracked_roi_valid = false;
+            self.epipolar_miss_streak = 0;
+        }
     }
 
     /// One analysis frame; `ts_ns` is its sensor timestamp, the clock the
@@ -607,10 +635,11 @@ impl Engine {
         let use_ext_roi = self.ext_roi_active;
         let ext_roi_empty = self.ext_roi_empty;
         let ext_roi_paced_skip = self.ext_roi_paced_skip;
+        let ext_roi_z_range_mm = self.ext_roi_z_range_mm.take();
         self.ext_roi_active = false;
         self.ext_roi_empty = false;
         self.ext_roi_paced_skip = false;
-        let active_plane_for_roi = if self.calib_active || self.plane_active {
+        let active_plane_for_roi = if self.calib_active || self.plane_active || self.suppress_saved_plane {
             None
         } else if let Some(ext) = self.ext_plane {
             Some(ext)
@@ -655,7 +684,9 @@ impl Engine {
                             && self.epipolar_miss_streak < 3
                             && let Some((pn, pd)) = active_plane_for_roi
                         {
-                            clip_roi_to_plane_epipolar(&mut self.ext_roi, &k, pn, pd, f.width, f.height);
+                            clip_roi_to_plane_epipolar(
+                                &mut self.ext_roi, &k, pn, pd, f.width, f.height, ext_roi_z_range_mm,
+                            );
                         }
                         let full_area = (f.width * f.height).max(1);
                         let ext_area = self.ext_roi.area();
@@ -778,7 +809,9 @@ impl Engine {
                     self.epipolar_roi.y0 = 0;
                     self.epipolar_roi.spans.clear();
                     self.epipolar_roi.spans.resize(f.height, (0, w));
-                    clip_roi_to_plane_epipolar(&mut self.epipolar_roi, &k, pn, pd, f.width, f.height);
+                    clip_roi_to_plane_epipolar(
+                        &mut self.epipolar_roi, &k, pn, pd, f.width, f.height, ext_roi_z_range_mm,
+                    );
                     let ea = self.epipolar_roi.area();
                     ea > 0 && ea < full_area
                 } else {
@@ -987,7 +1020,9 @@ impl Engine {
         // ── classify by 3-D volume membership; accumulate the scan ──
         self.pts_in.clear();
         self.pts_out.clear();
-        let plane = if let Some(ext) = self.ext_plane {
+        let plane = if self.suppress_saved_plane {
+            None
+        } else if let Some(ext) = self.ext_plane {
             Some(ext)
         } else if ar.is_some() {
             // the saved plane is a physical sheet in camera coordinates; with
@@ -1892,6 +1927,7 @@ fn clip_roi_to_plane_epipolar(
     d: f64,
     w: usize,
     h: usize,
+    hi_res_z_range_hint: Option<(f64, f64)>,
 ) {
     const Z_MIN_MM: f64 = 60.0;
     const Z_MAX_MM: f64 = 3000.0;
@@ -1907,6 +1943,147 @@ fn clip_roi_to_plane_epipolar(
         return;
     }
     let hi_scale = (w.max(h) as f64 / 1920.0).max(1.0);
+
+    // High-resolution (> 2048) exact distorted epipolar corridor with optional 3D Scan Box
+    // depth-range tightening. Lower resolutions (<= 2048) stay 100% on the untouched path below.
+    if w.max(h) > 2048 {
+        let (z_min, z_max) = match hi_res_z_range_hint {
+            Some((bz_min, bz_max)) if bz_max > bz_min && bz_max > 80.0 => {
+                // Generous margin: 100 mm closer than front of padded box (clamped >= 75 mm) and
+                // 350 mm farther than back of padded box (plus the +167 px far-side pad covers out
+                // to z = infinity on typical baselines, preserving all table + object points!).
+                let lo = (bz_min - 100.0).clamp(75.0, 1500.0);
+                let hi = (bz_max + 350.0).clamp(lo + 200.0, 2200.0);
+                (lo, hi)
+            }
+            _ => (75.0, 2200.0),
+        };
+        let z_mid = (z_min * z_max).sqrt();
+        let pad = 80.0 * hi_scale; // ~167 px each side at 4000x3000 (> 4 deg plane margin)
+
+        if n[0].abs() >= n[1].abs() {
+            const SAMPLES: usize = 16;
+            let y0 = roi.y0;
+            let n_rows = roi.spans.len();
+            let mut s_row = [0usize; SAMPLES + 1];
+            let mut s_lo = [0.0f64; SAMPLES + 1];
+            let mut s_hi = [w as f64; SAMPLES + 1];
+            for s in 0..=SAMPLES {
+                let ry = if n_rows <= 1 { 0 } else { (s * (n_rows - 1)) / SAMPLES };
+                s_row[s] = ry;
+                let yn = ((y0 + ry) as f64 - k.cy) / k.fy;
+                let mut u_lo = f64::INFINITY;
+                let mut u_hi = f64::NEG_INFINITY;
+                for z in [z_min, z_mid, z_max] {
+                    let xn = (d / z - n[2] - n[1] * yn) / n[0];
+                    let u_val = if xn.abs() <= 2.5 {
+                        k.project([xn * z, yn * z, z])
+                            .map(|p| p[0])
+                            .unwrap_or_else(|| k.cx + k.fx * xn)
+                    } else {
+                        k.cx + k.fx * xn
+                    };
+                    if u_val.is_finite() {
+                        u_lo = u_lo.min(u_val);
+                        u_hi = u_hi.max(u_val);
+                    }
+                }
+                if u_lo.is_finite() && u_hi.is_finite() {
+                    s_lo[s] = u_lo;
+                    s_hi[s] = u_hi;
+                } else {
+                    s_lo[s] = 0.0;
+                    s_hi[s] = w as f64;
+                }
+            }
+            let mut seg = 0usize;
+            for (ry, span) in roi.spans.iter_mut().enumerate() {
+                if span.1 <= span.0 {
+                    continue;
+                }
+                while seg + 1 < SAMPLES && ry > s_row[seg + 1] {
+                    seg += 1;
+                }
+                let r0 = s_row[seg];
+                let r1 = s_row[seg + 1];
+                let t = if r1 > r0 {
+                    ((ry.saturating_sub(r0)) as f64 / (r1 - r0) as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let u_lo = s_lo[seg] + t * (s_lo[seg + 1] - s_lo[seg]);
+                let u_hi = s_hi[seg] + t * (s_hi[seg + 1] - s_hi[seg]);
+                let lo = (u_lo - pad).floor().clamp(0.0, w as f64) as u32;
+                let hi = (u_hi + pad).ceil().clamp(0.0, w as f64) as u32;
+                let s0 = span.0.max(lo);
+                let s1 = span.1.min(hi);
+                *span = if s1 > s0 { (s0, s1) } else { (0, 0) };
+            }
+            if let Some(first) = roi.spans.iter().position(|&(a, b)| b > a) {
+                let last = roi.spans.iter().rposition(|&(a, b)| b > a).unwrap_or(first);
+                roi.spans.truncate(last + 1);
+                if first > 0 {
+                    roi.spans.drain(0..first);
+                    roi.y0 += first;
+                }
+            } else {
+                roi.spans.clear();
+            }
+        } else {
+            let (mut x_min, mut x_max) = (w as u32, 0u32);
+            for &(a, b) in &roi.spans {
+                if b > a {
+                    x_min = x_min.min(a);
+                    x_max = x_max.max(b.min(w as u32));
+                }
+            }
+            if x_max <= x_min {
+                return;
+            }
+            let mut v_lo_f = f64::INFINITY;
+            let mut v_hi_f = f64::NEG_INFINITY;
+            for s in 0..=16 {
+                let x = x_min as f64 + (x_max - x_min) as f64 * (s as f64 / 16.0);
+                let xn = (x - k.cx) / k.fx;
+                for z in [z_min, z_mid, z_max] {
+                    let yn = (d / z - n[2] - n[0] * xn) / n[1];
+                    let v_val = if yn.abs() <= 2.5 {
+                        k.project([xn * z, yn * z, z])
+                            .map(|p| p[1])
+                            .unwrap_or_else(|| k.cy + k.fy * yn)
+                    } else {
+                        k.cy + k.fy * yn
+                    };
+                    if v_val.is_finite() {
+                        v_lo_f = v_lo_f.min(v_val);
+                        v_hi_f = v_hi_f.max(v_val);
+                    }
+                }
+            }
+            if !v_lo_f.is_finite() || !v_hi_f.is_finite() {
+                return;
+            }
+            let vlo = (v_lo_f - pad).floor().clamp(0.0, h as f64) as usize;
+            let vhi = (v_hi_f + pad).ceil().clamp(0.0, h as f64) as usize;
+            let old_y0 = roi.y0;
+            let old_y1 = roi.y1().min(h);
+            let new_y0 = old_y0.max(vlo);
+            let new_y1 = old_y1.min(vhi);
+            if new_y1 <= new_y0 {
+                roi.spans.clear();
+            } else {
+                if new_y1 < old_y1 {
+                    roi.spans.truncate(new_y1 - old_y0);
+                }
+                if new_y0 > old_y0 {
+                    roi.spans.drain(0..(new_y0 - old_y0));
+                    roi.y0 = new_y0;
+                }
+            }
+        }
+        return;
+    }
+
     let base_pad = 84.0 * hi_scale;
 
     if n[0].abs() >= n[1].abs() {

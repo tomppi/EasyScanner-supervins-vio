@@ -1,0 +1,686 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Bit-exact High-Resolution (> 2048 px) Vulkan Compute Pass 2c (Column-Axis Top-6 Peak Extraction).
+// Dispatched ONLY for high-res frames (`max(w, h) > 2048`); lower resolutions (<= 2048) stay on
+// the original confirmed `laser_col_peaks.comp`.
+//
+// Zero-quality-loss, zero-division, Adreno-740-optimized design:
+//   1. Inscribed inner-ROI column fast path (`g_hist[266..267]`) eliminates per-pixel `roi_spans`
+//      global DRAM loads for ~95% of active columns even on slanted epipolar ROIs.
+//   2. Zero integer divisions (`0` `OpUDiv`): band/sub-band indices in `flat_lo`/`flat_hi` use
+//      bounded subtraction over `nb <= 8`, `sub_per_band <= 8`.
+//   3. Scalar `dom_at_full()` in bRCE + unified compact wing/active loops cut SPIR-V nearly in
+//      half (~38 KB vs 67 KB), eliminating Adreno 740 register spills.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+    uint cw;
+    uint ch;
+    uint y0;
+    uint rows;
+    uint cy_lo;
+    uint y_stride_u32;
+    uint uv_stride_u32;
+    uint resp_stride_u32;
+    uint uv_swap;       // bit 0 = NV21 swap, bit 1 = full_width_roi, bit 2 = uniform_rect_roi
+    uint is_red;
+    uint min_sat;
+    uint red_cut4;
+    uint grn_v_cut4;
+    uint grn_s_cut4;
+    uint n_bands;
+    uint band_rows;
+    uint win;
+    uint halo_r;
+    uint halo_min;
+    uint max_plat_r;
+    uint low_peak_val;
+    float low_min_mass;
+    uint min_sep;
+    uint strong_thresh;
+    uint col_peaks_off_u32;
+    uint col_sat_off_u32;
+    uint col_sat_cap;
+    uint min_col_v_without_halo;
+    uint sub_per_band;
+    uint sub_rows;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint8_t y_u8[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
+layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint16_t resp_u16[]; };
+layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
+layout(std430, set = 0, binding = 6) buffer ColStatsBuf { uint col_stats[]; };
+layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
+
+uint load_y_full(uint yy, uint x) {
+    return uint(y_u8[(yy - pc.y0 + ((pc.uv_swap >> 8) & 0xFFu)) * (pc.y_stride_u32 << 2) + x]);
+}
+
+uint load_resp_base(uint yy, uint x, uint stride_u16, bool col_in_roi) {
+    uint ry = yy - pc.y0;
+    if (!col_in_roi) {
+        uvec2 sp = roi_spans[ry];
+        if (x < sp.x || x >= min(sp.y, pc.w)) return 0u;
+    }
+    return uint(resp_u16[ry * stride_u16 + x]);
+}
+
+uvec2 load_uv(uint rcy, uint cx) {
+    uint p = (uv_u32[rcy * pc.uv_stride_u32 + (cx >> 1)] >> ((cx & 1u) << 4)) & 0xFFFFu;
+    uint b0 = p & 0xFFu;
+    uint b1 = (p >> 8) & 0xFFu;
+    return ((pc.uv_swap & 1u) == 0u) ? uvec2(b0, b1) : uvec2(b1, b0);
+}
+
+int dom_at_full(uint yy, uint cx, uint yv_u8) {
+    uvec2 uv = load_uv(min(yy >> 1, pc.ch - 1u) - pc.cy_lo, cx);
+    int cb = int(uv.x) * 16 - 2048;
+    int cr = int(uv.y) * 16 - 2048;
+    int yv = int(yv_u8);
+    if (pc.is_red == 0u) {
+        return clamp(yv - ((88 * cb + 183 * cr + 2048) >> 12), 0, 255);
+    }
+    return clamp(yv + ((359 * cr + 2048) >> 12), 0, 255);
+}
+
+ivec2 dom_exc_at_full(uint yy, uint cx, uint yv_u8) {
+    uvec2 uv = load_uv(min(yy >> 1, pc.ch - 1u) - pc.cy_lo, cx);
+    int cb = int(uv.x) * 16 - 2048;
+    int cr = int(uv.y) * 16 - 2048;
+    int yv = int(yv_u8);
+    int r = clamp(yv + ((359 * cr + 2048) >> 12), 0, 255);
+    int g = clamp(yv - ((88 * cb + 183 * cr + 2048) >> 12), 0, 255);
+    return (pc.is_red == 0u) ? ivec2(g, g - r) : ivec2(r, r - g);
+}
+
+bool hit_e(uint y, uint e) {
+    return y >= (e & 0xFFFFu) && y <= (e >> 16);
+}
+
+bool is_excl(uint y, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    return hit_e(y, e0) || hit_e(y, e1) || hit_e(y, e2) || hit_e(y, e3)
+        || hit_e(y, e4) || hit_e(y, e5) || hit_e(y, e6) || hit_e(y, e7);
+}
+
+uint skip_excl(uint yy, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    for (uint k = 0u; k < 8u; ++k) {
+        uint ny = yy;
+        if (hit_e(ny, e0)) ny = (e0 >> 16) + 1u;
+        if (hit_e(ny, e1)) ny = (e1 >> 16) + 1u;
+        if (hit_e(ny, e2)) ny = (e2 >> 16) + 1u;
+        if (hit_e(ny, e3)) ny = (e3 >> 16) + 1u;
+        if (hit_e(ny, e4)) ny = (e4 >> 16) + 1u;
+        if (hit_e(ny, e5)) ny = (e5 >> 16) + 1u;
+        if (hit_e(ny, e6)) ny = (e6 >> 16) + 1u;
+        if (hit_e(ny, e7)) ny = (e7 >> 16) + 1u;
+        if (ny == yy) return yy;
+        yy = ny;
+    }
+    return yy;
+}
+
+uint next_excl_lo(uint yy, uint lim, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    uint r = lim;
+    uint lo;
+    lo = e0 & 0xFFFFu; if (lo > yy && lo < r) r = lo;
+    lo = e1 & 0xFFFFu; if (lo > yy && lo < r) r = lo;
+    lo = e2 & 0xFFFFu; if (lo > yy && lo < r) r = lo;
+    lo = e3 & 0xFFFFu; if (lo > yy && lo < r) r = lo;
+    lo = e4 & 0xFFFFu; if (lo > yy && lo < r) r = lo;
+    lo = e5 & 0xFFFFu; if (lo > yy && lo < r) r = lo;
+    lo = e6 & 0xFFFFu; if (lo > yy && lo < r) r = lo;
+    lo = e7 & 0xFFFFu; if (lo > yy && lo < r) r = lo;
+    return r;
+}
+
+void update_excl_bounds(uint center, uint e, inout uint lo_raw, inout uint hi_raw) {
+    uint elo = e & 0xFFFFu;
+    uint ehi = e >> 16;
+    if (elo <= ehi) {
+        if (ehi < center) {
+            lo_raw = max(lo_raw, ehi + 1u);
+        } else if (elo > center) {
+            hi_raw = min(hi_raw, elo - 1u);
+        } else {
+            if (center > elo) lo_raw = max(lo_raw, center);
+            if (center < ehi) hi_raw = min(hi_raw, center);
+        }
+    }
+}
+
+void accum_centroid(
+    uint pos, uint rv, uint ped,
+    inout uint raw_mass, inout uint w_mass, inout uint w_mom_lo, inout uint w_mom_hi
+) {
+    raw_mass += rv;
+    if (rv > ped) {
+        uint wv = rv - ped;
+        w_mass += wv;
+        uint next_lo = w_mom_lo + wv * pos;
+        if (next_lo < w_mom_lo) w_mom_hi += 1u;
+        w_mom_lo = next_lo;
+    }
+}
+
+void accum_plat(uint pos, uint rv, inout uint sum_rv, inout uint mom_lo, inout uint mom_hi) {
+    sum_rv += rv;
+    uint next_lo = mom_lo + rv * pos;
+    if (next_lo < mom_lo) mom_hi += 1u;
+    mom_lo = next_lo;
+}
+
+// Exact loop-free, division-free u16 quotient `n / d` for `n < 65536, d >= 1`.
+uint exact_div_u16(uint n, uint d, float inv_d) {
+    uint q = uint(float(n) * inv_d);
+    if (q * d > n) {
+        q--;
+    } else if ((q + 1u) * d <= n) {
+        q++;
+    }
+    return q;
+}
+
+// Loop-free, division-free band + sub-band locator (`0` OpUDiv, `0` while loops).
+void locate_subband(
+    uint fry, uint nb, float inv_band_rows, float inv_sub_rows,
+    out uint fbi, out uint fsi, out uint fband_ry0, out uint fband_ry1,
+    out uint fsb_y0, out uint fsb_y1, out uint fsbi
+) {
+    fbi = min(exact_div_u16(fry, pc.band_rows, inv_band_rows), nb - 1u);
+    uint rem = fry - fbi * pc.band_rows;
+    fsi = min(exact_div_u16(rem, pc.sub_rows, inv_sub_rows), pc.sub_per_band - 1u);
+    fband_ry0 = fbi * pc.band_rows;
+    fband_ry1 = min(fband_ry0 + pc.band_rows, pc.rows);
+    fsb_y0 = pc.y0 + min(fband_ry0 + fsi * pc.sub_rows, fband_ry1);
+    fsb_y1 = pc.y0 + min(fband_ry0 + (fsi + 1u) * pc.sub_rows, fband_ry1);
+    fsbi = fbi * pc.sub_per_band + fsi;
+}
+
+void clear_subband_range(uint s0, uint s1, inout uint active_lo, inout uint active_hi) {
+    if (s0 > s1) return;
+    if (s0 < 32u) {
+        uint e = min(s1, 31u);
+        uint d = e - s0;
+        active_lo &= ~((d >= 31u) ? 0xFFFFFFFFu : (((2u << d) - 1u) << s0));
+    }
+    if (s1 >= 32u) {
+        uint b = (s0 > 32u) ? (s0 - 32u) : 0u;
+        uint e = min(s1 - 32u, 31u);
+        uint d = e - b;
+        active_hi &= ~((d >= 31u) ? 0xFFFFFFFFu : (((2u << d) - 1u) << b));
+    }
+}
+
+void main() {
+    if (g_hist[263] == 0u) return;
+    uint roi_x0 = g_hist[259];
+    uint roi_x1 = g_hist[260];
+    uint x = roi_x0 + gl_GlobalInvocationID.x;
+    if (x >= roi_x1) return;
+
+    uint out_base = pc.col_peaks_off_u32 + x * 32u;
+    uint col_val = peaks_u32[out_base + 1u];
+    if (col_val == 0u) return;
+
+    uint pre_sat_col_val = peaks_u32[out_base + 0u];
+    if (col_val < pc.low_peak_val) {
+        uint post_u8 = min(col_val >> 8, 255u);
+        peaks_u32[out_base] = (post_u8 << 24) | ((pre_sat_col_val & 0xFFFFu) << 8);
+        return;
+    }
+    uint col_row = peaks_u32[out_base + 2u];
+    uint ybounds = peaks_u32[out_base + 3u];
+    uint active_lo = peaks_u32[out_base + 4u];
+    uint active_hi = peaks_u32[out_base + 5u];
+
+    uint col_ylo = ybounds >> 16;
+    uint col_yhi = ybounds & 0xFFFFu;
+    uint y0 = pc.y0;
+    uint y1 = pc.y0 + pc.rows;
+    uint cx = min(x >> 1, pc.cw - 1u);
+    uint nb = min(pc.n_bands, 32u);
+    uint n_sub = nb * pc.sub_per_band;
+    uint n_col = n_sub * pc.w;
+    uint strong_thresh = g_hist[262];
+    uint stride_u16 = pc.resp_stride_u32 << 1;
+    bool col_in_roi = ((pc.uv_swap & 4u) != 0u) || (x >= g_hist[266] && x < g_hist[267]);
+    float inv_band_rows = 1.0 / float(max(pc.band_rows, 1u));
+    float inv_sub_rows = 1.0 / float(max(pc.sub_rows, 1u));
+
+    uint best_v0 = col_val;
+    uint r = col_row;
+    uint best_v = best_v0;
+    uint cy_lo = max(col_ylo, y0);
+    uint cy_hi = min(col_yhi, y1);
+    uint brce_d1 = max(pc.win >> 1, 3u);
+    uint brce_d2 = max(pc.win * 2u, 8u);
+
+    uint peak_count = 0u;
+    uint n_excl = 0u;
+    uint e0 = 0x0000FFFFu, e1 = 0x0000FFFFu, e2 = 0x0000FFFFu, e3 = 0x0000FFFFu;
+    uint e4 = 0x0000FFFFu, e5 = 0x0000FFFFu, e6 = 0x0000FFFFu, e7 = 0x0000FFFFu;
+
+    for (uint attempt = 0u; attempt < 8u; ++attempt) {
+        if (best_v < pc.low_peak_val) break;
+
+        uint excl_lo_raw = 0u;
+        uint excl_hi_raw = 0xFFFFu;
+        if (n_excl > 0u) {
+            update_excl_bounds(r, e0, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 1u) update_excl_bounds(r, e1, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 2u) update_excl_bounds(r, e2, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 3u) update_excl_bounds(r, e3, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 4u) update_excl_bounds(r, e4, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 5u) update_excl_bounds(r, e5, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 6u) update_excl_bounds(r, e6, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 7u) update_excl_bounds(r, e7, excl_lo_raw, excl_hi_raw);
+        }
+
+        uint plat_min = (best_v > 512u) ? (best_v - 512u) : 0u;
+        uint lim_lo = max(max((r > pc.max_plat_r) ? (r - pc.max_plat_r) : 0u, y0), excl_lo_raw);
+        uint lim_hi = min(min(r + pc.max_plat_r, y1 - 1u), excl_hi_raw);
+
+        uint plat_sum_rv = best_v;
+        uint plat_mom_lo = best_v * r;
+        uint plat_mom_hi = 0u;
+
+        uint p_lo = r;
+        while (p_lo > lim_lo) {
+            uint v = load_resp_base(p_lo - 1u, x, stride_u16, col_in_roi);
+            if (v < plat_min) break;
+            p_lo--;
+            accum_plat(p_lo, v, plat_sum_rv, plat_mom_lo, plat_mom_hi);
+        }
+        uint p_hi = r;
+        while (p_hi < lim_hi) {
+            uint v = load_resp_base(p_hi + 1u, x, stride_u16, col_in_roi);
+            if (v < plat_min) break;
+            p_hi++;
+            accum_plat(p_hi, v, plat_sum_rv, plat_mom_lo, plat_mom_hi);
+        }
+        bool skirt_of_excl = (n_excl > 0u) && (
+            (p_lo > y0 && p_lo == excl_lo_raw && load_resp_base(p_lo - 1u, x, stride_u16, col_in_roi) >= plat_min)
+            || (p_hi + 1u < y1 && p_hi == excl_hi_raw && load_resp_base(p_hi + 1u, x, stride_u16, col_in_roi) >= plat_min)
+        );
+
+        uint half_plat = (p_hi - p_lo) >> 1;
+        uint win_eff = (p_hi > p_lo) ? max(pc.win, half_plat + 3u) : pc.win;
+        uint margin = (win_eff > half_plat) ? (win_eff - half_plat) : 0u;
+        uint a_row = max((p_lo > margin) ? (p_lo - margin) : 0u, y0);
+        uint b_row_end = min(p_hi + 1u + margin, y1);
+
+        uint cy_u8 = load_y_full(r, x);
+        int dom_c = dom_at_full(r, cx, cy_u8);
+        bool wide_clipped = (p_hi >= p_lo + 4u) && (best_v >= 55040u || cy_u8 >= 215u || dom_c >= 245);
+        uint brce_d2_eff = wide_clipped ? max(brce_d2, (p_hi - p_lo) + pc.win * 2u) : brce_d2;
+        bool has_both_shoulders = (p_lo >= y0 + brce_d1) && (p_hi + brce_d1 < y1);
+        bool ridge_ok = !skirt_of_excl;
+        uint sh_resp = 0u;
+        bool use_luma_cent = false;
+        int luma_sh_mid = 0;
+        int luma_sh_cy = 0;
+        int luma_slope_q8 = 0;
+        int luma_y_ped = 0;
+        if (ridge_ok && has_both_shoulders) {
+            uint ly1 = p_lo - brce_d1;
+            uint ly2 = max((p_lo > brce_d2_eff) ? (p_lo - brce_d2_eff) : 0u, y0);
+            uint ry1 = p_hi + brce_d1;
+            uint ry2 = min(p_hi + brce_d2_eff, y1 - 1u);
+            uint l1y = load_y_full(ly1, x);
+            uint l2y = load_y_full(ly2, x);
+            uint r1y = load_y_full(ry1, x);
+            uint r2y = load_y_full(ry2, x);
+            sh_resp = max(
+                min(load_resp_base(ly1, x, stride_u16, col_in_roi), load_resp_base(ly2, x, stride_u16, col_in_roi)),
+                min(load_resp_base(ry1, x, stride_u16, col_in_roi), load_resp_base(ry2, x, stride_u16, col_in_roi))
+            );
+            uint brce_resp = (best_v > sh_resp) ? (best_v - sh_resp) : 0u;
+            int sh_dom = max(
+                min(dom_at_full(ly1, cx, l1y), dom_at_full(ly2, cx, l2y)),
+                min(dom_at_full(ry1, cx, r1y), dom_at_full(ry2, cx, r2y))
+            );
+            int brce_dom = dom_c - sh_dom;
+            int sh_y_l = min(int(l1y), int(l2y));
+            int sh_y_r = min(int(r1y), int(r2y));
+            int sh_y = max(sh_y_l, sh_y_r);
+            int brce_y = int(cy_u8) - sh_y;
+            ridge_ok = (brce_resp >= max(best_v >> 2, 1536u) && (brce_dom >= 8 || dom_c >= 245))
+                || (brce_dom >= 28 && brce_resp >= 2048u)
+                || (int(cy_u8) >= 215 && brce_y >= 40 && (brce_dom >= 12 || dom_c >= 245));
+            // Full-res 4000x3000 Y luma-guided centroid guard (> 2048 only):
+            // engages strictly on unsaturated ridges over uniform background albedo (zero Sharpie/shadow step bias).
+            if (ridge_ok
+                && cy_u8 < 245u
+                && (p_hi - p_lo) <= 3u
+                && best_v < 62720u
+                && brce_y >= 20
+                && abs(sh_y_l - sh_y_r) <= 18
+                && abs(int(l1y) - int(l2y)) <= 16
+                && abs(int(r1y) - int(r2y)) <= 16) {
+                int bg_l = (int(l1y) + int(l2y)) >> 1;
+                int bg_r = (int(r1y) + int(r2y)) >> 1;
+                int pos_l = int((ly1 + ly2) >> 1);
+                int pos_r = int((ry1 + ry2) >> 1);
+                int sh_span = max(pos_r - pos_l, 1);
+                use_luma_cent = true;
+                luma_sh_mid = (bg_l + bg_r) >> 1;
+                luma_sh_cy = (pos_l + pos_r) >> 1;
+                luma_slope_q8 = ((bg_r - bg_l) * 256) / sh_span;
+                luma_y_ped = max(brce_y >> 2, 4);
+            }
+        }
+
+        uint flat_lo = p_lo;
+        uint flat_hi = p_hi;
+        if (ridge_ok) {
+            uint ped_cap = (best_v > 2048u) ? (best_v - 2048u) : 0u;
+            uint ped_base = (best_v >= 62720u && p_hi >= p_lo + 4u) ? (best_v >> 1) : (best_v >> 2);
+            uint ped = min(max(ped_base, sh_resp), ped_cap);
+            uint half_v = max((best_v + sh_resp) >> 1, 1u);
+
+            uint raw_mass = 0u;
+            uint w_mass = 0u;
+            uint w_mom_lo = 0u;
+            uint w_mom_hi = 0u;
+            bool center_in_excl = (n_excl != 0u) && is_excl(r, e0, e1, e2, e3, e4, e5, e6, e7);
+            if (plat_min > ped && !center_in_excl) {
+                uint n_plat = p_hi - p_lo + 1u;
+                raw_mass = plat_sum_rv;
+                w_mass = plat_sum_rv - n_plat * ped;
+                uint sum_pos = n_plat * p_lo + ((n_plat * (n_plat - 1u)) >> 1);
+                uint sub_hi, sub_lo;
+                umulExtended(ped, sum_pos, sub_hi, sub_lo);
+                uint borrow = (plat_mom_lo < sub_lo) ? 1u : 0u;
+                w_mom_lo = plat_mom_lo - sub_lo;
+                w_mom_hi = plat_mom_hi - sub_hi - borrow;
+            } else {
+                for (uint yy = p_lo; yy <= p_hi; ++yy) {
+                    if (!center_in_excl || !is_excl(yy, e0, e1, e2, e3, e4, e5, e6, e7)) {
+                        accum_centroid(yy, load_resp_base(yy, x, stride_u16, col_in_roi), ped, raw_mass, w_mass, w_mom_lo, w_mom_hi);
+                    }
+                }
+            }
+
+            uint f_lo = p_lo;
+            bool f_lo_open = true;
+            if (a_row < p_lo) {
+                bool check_excl = (n_excl != 0u) && (a_row < excl_lo_raw);
+                uint ly = p_lo;
+                while (ly > a_row) {
+                    ly--;
+                    uint rv = load_resp_base(ly, x, stride_u16, col_in_roi);
+                    if (f_lo_open) { if (rv >= half_v) f_lo = ly; else f_lo_open = false; }
+                    if (rv != 0u && (!check_excl || !is_excl(ly, e0, e1, e2, e3, e4, e5, e6, e7))) {
+                        accum_centroid(ly, rv, ped, raw_mass, w_mass, w_mom_lo, w_mom_hi);
+                    }
+                }
+            }
+
+            uint f_hi = p_hi;
+            bool f_hi_open = true;
+            if (p_hi + 1u < b_row_end) {
+                bool check_excl = (n_excl != 0u) && ((b_row_end - 1u) > excl_hi_raw);
+                for (uint ry_w = p_hi + 1u; ry_w < b_row_end; ++ry_w) {
+                    uint rv = load_resp_base(ry_w, x, stride_u16, col_in_roi);
+                    if (f_hi_open) { if (rv >= half_v) f_hi = ry_w; else f_hi_open = false; }
+                    if (rv != 0u && (!check_excl || !is_excl(ry_w, e0, e1, e2, e3, e4, e5, e6, e7))) {
+                        accum_centroid(ry_w, rv, ped, raw_mass, w_mass, w_mom_lo, w_mom_hi);
+                    }
+                }
+            }
+
+            uint fwhm_u = f_hi - f_lo + 1u;
+            if (float(raw_mass) >= pc.low_min_mass && w_mass > 0u) {
+                uint seam_pad = wide_clipped ? max(half_plat + 3u, brce_d2_eff) : max(half_plat + 3u, 4u);
+                uint ly = max((p_lo > seam_pad) ? (p_lo - seam_pad) : 0u, y0);
+                uint ry_s = min(p_hi + seam_pad, y1 - 1u);
+                int ly_i = int(load_y_full(ly, x));
+                int ry_i = int(load_y_full(ry_s, x));
+                bool seam = false;
+                if (int(cy_u8) <= max(ly_i, ry_i) + 8) {
+                    ivec2 dc = dom_exc_at_full(r, cx, cy_u8);
+                    ivec2 dl = dom_exc_at_full(ly, cx, uint(ly_i));
+                    ivec2 dr = dom_exc_at_full(ry_s, cx, uint(ry_i));
+                    seam = (dc.x <= max(dl.x, dr.x) + 4) && (dc.y <= max(dl.y, dr.y) + 4);
+                }
+                if (!seam && peak_count < 6u) {
+                    if (use_luma_cent) {
+                        uint rv_gate = max(best_v >> 3, 1u);
+                        uint y_lo = max(a_row, (f_lo > 2u) ? (f_lo - 2u) : 0u);
+                        uint y_hi = min(b_row_end, f_hi + 3u);
+                        bool check_excl_y = (n_excl != 0u) && (y_lo < excl_lo_raw || (y_hi > 0u && (y_hi - 1u) > excl_hi_raw));
+                        uint y_mass = 0u;
+                        uint y_mom = 0u;
+                        for (uint yy = y_lo; yy < y_hi; ++yy) {
+                            uint rv = load_resp_base(yy, x, stride_u16, col_in_roi);
+                            if (rv >= rv_gate && (!check_excl_y || !is_excl(yy, e0, e1, e2, e3, e4, e5, e6, e7))) {
+                                int yv_i = int(load_y_full(yy, x));
+                                int y_bg = luma_sh_mid + (((int(yy) - luma_sh_cy) * luma_slope_q8) >> 8);
+                                int y_exc = yv_i - y_bg;
+                                if (y_exc > luma_y_ped) {
+                                    uint yw = uint(y_exc - luma_y_ped);
+                                    y_mass += yw;
+                                    y_mom += yw * yy;
+                                }
+                            }
+                        }
+                        if (y_mass >= 16u) {
+                            precise float r_pos = (float(w_mom_hi) * 4294967296.0 + float(w_mom_lo)) / float(w_mass);
+                            precise float y_pos = float(y_mom) / float(y_mass);
+                            if (abs(y_pos - r_pos) <= 1.25) {
+                                w_mom_lo = y_mom;
+                                w_mom_hi = 0u;
+                                w_mass = y_mass;
+                            }
+                        }
+                    }
+                    uint p_off = out_base + 1u + peak_count * 5u;
+                    peaks_u32[p_off + 0u] = w_mom_lo;
+                    peaks_u32[p_off + 1u] = w_mom_hi;
+                    peaks_u32[p_off + 2u] = w_mass;
+                    peaks_u32[p_off + 3u] = (best_v << 16) | (fwhm_u & 0xFFFFu);
+                    peaks_u32[p_off + 4u] = raw_mass;
+                    peak_count++;
+                }
+            }
+        } else {
+            uint cspan_chk = (cy_hi > cy_lo) ? (cy_hi - cy_lo) : 0u;
+            if (attempt == 7u || best_v0 < strong_thresh || n_excl >= 7u || cspan_chk <= pc.min_sep || (active_lo | active_hi) == 0u) {
+                break;
+            }
+            uint flat_floor = max((best_v > 3584u) ? (best_v - 3584u) : 0u, pc.low_peak_val);
+            uint fl_stop = max(y0, excl_lo_raw);
+            if (flat_lo > fl_stop) {
+                uint fbi, fsi, fband_ry0, fband_ry1, fsb_y0, fsb_y1, fsbi;
+                locate_subband((flat_lo - 1u) - y0, nb, inv_band_rows, inv_sub_rows, fbi, fsi, fband_ry0, fband_ry1, fsb_y0, fsb_y1, fsbi);
+                while (flat_lo > fl_stop) {
+                    uint py = flat_lo - 1u;
+                    if (py + 1u == fsb_y1 && fsb_y1 > fsb_y0 && fsb_y0 >= fl_stop
+                        && col_stats[3u * n_col + fsbi * pc.w + x] >= flat_floor) {
+                        flat_lo = fsb_y0;
+                    } else {
+                        if (load_resp_base(py, x, stride_u16, col_in_roi) < flat_floor) break;
+                        flat_lo = py;
+                    }
+                    while (flat_lo <= fsb_y0 && fsbi > 0u) {
+                        fsbi--;
+                        if (fsi == 0u) {
+                            fbi--;
+                            fsi = pc.sub_per_band - 1u;
+                            fband_ry0 = fbi * pc.band_rows;
+                            fband_ry1 = min(fband_ry0 + pc.band_rows, pc.rows);
+                        } else {
+                            fsi--;
+                        }
+                        fsb_y0 = y0 + min(fband_ry0 + fsi * pc.sub_rows, fband_ry1);
+                        fsb_y1 = y0 + min(fband_ry0 + (fsi + 1u) * pc.sub_rows, fband_ry1);
+                    }
+                }
+            }
+            uint fh_stop = min(y1 - 1u, excl_hi_raw);
+            if (flat_hi < fh_stop) {
+                uint fbi, fsi, fband_ry0, fband_ry1, fsb_y0, fsb_y1, fsbi;
+                locate_subband((flat_hi + 1u) - y0, nb, inv_band_rows, inv_sub_rows, fbi, fsi, fband_ry0, fband_ry1, fsb_y0, fsb_y1, fsbi);
+                while (flat_hi < fh_stop) {
+                    uint ny = flat_hi + 1u;
+                    if (ny == fsb_y0 && fsb_y1 > ny && (fsb_y1 - 1u) <= fh_stop
+                        && col_stats[3u * n_col + fsbi * pc.w + x] >= flat_floor) {
+                        flat_hi = fsb_y1 - 1u;
+                    } else {
+                        if (load_resp_base(ny, x, stride_u16, col_in_roi) < flat_floor) break;
+                        flat_hi = ny;
+                    }
+                    while (flat_hi + 1u >= fsb_y1 && fsbi + 1u < n_sub) {
+                        fsbi++;
+                        fsi++;
+                        if (fsi >= pc.sub_per_band) {
+                            fsi = 0u;
+                            fbi++;
+                            fband_ry0 = fbi * pc.band_rows;
+                            fband_ry1 = min(fband_ry0 + pc.band_rows, pc.rows);
+                        }
+                        fsb_y0 = y0 + min(fband_ry0 + fsi * pc.sub_rows, fband_ry1);
+                        fsb_y1 = y0 + min(fband_ry0 + (fsi + 1u) * pc.sub_rows, fband_ry1);
+                    }
+                }
+            }
+        }
+
+        uint elo = (flat_lo > pc.min_sep) ? (flat_lo - pc.min_sep) : 0u;
+        uint ehi = min(flat_hi + pc.min_sep, pc.h);
+        uint epk = (elo & 0xFFFFu) | (ehi << 16);
+        if (n_excl == 0u) e0 = epk;
+        else if (n_excl == 1u) e1 = epk;
+        else if (n_excl == 2u) e2 = epk;
+        else if (n_excl == 3u) e3 = epk;
+        else if (n_excl == 4u) e4 = epk;
+        else if (n_excl == 5u) e5 = epk;
+        else if (n_excl == 6u) e6 = epk;
+        else e7 = epk;
+        n_excl++;
+
+        // Bitmask-clear every sub-band completely covered by [elo, ehi] in O(1) without DRAM loads.
+        if (elo < y1 && ehi >= y0) {
+            uint cl_lo = max(elo, y0) - y0;
+            uint cl_hi = min(ehi, y1 - 1u) - y0;
+            uint bi_lo = min(exact_div_u16(cl_lo, pc.band_rows, inv_band_rows), nb - 1u);
+            uint si_lo = min(exact_div_u16(cl_lo - bi_lo * pc.band_rows, pc.sub_rows, inv_sub_rows), pc.sub_per_band - 1u);
+            uint sbi_lo = bi_lo * pc.sub_per_band + si_lo;
+            uint sy0 = y0 + min(bi_lo * pc.band_rows + si_lo * pc.sub_rows, pc.rows);
+            uint bi_hi = min(exact_div_u16(cl_hi, pc.band_rows, inv_band_rows), nb - 1u);
+            uint si_hi = min(exact_div_u16(cl_hi - bi_hi * pc.band_rows, pc.sub_rows, inv_sub_rows), pc.sub_per_band - 1u);
+            uint sbi_hi = bi_hi * pc.sub_per_band + si_hi;
+            uint ebr1 = min((bi_hi + 1u) * pc.band_rows, pc.rows);
+            uint ey1 = y0 + min(bi_hi * pc.band_rows + (si_hi + 1u) * pc.sub_rows, ebr1);
+            uint clr_lo = (elo <= sy0) ? sbi_lo : (sbi_lo + 1u);
+            if (ehi + 1u >= ey1) {
+                clear_subband_range(clr_lo, sbi_hi, active_lo, active_hi);
+            } else if (sbi_hi > 0u) {
+                clear_subband_range(clr_lo, sbi_hi - 1u, active_lo, active_hi);
+            }
+        }
+
+        uint cspan = (cy_hi > cy_lo) ? (cy_hi - cy_lo) : 0u;
+        if (attempt == 7u || best_v0 < strong_thresh || peak_count >= 6u || n_excl >= 8u || cspan <= pc.min_sep || (active_lo | active_hi) == 0u || (elo <= cy_lo && ehi + 1u >= cy_hi)) {
+            break;
+        }
+
+        // Secondary peak search over active sub-bands (unified lo/hi pass) + strongest-first blocked scan.
+        uint next_pk = 0u;
+        uint blk_lo = 0u;
+        uint blk_hi = 0u;
+        uint best_blk_pk = 0u;
+        uint best_blk_sbi = 64u;
+
+        for (uint half_i = 0u; half_i < 2u; ++half_i) {
+            uint m = (half_i == 0u) ? active_lo : active_hi;
+            while (m != 0u) {
+                uint b = uint(findLSB(m));
+                m &= m - 1u;
+                uint sbi = (half_i == 0u) ? b : (32u + b);
+                uint pk = col_stats[sbi * pc.w + x];
+                if ((pk >> 16) < pc.low_peak_val) {
+                    if (half_i == 0u) active_lo &= ~(1u << b);
+                    else active_hi &= ~(1u << b);
+                    continue;
+                }
+                uint sr = 0xFFFFu - (pk & 0xFFFFu);
+                if (is_excl(sr, e0, e1, e2, e3, e4, e5, e6, e7)) {
+                    if (half_i == 0u) blk_lo |= (1u << b);
+                    else blk_hi |= (1u << b);
+                    if (pk > best_blk_pk) { best_blk_pk = pk; best_blk_sbi = sbi; }
+                } else if (pk > next_pk) {
+                    next_pk = pk;
+                }
+            }
+        }
+
+        while ((blk_lo | blk_hi) != 0u) {
+            uint sbi;
+            if (best_blk_sbi < 64u) {
+                sbi = best_blk_sbi;
+                best_blk_sbi = 64u;
+                if (sbi < 32u) blk_lo &= ~(1u << sbi);
+                else blk_hi &= ~(1u << (sbi - 32u));
+            } else if (blk_lo != 0u) {
+                sbi = uint(findLSB(blk_lo));
+                blk_lo &= blk_lo - 1u;
+            } else {
+                uint b = uint(findLSB(blk_hi));
+                blk_hi &= blk_hi - 1u;
+                sbi = 32u + b;
+            }
+            uint idx = sbi * pc.w + x;
+            uint pk = col_stats[idx];
+            uint sv = pk >> 16;
+            uint cur_nv = next_pk >> 16;
+            if (sv < pc.low_peak_val || sv < cur_nv) continue;
+            uint blo = max(col_stats[n_col + idx], cy_lo);
+            uint bhi = min(col_stats[2u * n_col + idx] & 0xFFFFu, cy_hi);
+            if (sv == cur_nv && blo >= (0xFFFFu - (next_pk & 0xFFFFu))) continue;
+            uint sub_best = 0u;
+            uint yy = blo;
+            bool pruned = false;
+            while (yy < bhi) {
+                yy = skip_excl(yy, e0, e1, e2, e3, e4, e5, e6, e7);
+                if (yy >= bhi) break;
+                if (sub_best == 0u && sv == cur_nv && yy >= (0xFFFFu - (next_pk & 0xFFFFu))) {
+                    pruned = true;
+                    break;
+                }
+                uint seg_hi = next_excl_lo(yy, bhi, e0, e1, e2, e3, e4, e5, e6, e7);
+                for (; yy < seg_hi; ++yy) {
+                    uint v = load_resp_base(yy, x, stride_u16, col_in_roi);
+                    if (v >= pc.low_peak_val) {
+                        sub_best = max(sub_best, (v << 16) | (0xFFFFu - yy));
+                    }
+                }
+            }
+            if (pruned) continue;
+            col_stats[idx] = sub_best;
+            if (sub_best == 0u) {
+                if (sbi < 32u) active_lo &= ~(1u << sbi);
+                else active_hi &= ~(1u << (sbi - 32u));
+            } else if (sub_best > next_pk) {
+                next_pk = sub_best;
+            }
+        }
+
+        uint next_v = next_pk >> 16;
+        if (next_v < pc.low_peak_val) break;
+        best_v = next_v;
+        r = 0xFFFFu - (next_pk & 0xFFFFu);
+    }
+
+    uint post_u8 = min(col_val >> 8, 255u);
+    peaks_u32[out_base] = (post_u8 << 24) | ((pre_sat_col_val & 0xFFFFu) << 8) | (peak_count & 0xFFu);
+}

@@ -222,4 +222,56 @@ class LaserPlanePriorityTest {
             AppSettings.BoardFreePlaneMode.fromPref("vio_orbit"),
         )
     }
+
+    @Test
+    fun wideBaselinePlaneWith34DegToeInIsAcceptedByAutoLaserPlane() {
+        // Real 184.5 mm wide-baseline mount aimed at 33 cm -> yaw = +33.78 deg -> |nx| = 0.8311 (< old 0.85 cliff).
+        val widePlane = AutoLaserPlane.PlaneModel(
+            nx = 0.83112,
+            ny = -0.01092,
+            nz = 0.55598,
+            dMm = -184.48,
+            residualMadMm = 0.14,
+            inlierCount = 6000,
+            zSpanMm = 280.0,
+            framesAccepted = 54,
+            source = AutoLaserPlane.SOURCE_VIO_GUIDED_BA,
+        )
+        val ap = AutoLaserPlane()
+        ap.seedPlane(widePlane)
+        assertTrue("184.5 mm / 33.8 deg toe-in plane must be accepted", ap.lockedPlane != null)
+        assertEquals(184.48, ap.lockedPlane!!.baselineMm, 0.05)
+
+        // Degenerate camera-parallel plane (|nx|=0.40, |ny|=0.10, |nz|=0.91) must still be rejected.
+        val apBad = AutoLaserPlane()
+        apBad.seedPlane(widePlane.copy(nx = 0.40, ny = 0.10, nz = 0.911))
+        assertTrue("camera-parallel degenerate plane must stay rejected", apBad.lockedPlane == null)
+    }
+
+    @Test
+    fun horizonRollCalculatorHandlesPitchRollRotationsAndNadir() {
+        val g = 9.81f
+        // Upright level portrait -> 0 deg.
+        assertEquals(0f, HorizonRollCalculator.computeRollCwDeg(0f, g, 0f, 0), 0.05f)
+        // Pitched 45 deg down at desk, zero wrist roll -> still 0 deg.
+        val g45 = (g * kotlin.math.cos(Math.toRadians(45.0))).toFloat()
+        assertEquals(0f, HorizonRollCalculator.computeRollCwDeg(0f, g45, g45, 0), 0.05f)
+        // Rolled +10 deg CW (right edge dipped -> upward reaction vector leans -X).
+        val r10 = Math.toRadians(10.0)
+        val gxCw = (-g45 * kotlin.math.sin(r10)).toFloat()
+        val gyCw = (g45 * kotlin.math.cos(r10)).toFloat()
+        assertEquals(10.0f, HorizonRollCalculator.computeRollCwDeg(gxCw, gyCw, g45, 0), 0.1f)
+        // Rolled -12 deg CCW.
+        val r12 = Math.toRadians(12.0)
+        assertEquals(
+            -12.0f,
+            HorizonRollCalculator.computeRollCwDeg((g * kotlin.math.sin(r12)).toFloat(), (g * kotlin.math.cos(r12)).toFloat(), 0f, 0),
+            0.1f,
+        )
+        // Pointing nearly straight down (nadir, inPlane < 0.22*g) -> NaN (suppressed).
+        assertTrue(HorizonRollCalculator.computeRollCwDeg(0.5f, 0.5f, 9.78f, 0).isNaN())
+        // Shortest-arc wrap smoothing across ±180 deg.
+        val sm = HorizonRollCalculator.smoothRollDeg(178f, -178f, alpha = 0.5f)
+        assertTrue("wrap smoothing must stay near ±180 (got $sm)", kotlin.math.abs(sm) >= 179.5f)
+    }
 }

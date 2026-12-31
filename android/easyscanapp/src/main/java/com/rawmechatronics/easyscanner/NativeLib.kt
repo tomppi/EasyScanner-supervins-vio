@@ -103,6 +103,19 @@ internal object NativeLib {
         outMeta2: Array<String?>?,
         outCounts2: IntArray?,
     ): Int
+    @JvmStatic external fun nativeVioExportPreScanSnapshot(
+        handle: Long,
+        outSnapshotPath: String,
+        outGuard2: LongArray,
+    ): Int
+    @JvmStatic external fun nativeVioApplyExternalPreScanBaLock(
+        handle: Long,
+        lockBlob: ByteArray,
+        expectedEpoch: Long,
+        expectedLoopGen: Long,
+        pcSummary: String?,
+        outCounts2: IntArray?,
+    ): Int
     @JvmStatic external fun nativeVioIsNearLoopSnapshot(handle: Long): Boolean
     @JvmStatic external fun nativeVioGetPoseGraphDeltas(handle: Long): DoubleArray?
     @JvmStatic external fun nativeVioGetPoseGraphDeltas6DoF(handle: Long): DoubleArray?
@@ -230,6 +243,9 @@ internal object NativeLib {
         outMask160x120: ByteArray,
     ): FloatArray?
     @JvmStatic external fun nativeVioFeedLaserPoints(handle: Long, timestampSec: Double, xyzMm: FloatArray, count: Int)
+    @JvmStatic external fun nativeVioFeedLaserPointsWithTransform(
+        handle: Long, timestampSec: Double, xyzMm: FloatArray, count: Int, tUwFromWide16: DoubleArray?,
+    )
     @JvmStatic external fun nativeVioCreate(configDir: String): Long
     @JvmStatic external fun nativeVioDestroy(handle: Long)
     @JvmStatic external fun nativeVioFeedImu(handle: Long, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float, timestampSec: Double)
@@ -383,6 +399,37 @@ internal object NativeLib {
         outCodes: ByteArray,
     ): Boolean
 
+    // High-resolution (> 2048) fused native ridge classifier + post-filter + O(N) layer compactor.
+    @JvmStatic external fun nativeFilterLaserRidgeAndCompactHi(
+        frameData: FloatArray, frameLength: Int,
+        yBuf: ByteBuffer, uBuf: ByteBuffer, vBuf: ByteBuffer,
+        yLimit: Int, uvLimit: Int,
+        width: Int, height: Int, yStride: Int, uvStride: Int, uvPixelStride: Int,
+        mode: Int, skipSpatialBand: Boolean,
+        dist5: DoubleArray?,
+        outDiag13: IntArray,
+    ): Boolean
+
+    // High-resolution (> 2048) bit-exact native C++ port of LaserAfSpotTracker.detectObjectBreak.
+    @JvmStatic external fun nativeDetectLaserAfBreakHi(
+        laserCamMm: FloatArray, pointCount: Int,
+        fx: Double, fy: Double, cx: Double, cy: Double,
+        frameW: Int, frameH: Int,
+        maxDiopters: Float, maxDepthM: Float,
+        preferredDiopters: Double,
+        hasWorldPose: Boolean, worldPoseR9: DoubleArray?, worldPoseT3: DoubleArray?,
+        hasScanBox: Boolean,
+        boxWx: Double, boxWy: Double, boxWz: Double,
+        boxHalfX: Double, boxHalfY: Double, boxHalfZ: Double,
+        boxYawRad: Double,
+        hasPreScanTable: Boolean,
+        tblNx: Double, tblNy: Double, tblNz: Double, tblD: Double,
+        hasOnlinePlane: Boolean,
+        plNx: Double, plNy: Double, plNz: Double, plD: Double,
+        allowFlatFallbackWhenBoxEmpty: Boolean,
+        outFloats9: FloatArray, outWorld3: DoubleArray, outInts3: IntArray,
+    ): Boolean
+
     // Native C++ cached-Wide-YUV per-point laser stripe quality (Q8) scorer (in libsupervins_jni.so).
     @JvmStatic external fun nativeComputeLaserQualityQ8(
         yBuf: ByteBuffer, uBuf: ByteBuffer, vBuf: ByteBuffer,
@@ -511,6 +558,27 @@ internal object NativeLib {
         outRelockPx: FloatArray,
         outCounts5: IntArray,
     ): Boolean
+
+    @JvmStatic external fun nativeUnskewLaserCamInPlace(
+        frameData: FloatArray,
+        offset: Int,
+        count: Int,
+        skewSec: Double,
+        omX: Double, omY: Double, omZ: Double,
+        velXMps: Double, velYMps: Double, velZMps: Double,
+        fy: Double, cy: Double, frameHeight: Int,
+        k1: Double, k2: Double, p1: Double, p2: Double, k3: Double,
+    ): Int
+
+    @JvmStatic external fun nativeProjectLaserCamToUwPixels(
+        camMm: FloatArray,
+        count: Int,
+        tUwFromWide16: DoubleArray,
+        fx: Double, fy: Double, cx: Double, cy: Double,
+        k1: Double, k2: Double, p1: Double, p2: Double, k3: Double,
+        uwW: Int, uwH: Int, step: Int,
+        outUwPx: FloatArray,
+    ): Int
 
     // ---------------- Native C++ Module 2: 6-DoF Cross-Sweep Laser ICP & Pose-Graph Loop Closer ----------------
     @JvmStatic external fun nativeLaserSweepLoopClose(
@@ -720,6 +788,7 @@ internal object NativeLib {
     @JvmStatic external fun nativeMessages(handle: Long): String
     /** One-shot external laser ROI hint for the next nativeProcess/nativeProcessAr call (x0 < 0 clears; x1 <= x0 skips). */
     @JvmStatic external fun nativeSetLaserRoi(handle: Long, x0: Int, y0: Int, x1: Int, y1: Int)
+    @JvmStatic external fun nativeSetLaserRoiDepthMm(handle: Long, zMinMm: Double, zMaxMm: Double)
     /** Per-frame focus-dependent K(D) override applied atop `k_base.for_frame(w, h)` without mutating `k_base`. */
     @JvmStatic external fun nativeSetLiveIntrinsics(
         handle: Long,
@@ -737,6 +806,12 @@ internal object NativeLib {
         nz: Double,
         dMm: Double,
         active: Boolean,
+    )
+
+    /** Suppresses stale saved `laser_plane.json` ROI/triangulation fallback during Board-Free calibration. */
+    @JvmStatic external fun nativeSetSuppressSavedLaserPlane(
+        handle: Long,
+        suppress: Boolean,
     )
 
     /** Process one YUV frame with an external (ARCore) camera pose + intrinsics. */

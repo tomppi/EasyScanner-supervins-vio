@@ -120,6 +120,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         set(value) {
             if (field != value) {
                 field = value
+                focusStabilityGate.reset()
+                focusGateHolding = false
                 if (!value) {
                     liveLaserDriftMonitor.reset()
                 }
@@ -128,6 +130,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     /** Read-only live laser-plane drift & cross-pass 3D consistency monitor active during recording. */
     val liveLaserDriftMonitor = LiveLaserDriftMonitor()
+    /** Skips laser capture frames during large VCM focus jumps until lens focus stabilizes. */
+    val focusStabilityGate = FocusStabilityGate()
+    @Volatile var focusSkippedFrames = 0
+    @Volatile var focusGateHolding = false
     /** Mirrors `AppSettings.laserGpuAccel` (Vulkan Pass 1 offload); relaxes pre-scan heat throttle & syncs VIO pinning. */
     @Volatile var laserGpuAccel: Boolean = true
         set(value) {
@@ -178,6 +184,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     internal var lastGuidedAncFetchNs = 0L
     internal var cachedGuidedLoopAnc = FloatArray(0)
     internal val boxLaserRect = IntArray(4)
+    internal val boxDepthMm2 = DoubleArray(2)
     internal var lastPreScanLaserNs = 0L
     @Volatile internal var lastAutoPlaneSaveNs = 0L
     internal val calibLaserPlaneFile: File = File(filesDir, "laser_plane.json")
@@ -860,11 +867,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /**
      * Prepares Wide's Y plane for async Stereo VIO without allocating/copying full 12.5 MB
      * 4080x3060 buffers when VIO only needs `[dstW x dstH]` (`v.stereoPyrW x v.stereoPyrH`).
-     * Downsamples straight from Camera2's direct [ByteBuffer] via NEON `cv::resize` into the
-     * 8-slot ring whenever `width > dstW || height > dstH`, while native `1920x1440` passes
-     * directly with zero downsampling loss when `dstW == 1920`. On near-keyframe 12 MP frames
-     * (`useFullYPool = true`), copies the untouched full-res plane (`<= 4200x3200`) into the
-     * dedicated 2-slot pool for Wide Stereo 6-DoF BA & live loop refinement.
+     * Streams straight from Camera2's direct [ByteBuffer] via single-pass ARM64 NEON INTER_AREA
+     * into the 8-slot ring whenever `width > dstW || height > dstH`. On near-keyframe frames
+     * (`useFullYPool = true`), preserves native `<= 1920x1440` untouched and NEON-caps > 1920
+     * (12 MP `4000x3000` / `4080x3060`) to `1920x1440` (`2.76 MB`, `wscale=3.0`) in the 2-slot
+     * pool so Wide Stereo 6-DoF BA & live loop patches stay sharp without 4.5x RAM/snapshot bloat.
      */
     internal fun prepareWideYForVio(
         buf: ByteBuffer,
@@ -877,6 +884,27 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         useFullYPool: Boolean = false,
     ): WideYSlice {
         val largerThanTarget = width > dstW || height > dstH
+        if (useFullYPool && largerThanTarget) {
+            val (kfW, kfH) = resolveWideKeyframeLumaSize(width, height)
+            if ((width > kfW || height > kfH) &&
+                buf.isDirect &&
+                NativeLib.hasSuperVins
+            ) {
+                val slot = wideFullPoolSlot
+                wideFullPoolSlot = (slot + 1) and 1
+                val needBytes = kfW * kfH
+                var pool = wideFullYPools[slot]
+                if (pool.size != needBytes) {
+                    pool = ByteArray(needBytes)
+                    wideFullYPools[slot] = pool
+                }
+                if (NativeLib.nativeDownsampleGrayBuffer(buf, rowStride, width, height, pool, kfW, kfH)) {
+                    return WideYSlice(pool, kfW, kfW, kfH, fromFullPool = true)
+                }
+            }
+            val bytes = copyWideFullYIntoPool(buf)
+            return WideYSlice(bytes, rowStride, width, height, fromFullPool = true)
+        }
         if (allowDownsample &&
             largerThanTarget &&
             buf.isDirect &&
@@ -894,9 +922,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 return WideYSlice(pool, dstW, dstW, dstH)
             }
         }
-        val useFull = useFullYPool && largerThanTarget
-        val bytes = if (useFull) copyWideFullYIntoPool(buf) else copyWideYIntoPool(buf)
-        return WideYSlice(bytes, rowStride, width, height, fromFullPool = useFull)
+        val bytes = copyWideYIntoPool(buf)
+        return WideYSlice(bytes, rowStride, width, height, fromFullPool = false)
     }
 
     internal fun copyWideUVIntoPool(uBuf: ByteBuffer, vBuf: ByteBuffer): Pair<ByteArray, ByteArray> {
@@ -1066,6 +1093,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     fun resetRangeGate() {
         rangeGate.reset()
         rangeSkippedFrames = 0
+        focusStabilityGate.reset()
+        focusSkippedFrames = 0
+        focusGateHolding = false
     }
 
     // Instrumentation: rates and per-stage times, logged once a second while frames run.
@@ -1097,6 +1127,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     internal var lastEngMs = 0.0
     internal var lastVioMs = 0.0
     internal var lastRestMs = 0.0
+    internal var lastRestPreMs = 0.0
+    internal var lastRestRsMs = 0.0
+    internal var lastRestAfMs = 0.0
+    internal var lastRestVioFeedMs = 0.0
+    internal var lastRestTtMs = 0.0
+    internal var lastRestPostMs = 0.0
     internal var lastArLane = 0
     internal val vioK = DoubleArray(11)
     internal var handle = 0L
@@ -1106,10 +1142,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     init {
         if (NativeLib.hasSuperVins) {
-            // Pin 60 Hz camera drain threads across DRAIN_IO (LITTLE + BIG_VIO) at nice -2 so
-            // 200+ ms pose-graph loop-closure + disk-recording bursts on LITTLE never cause CamX
-            // IS_ALGO frame drops, while nice -2 stays strictly below PyrLK (-6 / -5) on BIG_VIO.
-            wideDrainHandler.post { runCatching { NativeLib.nativePinCurrentThreadToDrainIo("es-wide-drain", -2) } }
+            // Route 12 MP Wide NEON downscaling (`es-wide-drain`) onto `BIG_VIO` (cpu5..6 @ 2.80 GHz,
+            // ~150% idle headroom since Vulkan offloaded stereo PyrLK) at nice -3 (below PyrLK -5/-4
+            // and above Ceres backend -2) so 4000->960/1920 finishes ~2x faster without waking PRIME.
+            // Keep 60 Hz UW drain (`es-uw-drain`, ~5% CPU) on `DRAIN_IO` (LITTLE cpu0..2).
+            wideDrainHandler.post { runCatching { NativeLib.nativePinCurrentThreadToBigVio("es-wide-drain", -3) } }
             uwDrainHandler.post { runCatching { NativeLib.nativePinCurrentThreadToDrainIo("es-uw-drain", -2) } }
         }
         handler.post {
@@ -1610,7 +1647,13 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 if (!wantCalibPlane) {
                     autoLaserPlane.lockedPlane
                 } else null
-            if (injectedAutoPlane != null) {
+            // During Board-Free guided calibration (or Board-Free mode before an auto plane locks),
+            // never fall back to a stale ChArUco laser_plane.json whose epipolar ROI crops out a
+            // newly mounted wide-baseline stripe (causing roi=45% -> preRaw=0 / LASER_OFF).
+            val suppressSavedPlane = (showPlaneRefitMarks && !usingCalibratedPlane) ||
+                (stereoLaserDirect && injectedAutoPlane == null)
+            NativeLib.nativeSetSuppressSavedLaserPlane(handle, suppressSavedPlane)
+            if (!suppressSavedPlane && injectedAutoPlane != null) {
                 NativeLib.nativeSetLaserPlane(
                     handle,
                     injectedAutoPlane.nx,
@@ -1657,6 +1700,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             var engTotalNs = 0L
             var boxRoiCode = -1
             var skipForPreScanHeat = false
+            boxDepthMm2[0] = 0.0
+            boxDepthMm2[1] = 0.0
+            val hiResLaserFrame = maxOf(img.width, img.height) > 2048
             // Compute a zero-loss 3D Scan Box laser ROI (+15 mm 3D / +48 px 2D margin on top of
             // the already-padded 3D Scan Box), which engine.rs intersects with the live tracked
             // laser-stripe corridor to scan only ~8-15% of pixels at full 1920x1440 resolution.
@@ -1694,6 +1740,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                             pad3dM = 0.015,
                             padPx = (48 * img.width / 1920).coerceAtLeast(48),
                             outRect4 = boxLaserRect,
+                            outDepthMm2 = if (hiResLaserFrame) boxDepthMm2 else null,
                         )
                     }
                 }
@@ -1716,6 +1763,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     }
                 }
             val tEng0 = System.nanoTime()
+            lastRestPreMs = (tEng0 - cycle0) / 1e6 - vioCallMs
+            if (hiResLaserFrame) {
+                if (boxDepthMm2[1] > boxDepthMm2[0] && boxDepthMm2[1] > 80.0) {
+                    NativeLib.nativeSetLaserRoiDepthMm(handle, boxDepthMm2[0], boxDepthMm2[1])
+                } else {
+                    NativeLib.nativeSetLaserRoiDepthMm(handle, 0.0, 0.0)
+                }
+            }
             var n = when {
                 laserSuppressed -> runNativeEngine(0, 0, 0, 0)
                 skipForPreScanHeat -> runNativeEngine(-2, 0, 0, 0)
@@ -1778,6 +1833,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 lastUwGate = null
                 lastUwGateMs = 0.0
                 lastFilterMs = 0.0
+                lastRestRsMs = 0.0
                 lastLaserCnnActive = false
                 lastLaserCnnMs = 0.0
                 lastLaserCnnKept = 0
@@ -1831,6 +1887,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     lastFilterMs = (System.nanoTime() - tFlt0) / 1e6
                 } else {
                     lastFilterMs = 0.0
+                lastRestRsMs = 0.0
                 }
                 if (!tagUsedUw && tt != null && tt.enabled && tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
                     TagTracker.maskLaserInPlace(out, tagSnap.tags)
@@ -1940,6 +1997,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         }
                     }
                     lastFilterMs = 0.0
+                lastRestRsMs = 0.0
                 }
                 // Capture pre-RS LASER_CAM snapshot BEFORE LaserRollingShutter rotates points off
                 // the rigid laser plane so online VioLaserPlaneRefiner sees exact pre-RS rays.
@@ -1957,11 +2015,13 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 }
                 // Rolling-shutter compensation: un-skew every triangulated LASER_CAM point from its
                 // sensor row time back to the frame midpoint pose using 480 Hz bias-corrected IMU twist.
+                val tRs0 = System.nanoTime()
                 if (haveVioTwist && wideSkewSec > 0.0) {
                     frameRsTwist = LaserRollingShutter.unskewLaserCamWithTwist(
                         out, wideSkewSec, frameOmegaCam, frameVelCam, img.height, arDist,
                     )
                 }
+                lastRestRsMs = (System.nanoTime() - tRs0) / 1e6
             }
             // Feed unified Guided Board-Free Flat-Surface + 6-DoF BA calibrator on every live frame
             // while refitting (even before VIO initializes or when laser is paused) so the visual
@@ -2111,6 +2171,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 vioMemoryOverlay.clear()
             }
             // Straight-line break object AF reading (skipped during active recording when Live Laser AF is inactive).
+            val tAf0 = System.nanoTime()
             var frameSpotLaserReading: LaserAfSpotTracker.SpotReading? = null
             val skipLaserAfDuringRec = recordingActive && (!liveLaserAfEnabled || boxAutofocusEnabled || focusSweep.enabled)
             if (!skipLaserAfDuringRec) {
@@ -2174,6 +2235,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 staticKValid = arPose == null && baseFx > 0.0 && baseFy > 0.0,
                 baseFx = baseFx, baseFy = baseFy, baseCx = baseCx, baseCy = baseCy,
             )
+            val tVf0 = System.nanoTime()
+            lastRestAfMs = (tVf0 - tAf0) / 1e6
             vr?.let { v ->
                 var px: FloatArray? = null
                 var camPts: FloatArray? = null
@@ -2258,7 +2321,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         val uwDimW = uwSnap?.width ?: uwCandidate?.width ?: 640
                         val uwDimH = uwSnap?.height ?: uwCandidate?.height ?: 480
                         val uwMaskPx = if (mergedCam != null && mergedCnt >= 3 && (uwSnap != null || uwCandidate != null)) {
-                            projectLaserCamToUwPixels(mergedCam, mergedCnt, rig, uwDimW, uwDimH)
+                            projectLaserCamToUwPixels(
+                                mergedCam, mergedCnt, rig, uwDimW, uwDimH,
+                                useHighResNative = maxOf(img.width, img.height) > 2048,
+                            )
                         } else FloatArray(0)
                         v.setLaserPixels(uwMaskPx, uwDimW, uwDimH)
                     }
@@ -2304,7 +2370,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     stereoRigHasProtectedBaseline = rig?.hasProtectedBaseline == true,
                 )
                 if (canFeedLaserVio && lc != null && camCount >= 3) {
-                    v.feedLaserPointsCamMm(wideVioQueryTsNs, lc, camCount)
+                    v.feedLaserPointsCamMm(
+                        wideVioQueryTsNs, lc, camCount,
+                        highResOpt = maxOf(img.width, img.height) > 2048,
+                    )
                     ScanFlightLog.setStatus(
                         "LASER_VIO",
                         ScanFlightLog.State.OK,
@@ -2323,6 +2392,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             }
             lastBoardMs = out[FrameResult.H.T_BOARD_MS].toDouble()
             lastLaserMs = out[FrameResult.H.T_LASER_MS].toDouble()
+            val tTt0 = System.nanoTime()
+            lastRestVioFeedMs = (tTt0 - tVf0) / 1e6
             lastEngMs = out.procMs - (if (arPose != null || vio != null) 0.0 else 0.0)
             val ev = out.events()
             if (ev and FrameResult.Ev.INTRINSICS_SAVED != 0) lastArDistStatNs = 0L
@@ -2403,12 +2474,31 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 }
             }
             val tSnap0 = System.nanoTime()
+            lastRestTtMs = (tSnap0 - tTt0) / 1e6
             var recordedThisFrame = false
             var keyframeThisFrame = false
             val rec = trackerRecorder
             if (rec != null && recordingActive) {
-                if (!rangeGateEnabled || rangeEval.allowCapture) {
-                    val frameFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
+                val frameFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
+                val cmdFocusD = when {
+                    boxAutofocusEnabled -> lastBoxFocusDiopters
+                    liveLaserAfEnabled -> lastLaserFocusDiopters
+                    else -> Float.NaN
+                }
+                val focusEval = focusStabilityGate.evaluate(
+                    tsMs = img.timestamp / 1_000_000L,
+                    actualFocusD = frameFocusD,
+                    commandedFocusD = cmdFocusD,
+                    afFocusTooFast = liveLaserAfEnabled && !boxAutofocusEnabled && laserAfTracker.hudState.focusTooFast,
+                    enabled = !focusSweep.enabled && !suppressLaser,
+                )
+                focusGateHolding = !focusEval.allowCapture
+                val rangeAllowed = !rangeGateEnabled || rangeEval.allowCapture
+                if (!rangeAllowed) {
+                    rangeSkippedFrames++
+                } else if (!focusEval.allowCapture) {
+                    focusSkippedFrames++
+                } else {
                     val laserQualityQ8 = if (!suppressLaser && frameYuvPlanes != null) {
                         var camCntForQual = 0
                         out.forEachLayer { kind, stride, count, _ ->
@@ -2442,9 +2532,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     recordedThisFrame = status == TrackerRecorder.CaptureStatus.LASER_ONLY ||
                         status == TrackerRecorder.CaptureStatus.KEYFRAME
                     keyframeThisFrame = status == TrackerRecorder.CaptureStatus.KEYFRAME
-                } else {
-                    rangeSkippedFrames++
                 }
+            } else {
+                focusGateHolding = false
             }
             if (activePose16 != null) {
                 val pSlot = lastVioPose16Slot
@@ -2478,13 +2568,17 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     Log.w(TAG, "splat auto-capture hook failed", t)
                 }
             }
-            // Fused single-JNI world-projection + 20 Hz Signal A cross-pass 3D drift monitor.
+            // Fused single-JNI strided world-projection (for coarse 3.5 mm AR preview) + 20 Hz Signal A cross-pass drift monitor.
             val previewHook = fusionPreviewListener
             if (vioRigid != null) {
                 val wantDrift = recordingActive && !suppressLaser &&
                     (!rangeGateEnabled || rangeEval.allowCapture) &&
+                    !focusGateHolding &&
                     (driftFrameCounter++ % 3 == 0)
-                val wantWorld = previewHook != null
+                val accumulatePreview = recordedThisFrame || laserBoxMarker.active || preScanVioActive
+                // During active recording, the 3D minimap is stopped and OverlayView already renders
+                // the live 2D laser stripe, so only project coarse world points on recorded frames.
+                val wantWorld = previewHook != null && (!recordingActive || accumulatePreview)
                 if (wantDrift || wantWorld) {
                     val worldLaser = liveLaserDriftMonitor.projectLaserWorldAndOptionallyFeedDrift(
                         result = out,
@@ -2493,26 +2587,28 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         scanBox = targetTracker.anchor,
                         feedDrift = wantDrift,
                         wantWorldMeters = wantWorld,
+                        maxWorldPoints = LiveLaserDriftMonitor.MAX_PREVIEW_WORLD_PTS,
                     )
-                    if (previewHook != null) {
-                        val accumulatePreview = recordedThisFrame || laserBoxMarker.active || preScanVioActive
+                    if (previewHook != null && (worldLaser != null || !recordingActive)) {
                         previewHook(
                             if (accumulatePreview) worldLaser else null,
-                            worldLaser,
+                            if (recordingActive) null else worldLaser,
                             vioRigid,
-                            keyframeThisFrame,
+                            if (recordingActive) false else keyframeThisFrame,
                         )
                     }
                 }
             }
-            lastSnapMs = (System.nanoTime() - tSnap0) / 1e6
+            val tPost0 = System.nanoTime()
+            lastSnapMs = (tPost0 - tSnap0) / 1e6
             results.publish()
             framesProcessed++
             if (ev and FrameResult.Ev.PHOTO_DUE != 0) listener.onPhotoDue()
             listener.onResult(out)
             if (ev and FrameResult.Ev.MESSAGES != 0) pullMessages()
             val now = System.nanoTime()
-            lastRestMs = (now - cycle0) / 1e6 - out.procMs - lastSnapMs
+            lastRestPostMs = (now - tPost0) / 1e6
+            lastRestMs = (now - cycle0) / 1e6 - out.procMs - lastFilterMs - lastStLaserMs - lastSnapMs
             lastEngMs = out.procMs - lastVioMs   // procMs covers VIO front-end + engine call
             lastArLane = if (arPose != null) 1 else 0
             if (now - lastLogNs > 1_000_000_000L) {
@@ -2529,10 +2625,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     )
                 } else ""
                 val roiPct = out[FrameResult.H.LASER_ROI_FRAC].let { if (it.isFinite()) (it * 100f).toInt() else -1 }
-                Log.i(TAG, "stage total=%.1f eng=%.1f board=%.1f laser=%.1f roi=%d%% flt=%.1f stLaser=%.1f vio=%.1f yconv=%.1f feat=%.1f mask=%.1f feed=%.1f snap=%.1f rest=%.1f ar=%d skipB=%d det=%d res=%dx%d delivered=%.1f processed=%.1f%s%s".format(
+                Log.i(TAG, "stage total=%.1f eng=%.1f board=%.1f laser=%.1f roi=%d%% flt=%.1f stLaser=%.1f vio=%.1f yconv=%.1f feat=%.1f mask=%.1f feed=%.1f snap=%.1f rest=%.1f(pre=%.1f rs=%.1f af=%.1f vF=%.1f tt=%.1f p=%.1f) ar=%d skipB=%d det=%d res=%dx%d delivered=%.1f processed=%.1f%s%s".format(
                     out.procMs, lastEngMs, lastBoardMs, lastLaserMs, roiPct, lastFilterMs, lastStLaserMs, lastVioMs,
                     v?.tYConvMs ?: 0.0, v?.tFeatMs ?: 0.0, v?.tMaskMs ?: 0.0, v?.tFeedMs ?: 0.0,
-                    lastSnapMs, lastRestMs, lastArLane, if (desiredSkipBoard) 1 else 0, v?.lastDetN ?: 0,
+                    lastSnapMs, lastRestMs, lastRestPreMs, lastRestRsMs, lastRestAfMs, lastRestVioFeedMs, lastRestTtMs, lastRestPostMs,
+                    lastArLane, if (desiredSkipBoard) 1 else 0, v?.lastDetN ?: 0,
                     img.width, img.height, dRate, pRate, uwPart, cnnPart))
                 val diagPlanes = frameYuvPlanes
                 if (!suppressLaser && diagPlanes != null) {
@@ -2584,9 +2681,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     ScanFlightLog.failRateLimited(
                         key = "pipeline_fps_drop",
                         subsys = "PIPELINE",
-                        message = "Frame rate behind: dlv=%.1f proc=%.1f target=%d (board=%.1f laser=%.1f flt=%.1f feat=%.1f feed=%.1f ms)".format(
+                        message = "Frame rate behind: dlv=%.1f proc=%.1f target=%d (board=%.1f laser=%.1f roi=%d%% flt=%.1f stLaser=%.1f snap=%.1f rest=%.1f[pre=%.1f rs=%.1f af=%.1f vF=%.1f tt=%.1f p=%.1f] feat=%.1f feed=%.1f ms)".format(
                             java.util.Locale.US, dRate, pRate, targetFps,
-                            lastBoardMs, lastLaserMs, lastFilterMs, v?.tFeatMs ?: 0.0, v?.tFeedMs ?: 0.0,
+                            lastBoardMs, lastLaserMs, roiPct, lastFilterMs, lastStLaserMs, lastSnapMs, lastRestMs,
+                            lastRestPreMs, lastRestRsMs, lastRestAfMs, lastRestVioFeedMs, lastRestTtMs, lastRestPostMs,
+                            v?.tFeatMs ?: 0.0, v?.tFeedMs ?: 0.0,
                         ),
                         level = ScanFlightLog.Level.WARN,
                         intervalMs = 10_000L,
@@ -2873,7 +2972,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         vrFin.detectorMode != VioDetectorMode.XFEAT &&
                         planesFin.size >= 3
                     val wantFullWideFin = uwFin != null && vrFin.stereoVioCamera != null &&
-                        vrFin.isNearLoopSnapshot() && isFullWideKeyframeSize(img.width, img.height)
+                        vrFin.isNearLoopSnapshot() && isFullWideKeyframeSize(img.width, img.height) &&
+                        (img.width <= KF_WIDE_LUMA_MAX_W || vrFin.canDispatchVisualFrame(uwFin.timestampNs))
                     val wideY = prepareWideYForVio(
                         p0.buffer, p0.rowStride, img.width, img.height,
                         dstW = vrFin.stereoPyrW, dstH = vrFin.stereoPyrH,
@@ -3192,6 +3292,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         internal const val WIDE_HISTORY_SIZE = 4
         internal const val FULL_WIDE_KF_MAX_W = 4200
         internal const val FULL_WIDE_KF_MAX_H = 3200
+        internal const val KF_WIDE_LUMA_MAX_W = 1920
+        internal const val KF_WIDE_LUMA_MAX_H = 1440
 
         internal fun stereoPairMaxGapForFps(targetFps: Int): Long =
             if (targetFps >= 50) STEREO_PAIR_MAX_GAP_60FPS_NS else STEREO_PAIR_MAX_GAP_NS
@@ -3237,6 +3339,22 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         /** True when Wide resolution fits the native `vio_jni.cpp` full-res keyframe gate (up to 12 MP 4080x3060). */
         internal fun isFullWideKeyframeSize(width: Int, height: Int): Boolean =
             width in 640..FULL_WIDE_KF_MAX_W && height in 480..FULL_WIDE_KF_MAX_H
+
+        /**
+         * Target Wide luma resolution for near-keyframe VIO snapshots (`kf.wide_luma` / `ba_snapshot.bin`).
+         * Keeps native `<= 1920x1440` untouched while capping 12 MP (`4000x3000` / `4080x3060`) to
+         * exact aspect-matched `1920x1440` (`2.76 MB`, `wscale=3.0`) so laser extraction stays full 12 MP
+         * without 4.5x RAM/snapshot bloat or shrunk 21x21 loop-closure patches.
+         */
+        internal fun resolveWideKeyframeLumaSize(width: Int, height: Int): Pair<Int, Int> {
+            if (width <= 0 || height <= 0) return width to height
+            if (width <= KF_WIDE_LUMA_MAX_W && height <= KF_WIDE_LUMA_MAX_H) return width to height
+            if (width * 3 == height * 4) return KF_WIDE_LUMA_MAX_W to KF_WIDE_LUMA_MAX_H
+            val scale = minOf(KF_WIDE_LUMA_MAX_W.toDouble() / width, KF_WIDE_LUMA_MAX_H.toDouble() / height)
+            val w = ((width * scale).toInt() and 1.inv()).coerceIn(640, KF_WIDE_LUMA_MAX_W)
+            val h = ((height * scale).toInt() and 1.inv()).coerceIn(480, KF_WIDE_LUMA_MAX_H)
+            return w to h
+        }
         private const val STEREO_DEPTH_MIN_INTERVAL_NS = 200_000_000L // ~5 Hz (well inside 700 ms mask freshness)
         internal const val ONLINE_PLANE_RING_CAP = 140
         internal const val ONLINE_PLANE_MIN_KFS = 24
@@ -3617,6 +3735,29 @@ object LaserRollingShutter {
 
     private fun applyUnskewWithTwist(r: FrameResult, tw: FrameTwist): Int {
         val data = r.data
+        // High-resolution (> 2048, e.g. 4000x3000) native C++ fast path; <= 2048 stays on
+        // the confirmed Kotlin implementation unchanged.
+        if (tw.frameHeight > 2048 && runCatching { NativeLib.hasSuperVins }.getOrDefault(false)) {
+            var nativeAdj = 0
+            var nativeOk = true
+            r.forEachLayer { kind, stride, count, offset ->
+                if (nativeOk && kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
+                    try {
+                        nativeAdj += NativeLib.nativeUnskewLaserCamInPlace(
+                            data, offset, count,
+                            tw.skewSec,
+                            tw.omX, tw.omY, tw.omZ,
+                            tw.velXMps, tw.velYMps, tw.velZMps,
+                            tw.fy, tw.cy, tw.frameHeight,
+                            tw.k1, tw.k2, tw.p1, tw.p2, tw.k3,
+                        )
+                    } catch (_: UnsatisfiedLinkError) {
+                        nativeOk = false
+                    }
+                }
+            }
+            if (nativeOk) return nativeAdj
+        }
         val tmp = DoubleArray(3)
         var adjusted = 0
 

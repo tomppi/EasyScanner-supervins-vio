@@ -331,6 +331,13 @@ void Estimator::clearState()
     reset_counter_.fetch_add(1, std::memory_order_acq_rel);
 }
 
+bool Estimator::shouldAcceptLaserTimestamp(double t)
+{
+    if (!std::isfinite(t)) return false;
+    std::lock_guard<std::mutex> llk(mLaserBuf);
+    return laser_scans_.empty() || (t - laser_scans_.back()->ts >= 0.014);
+}
+
 void Estimator::inputLaserPoints(double t, const std::vector<Eigen::Vector3d> &ray_depth_m)
 {
     if (!std::isfinite(t) || ray_depth_m.empty()) return;

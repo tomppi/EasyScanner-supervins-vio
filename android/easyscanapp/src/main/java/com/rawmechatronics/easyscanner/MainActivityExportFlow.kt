@@ -776,7 +776,7 @@ internal fun MainActivity.endPhotos(): java.util.concurrent.CountDownLatch? {
     photoDir = null
     camera.setStills(emptyList())
     syncSplatCameraMode()
-    syncMinimapPreview()
+    syncScanPreviewStreaming()
     renderButtons()
     return recFlushed
 }

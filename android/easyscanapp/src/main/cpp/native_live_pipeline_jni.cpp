@@ -3,8 +3,13 @@
 
 #include "vk_compute_hub.h"
 #include "flight_log.h"
+#include "rust_wide_yuv_cache.h"
+#include "high_res_uw_gate_cpu.h"
+#include "high_res_laser_af.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +32,8 @@
 namespace {
 
 // ---------------- FrameResult header & layer constants (mirroring FrameResult.kt) ----------------
+constexpr int H_FRAME_W = 0;
+constexpr int H_FRAME_H = 1;
 constexpr int H_LASER_STATE = 17;
 constexpr int H_LASER_POINTS = 18;
 constexpr int H_FX = 40;
@@ -34,6 +41,10 @@ constexpr int H_FY = 41;
 constexpr int H_CX = 42;
 constexpr int H_CY = 43;
 constexpr int H_LEN = 56;
+
+// High-resolution laser optimization gate: <= 2048 (`1920x1440` and below) keeps the untouched
+// confirmed code path; > 2048 (`4000x3000` / `4080x3060`) uses bit-exact O(N) spatial grids.
+constexpr int HIGH_RES_LASER_OPT_MIN_DIM = 2048;
 
 constexpr int LAYER_LASER_RAW = 9;
 constexpr int LAYER_LASER_IN = 10;
@@ -398,7 +409,9 @@ inline WideYuvDirectView extractWideDirectView(
 // Stage only the active `[minY - pad .. maxY + pad]` Wide YUV horizontal band from Camera2's
 // uncached/WC `gralloc` `DirectByteBuffer` into L1/L2-cached thread-local memory via burst `memcpy`.
 inline WideYuvDirectView stageWideDirectViewBandCached(
-    WideYuvDirectView view, const float *data, int rawOffset, int rawCount) {
+    WideYuvDirectView view, const float *data, int rawOffset, int rawCount,
+    bool *outUsedRustCache = nullptr) {
+  if (outUsedRustCache) *outUsedRustCache = false;
   if (!view.valid || !data || rawOffset < 0 || rawCount <= 0) return view;
   float minY = std::numeric_limits<float>::infinity();
   float maxY = -std::numeric_limits<float>::infinity();
@@ -413,6 +426,34 @@ inline WideYuvDirectView stageWideDirectViewBandCached(
   constexpr int kPad = 24;
   const int yRowLo = std::clamp(static_cast<int>(std::floor(minY)) - kPad, 0, view.h - 1);
   const int yRowHi = std::clamp(static_cast<int>(std::ceil(maxY)) + kPad, yRowLo, view.h - 1);
+
+  // High-resolution (> 2048) zero-copy fast path: borrow Rust GpuLaserPass1's HOST_CACHED Wide
+  // YUV staging buffer directly (since high-res ridge classification also borrows zero-copy).
+  if (std::max(view.w, view.h) > HIGH_RES_LASER_OPT_MIN_DIM) {
+    const int uvInt = rust_wide_yuv_cache::detectUvInterleaved(view.u, view.v, view.uvPixStride);
+    rust_wide_yuv_cache::BorrowedWideYuv rb;
+    if (uvInt != 0 &&
+        rust_wide_yuv_cache::tryBorrow(
+            view.y, view.w, view.h, view.yStride, view.uvStride, uvInt, rb)) {
+      const int needUvLo = std::max(0, (yRowLo >> 1) - 1);
+      const int uvH = std::max(1, view.h >> 1);
+      const int needUvHi = std::min(uvH - 1, (yRowHi >> 1) + 1);
+      if (yRowLo >= rb.yRowBase && yRowHi <= rb.yRowHi &&
+          needUvLo >= rb.uvRowBase && needUvHi <= rb.uvRowHi &&
+          rb.uvValidBytes > 1) {
+        view.y = rb.y;
+        view.u = (uvInt == 1) ? rb.uv : (rb.uv + 1);
+        view.v = (uvInt == 1) ? (rb.uv + 1) : rb.uv;
+        view.yLimit = rb.yValidBytes;
+        view.uLimit = rb.uvValidBytes - 1;
+        view.vLimit = rb.uvValidBytes - 1;
+        view.yRowBase = rb.yRowBase;
+        view.uvRowBase = rb.uvRowBase;
+        if (outUsedRustCache) *outUsedRustCache = true;
+        return view;
+      }
+    }
+  }
 
   // Zero-copy fast path: borrow the HOST_CACHED Wide YUV band already staged on this exact frame
   // by GPU `LaserStripeFilter` (eliminating the second ~3 MB uncached Camera2 gralloc memcpy).
@@ -609,7 +650,9 @@ inline double diodeEstimatorFeedFrame(
     const float *data, int rawOffset, int rawCount,
     const CamModel &wideCam,
     double planeNx, double planeNy, double planeNz, double planeDMm,
-    const uint8_t *validMask) {
+    const uint8_t *validMask,
+    const double *preDxW = nullptr,
+    const double *preDyW = nullptr) {
   if (est.framesObserved >= EST_MAX_ACCUM_FRAMES && std::isfinite(est.lockedOffsetMm)) {
     return est.lockedOffsetMm;
   }
@@ -655,7 +698,12 @@ inline double diodeEstimatorFeedFrame(
     const double vW = static_cast<double>(data[rawOffset + i * 2 + 1]);
     if (!std::isfinite(uW) || !std::isfinite(vW)) continue;
     double dxW = 0.0, dyW = 0.0;
-    undistortPixel(uW, vW, wideCam, dxW, dyW);
+    if (preDxW && preDyW) {
+      dxW = preDxW[i];
+      dyW = preDyW[i];
+    } else {
+      undistortPixel(uW, vW, wideCam, dxW, dyW);
+    }
     const double denom = basis.nx * dxW + basis.ny * dyW + basis.nz;
     if (!std::isfinite(denom) || std::fabs(denom) <= 0.025) continue;
     const double z = basis.dMm / denom;
@@ -785,7 +833,9 @@ inline DiodeRayMaskResult computeDiodeRayKeepMask(
     const WideYuvDirectView &wideYuv,
     const double *uwErrNorm,
     const uint8_t *uwKeep,
-    std::vector<uint8_t> &outKeep) {
+    std::vector<uint8_t> &outKeep,
+    const double *preDxW = nullptr,
+    const double *preDyW = nullptr) {
   outKeep.assign(static_cast<size_t>(rawCount), 1u);
   DiodeRayMaskResult res;
   res.keptCount = rawCount;
@@ -833,7 +883,12 @@ inline DiodeRayMaskResult computeDiodeRayKeepMask(
       continue;
     }
     double dxW = 0.0, dyW = 0.0;
-    undistortPixel(uW, vW, wideCam, dxW, dyW);
+    if (preDxW && preDyW) {
+      dxW = preDxW[i];
+      dyW = preDyW[i];
+    } else {
+      undistortPixel(uW, vW, wideCam, dxW, dyW);
+    }
     const double denom = basis.nx * dxW + basis.ny * dyW + basis.nz;
     if (std::isfinite(denom) && std::fabs(denom) > 0.025) {
       const double z = basis.dMm / denom;
@@ -1146,6 +1201,88 @@ inline int findNearestUnusedKeptPoint(
   return bestIdx;
 }
 
+// Bit-exact 4.0 px cell spatial hash grid used ONLY for high-res (`max(w, h) > 2048`) laser
+// layer compaction (`dist2 = 4.0f` => radius 2.0 px => guaranteed strictly inside 3x3 neighbor
+// cells with >= 2.0 px margin against float32 boundary rounding).
+struct KeptSpatialGrid2Px {
+  int mask = 0;
+  std::vector<int> head;
+  std::vector<int> next;
+
+  static inline uint32_t hashCell(int cx, int cy) {
+    return (static_cast<uint32_t>(cx) * 73856093u) ^ (static_cast<uint32_t>(cy) * 19349663u);
+  }
+
+  void build(const float *kx, const float *ky, int kCount) {
+    int cap = 64;
+    const int need = std::max(64, kCount * 2);
+    while (cap < need) cap <<= 1;
+    mask = cap - 1;
+    head.assign(static_cast<size_t>(cap), -1);
+    next.resize(static_cast<size_t>(kCount));
+    // Insert in reverse order so bucket chains iterate in ascending index order.
+    for (int j = kCount - 1; j >= 0; --j) {
+      const float x = kx[j];
+      const float y = ky[j];
+      if (!std::isfinite(x) || !std::isfinite(y)) {
+        next[static_cast<size_t>(j)] = -1;
+        continue;
+      }
+      const int cx = static_cast<int>(std::floor(x * 0.25f));
+      const int cy = static_cast<int>(std::floor(y * 0.25f));
+      const int slot = static_cast<int>(hashCell(cx, cy) & static_cast<uint32_t>(mask));
+      next[static_cast<size_t>(j)] = head[static_cast<size_t>(slot)];
+      head[static_cast<size_t>(slot)] = j;
+    }
+  }
+
+  inline bool isNear(const float *kx, const float *ky, float x, float y, float dist2) const {
+    if (!std::isfinite(x) || !std::isfinite(y)) return false;
+    const int cx = static_cast<int>(std::floor(x * 0.25f));
+    const int cy = static_cast<int>(std::floor(y * 0.25f));
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        int j = head[static_cast<size_t>(hashCell(cx + dx, cy + dy) & static_cast<uint32_t>(mask))];
+        while (j >= 0) {
+          const float ddx = x - kx[j];
+          const float ddy = y - ky[j];
+          if (ddx * ddx + ddy * ddy <= dist2) return true;
+          j = next[static_cast<size_t>(j)];
+        }
+      }
+    }
+    return false;
+  }
+
+  inline int findNearestUnused(
+      const float *kx, const float *ky, const uint8_t *used,
+      float x, float y, float dist2) const {
+    if (!std::isfinite(x) || !std::isfinite(y)) return -1;
+    const int cx = static_cast<int>(std::floor(x * 0.25f));
+    const int cy = static_cast<int>(std::floor(y * 0.25f));
+    int bestIdx = -1;
+    float bestD2 = dist2;
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        int j = head[static_cast<size_t>(hashCell(cx + dx, cy + dy) & static_cast<uint32_t>(mask))];
+        while (j >= 0) {
+          if (!used[j]) {
+            const float ddx = x - kx[j];
+            const float ddy = y - ky[j];
+            const float d2 = ddx * ddx + ddy * ddy;
+            if (d2 < bestD2 || (d2 == bestD2 && (bestIdx < 0 || j < bestIdx))) {
+              bestD2 = d2;
+              bestIdx = j;
+            }
+          }
+          j = next[static_cast<size_t>(j)];
+        }
+      }
+    }
+    return bestIdx;
+  }
+};
+
 // Exact in-place FrameResult.data layer compactor matching LaserStripeFilter.compactLaserLayers.
 inline int compactLaserLayersInBuffer(
     std::vector<float> &data,
@@ -1156,6 +1293,7 @@ inline int compactLaserLayersInBuffer(
     int keptRawCount,
     const double *dist5) {
   thread_local std::vector<float> keptX, keptY, inBuf, outBuf;
+  thread_local KeptSpatialGrid2Px keptGrid;
   keptX.resize(static_cast<size_t>(keptRawCount));
   keptY.resize(static_cast<size_t>(keptRawCount));
   int kw = 0;
@@ -1167,6 +1305,13 @@ inline int compactLaserLayersInBuffer(
     }
   }
   keptRawCount = kw;
+
+  const int frameW = (curLength >= H_LEN) ? static_cast<int>(data[H_FRAME_W]) : 0;
+  const int frameH = (curLength >= H_LEN) ? static_cast<int>(data[H_FRAME_H]) : 0;
+  const bool useHighResGrid = (std::max(frameW, frameH) > HIGH_RES_LASER_OPT_MIN_DIM) && (keptRawCount > 0);
+  if (useHighResGrid) {
+    keptGrid.build(keptX.data(), keptY.data(), keptRawCount);
+  }
 
   const float fx = (curLength >= H_LEN) ? data[H_FX] : 0.0f;
   const float fy = (curLength >= H_LEN) ? data[H_FY] : 0.0f;
@@ -1197,7 +1342,10 @@ inline int compactLaserLayersInBuffer(
         for (int i = 0; i < count; ++i) {
           const float px = data[srcBase + i * 2];
           const float py = data[srcBase + i * 2 + 1];
-          if (isNearKeptPoint(keptX.data(), keptY.data(), keptRawCount, px, py, 4.0f)) {
+          const bool near = useHighResGrid
+              ? keptGrid.isNear(keptX.data(), keptY.data(), px, py, 4.0f)
+              : isNearKeptPoint(keptX.data(), keptY.data(), keptRawCount, px, py, 4.0f);
+          if (near) {
             inBuf.push_back(px);
             inBuf.push_back(py);
             inCount++;
@@ -1209,7 +1357,10 @@ inline int compactLaserLayersInBuffer(
         for (int i = 0; i < count; ++i) {
           const float px = data[srcBase + i * 2];
           const float py = data[srcBase + i * 2 + 1];
-          if (isNearKeptPoint(keptX.data(), keptY.data(), keptRawCount, px, py, 4.0f)) {
+          const bool near = useHighResGrid
+              ? keptGrid.isNear(keptX.data(), keptY.data(), px, py, 4.0f)
+              : isNearKeptPoint(keptX.data(), keptY.data(), keptRawCount, px, py, 4.0f);
+          if (near) {
             outBuf.push_back(px);
             outBuf.push_back(py);
             outCount++;
@@ -1274,8 +1425,10 @@ inline int compactLaserLayersInBuffer(
           const float py = static_cast<float>(static_cast<double>(fy) * yd + static_cast<double>(cy));
           // Strict 1-to-1 nearest unused kept raw match within 2.0 px (dist2 <= 4.0)
           // so rejected nearby speckles/twins never leak into LASER_CAM (cam <= raw).
-          const int hit = findNearestUnusedKeptPoint(
-              keptX.data(), keptY.data(), usedRaw.data(), keptRawCount, px, py, 4.0f, hintCam);
+          const int hit = useHighResGrid
+              ? keptGrid.findNearestUnused(keptX.data(), keptY.data(), usedRaw.data(), px, py, 4.0f)
+              : findNearestUnusedKeptPoint(
+                    keptX.data(), keptY.data(), usedRaw.data(), keptRawCount, px, py, 4.0f, hintCam);
           if (hit >= 0) {
             usedRaw[static_cast<size_t>(hit)] = 1u;
             hintCam = hit;
@@ -2356,13 +2509,19 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   // Precompute per-ray projection, epipolar tangent (tx, ty), & exact UW horizontal row band
   // [minUwRow..maxUwRow] in ONE pass so we never repeat rolling-shutter SE(3) transforms or
   // undistort/project twice.
-  thread_local std::vector<double> rayZM, rayUMid, rayVMid, rayTx, rayTy;
+  const auto tUwStart = std::chrono::steady_clock::now();
+  const bool hiResOpt = (std::max(wideCam.w, wideCam.h) > HIGH_RES_LASER_OPT_MIN_DIM);
+  thread_local std::vector<double> rayZM, rayUMid, rayVMid, rayTx, rayTy, rayDxW, rayDyW;
   thread_local std::vector<uint8_t> rayState; // 0 = inFov invalid ray, 1 = outOfFov, 2 = inFov valid
   rayZM.resize(static_cast<size_t>(rawCount));
   rayUMid.resize(static_cast<size_t>(rawCount));
   rayVMid.resize(static_cast<size_t>(rawCount));
   rayTx.resize(static_cast<size_t>(rawCount));
   rayTy.resize(static_cast<size_t>(rawCount));
+  if (hiResOpt) {
+    rayDxW.resize(static_cast<size_t>(rawCount));
+    rayDyW.resize(static_cast<size_t>(rawCount));
+  }
   rayState.assign(static_cast<size_t>(rawCount), 0u);
 
   const int rowPad = searchHalf + sh2 + 12;
@@ -2371,83 +2530,189 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   int inFovCount = 0;
   int outOfFovCount = 0;
   int invalidDepthCount = 0;
-  double tRowScratch[16];
 
-  for (int i = 0; i < rawCount; ++i) {
-    const double uW = static_cast<double>(data[rawOffset + i * 2]);
-    const double vW = static_cast<double>(data[rawOffset + i * 2 + 1]);
-    if (!std::isfinite(uW) || !std::isfinite(vW)) {
-      invalidDepthCount++;
-      continue;
+  if (hiResOpt && rawCount >= 256) {
+    const float *dataPtr = data.data();
+    double *dxWPtr = rayDxW.data();
+    double *dyWPtr = rayDyW.data();
+    double *zMPtr = rayZM.data();
+    double *uMidPtr = rayUMid.data();
+    double *vMidPtr = rayVMid.data();
+    double *txPtr = rayTx.data();
+    double *tyPtr = rayTy.data();
+    uint8_t *statePtr = rayState.data();
+    const double uwWD = static_cast<double>(uwW);
+    const double uwHD = static_cast<double>(uwH);
+    const double wideHD = static_cast<double>(wideCam.h);
+    high_res_laser_pool::parallelFor(
+        static_cast<size_t>(rawCount), 192u,
+        [&](size_t begin, size_t end) {
+          double tRowLocal[16];
+          for (size_t idx = begin; idx < end; ++idx) {
+            const int i = static_cast<int>(idx);
+            const double uW = static_cast<double>(dataPtr[rawOffset + i * 2]);
+            const double vW = static_cast<double>(dataPtr[rawOffset + i * 2 + 1]);
+            if (!std::isfinite(uW) || !std::isfinite(vW)) {
+              dxWPtr[i] = 0.0;
+              dyWPtr[i] = 0.0;
+              statePtr[i] = 0u;
+              continue;
+            }
+            double dxW = 0.0, dyW = 0.0;
+            undistortPixel(uW, vW, wideCam, dxW, dyW);
+            dxWPtr[i] = dxW;
+            dyWPtr[i] = dyW;
+            const double denom = planeNx * dxW + planeNy * dyW + planeNz;
+            if (!std::isfinite(denom) || std::fabs(denom) <= 0.025) {
+              statePtr[i] = 0u;
+              continue;
+            }
+            const double zMm = planeDMm / denom;
+            if (!std::isfinite(zMm) || zMm < 50.0 || zMm > UW_GATE_MAX_VALID_DEPTH_MM) {
+              statePtr[i] = 0u;
+              continue;
+            }
+            const double zM = zMm * 0.001;
+            double uMid = 0.0, vMid = 0.0;
+            if (!projectWideRayPointToUw(dxW, dyW, zM, tUwWEff, uwCam, uMid, vMid)) {
+              statePtr[i] = 1u;
+              continue;
+            }
+            const double *tUse = tUwWEff;
+            if (hasDiffRs) {
+              const double vUw0 = std::clamp(vMid, 0.0, uwHD - 1.0);
+              const double dtRow = (vUw0 / uwHD - 0.5) * uwSkewSec -
+                                   (vW / wideHD - 0.5) * wideSkewSec;
+              if (std::fabs(dtRow) > 1e-5) {
+                compensateSyncTransformSe3(tUwWEff, dtRow, omegaW, velW, true, tRowLocal);
+                tUse = tRowLocal;
+                if (!projectWideRayPointToUw(dxW, dyW, zM, tRowLocal, uwCam, uMid, vMid)) {
+                  statePtr[i] = 1u;
+                  continue;
+                }
+              }
+            }
+            if (uMid < fovMargin || uMid >= uwWD - 1.0 - fovMargin ||
+                vMid < fovMargin || vMid >= uwHD - 1.0 - fovMargin) {
+              statePtr[i] = 1u;
+              continue;
+            }
+            const double zNear = std::max(0.05, zM - 0.020);
+            const double zFar = zM + 0.020;
+            double nearU = 0.0, nearV = 0.0, farU = 0.0, farV = 0.0;
+            double tx = 1.0, ty = 0.0;
+            if (projectWideRayPointToUw(dxW, dyW, zNear, tUse, uwCam, nearU, nearV) &&
+                projectWideRayPointToUw(dxW, dyW, zFar, tUse, uwCam, farU, farV)) {
+              const double du = farU - nearU;
+              const double dv = farV - nearV;
+              const double segLen = std::sqrt(du * du + dv * dv);
+              if (std::isfinite(segLen) && segLen > 1e-4) {
+                tx = du / segLen;
+                ty = dv / segLen;
+              }
+            }
+            statePtr[i] = 2u;
+            zMPtr[i] = zM;
+            uMidPtr[i] = uMid;
+            vMidPtr[i] = vMid;
+            txPtr[i] = tx;
+            tyPtr[i] = ty;
+          }
+        });
+    for (int i = 0; i < rawCount; ++i) {
+      const uint8_t st = rayState[i];
+      if (st == 0u) {
+        invalidDepthCount++;
+      } else if (st == 1u) {
+        outOfFovCount++;
+      } else {
+        inFovCount++;
+        const int rLo = std::max(0, static_cast<int>(std::floor(rayVMid[i])) - rowPad);
+        const int rHi = std::min(static_cast<int>(uwH) - 1, static_cast<int>(std::ceil(rayVMid[i])) + rowPad);
+        if (rLo < minUwRow) minUwRow = rLo;
+        if (rHi > maxUwRow) maxUwRow = rHi;
+      }
     }
-    double dxW = 0.0, dyW = 0.0;
-    undistortPixel(uW, vW, wideCam, dxW, dyW);
-    const double denom = planeNx * dxW + planeNy * dyW + planeNz;
-    if (!std::isfinite(denom) || std::fabs(denom) <= 0.025) {
-      invalidDepthCount++;
-      continue;
-    }
-    const double zMm = planeDMm / denom;
-    if (!std::isfinite(zMm) || zMm < 50.0 || zMm > UW_GATE_MAX_VALID_DEPTH_MM) {
-      invalidDepthCount++;
-      continue;
-    }
-    const double zM = zMm * 0.001;
-    double uMid = 0.0, vMid = 0.0;
-    if (!projectWideRayPointToUw(dxW, dyW, zM, tUwWEff, uwCam, uMid, vMid)) {
-      rayState[i] = 1u;
-      outOfFovCount++;
-      continue;
-    }
-    const double *tUse = tUwWEff;
-    if (hasDiffRs) {
-      const double vUw0 = std::clamp(vMid, 0.0, static_cast<double>(uwH - 1));
-      const double dtRow = (vUw0 / static_cast<double>(uwH) - 0.5) * uwSkewSec -
-                           (vW / static_cast<double>(wideCam.h) - 0.5) * wideSkewSec;
-      if (std::fabs(dtRow) > 1e-5) {
-        compensateSyncTransformSe3(tUwWEff, dtRow, omegaW, velW, true, tRowScratch);
-        tUse = tRowScratch;
-        if (!projectWideRayPointToUw(dxW, dyW, zM, tRowScratch, uwCam, uMid, vMid)) {
-          rayState[i] = 1u;
-          outOfFovCount++;
-          continue;
+  } else {
+    double tRowScratch[16];
+    for (int i = 0; i < rawCount; ++i) {
+      const double uW = static_cast<double>(data[rawOffset + i * 2]);
+      const double vW = static_cast<double>(data[rawOffset + i * 2 + 1]);
+      if (!std::isfinite(uW) || !std::isfinite(vW)) {
+        if (hiResOpt) { rayDxW[i] = 0.0; rayDyW[i] = 0.0; }
+        invalidDepthCount++;
+        continue;
+      }
+      double dxW = 0.0, dyW = 0.0;
+      undistortPixel(uW, vW, wideCam, dxW, dyW);
+      if (hiResOpt) { rayDxW[i] = dxW; rayDyW[i] = dyW; }
+      const double denom = planeNx * dxW + planeNy * dyW + planeNz;
+      if (!std::isfinite(denom) || std::fabs(denom) <= 0.025) {
+        invalidDepthCount++;
+        continue;
+      }
+      const double zMm = planeDMm / denom;
+      if (!std::isfinite(zMm) || zMm < 50.0 || zMm > UW_GATE_MAX_VALID_DEPTH_MM) {
+        invalidDepthCount++;
+        continue;
+      }
+      const double zM = zMm * 0.001;
+      double uMid = 0.0, vMid = 0.0;
+      if (!projectWideRayPointToUw(dxW, dyW, zM, tUwWEff, uwCam, uMid, vMid)) {
+        rayState[i] = 1u;
+        outOfFovCount++;
+        continue;
+      }
+      const double *tUse = tUwWEff;
+      if (hasDiffRs) {
+        const double vUw0 = std::clamp(vMid, 0.0, static_cast<double>(uwH - 1));
+        const double dtRow = (vUw0 / static_cast<double>(uwH) - 0.5) * uwSkewSec -
+                             (vW / static_cast<double>(wideCam.h) - 0.5) * wideSkewSec;
+        if (std::fabs(dtRow) > 1e-5) {
+          compensateSyncTransformSe3(tUwWEff, dtRow, omegaW, velW, true, tRowScratch);
+          tUse = tRowScratch;
+          if (!projectWideRayPointToUw(dxW, dyW, zM, tRowScratch, uwCam, uMid, vMid)) {
+            rayState[i] = 1u;
+            outOfFovCount++;
+            continue;
+          }
         }
       }
-    }
-    if (uMid < fovMargin || uMid >= static_cast<double>(uwW) - 1.0 - fovMargin ||
-        vMid < fovMargin || vMid >= static_cast<double>(uwH) - 1.0 - fovMargin) {
-      rayState[i] = 1u;
-      outOfFovCount++;
-      continue;
-    }
-
-    const double zNear = std::max(0.05, zM - 0.020);
-    const double zFar = zM + 0.020;
-    double nearU = 0.0, nearV = 0.0, farU = 0.0, farV = 0.0;
-    double tx = 1.0, ty = 0.0;
-    if (projectWideRayPointToUw(dxW, dyW, zNear, tUse, uwCam, nearU, nearV) &&
-        projectWideRayPointToUw(dxW, dyW, zFar, tUse, uwCam, farU, farV)) {
-      const double du = farU - nearU;
-      const double dv = farV - nearV;
-      const double segLen = std::sqrt(du * du + dv * dv);
-      if (std::isfinite(segLen) && segLen > 1e-4) {
-        tx = du / segLen;
-        ty = dv / segLen;
+      if (uMid < fovMargin || uMid >= static_cast<double>(uwW) - 1.0 - fovMargin ||
+          vMid < fovMargin || vMid >= static_cast<double>(uwH) - 1.0 - fovMargin) {
+        rayState[i] = 1u;
+        outOfFovCount++;
+        continue;
       }
+
+      const double zNear = std::max(0.05, zM - 0.020);
+      const double zFar = zM + 0.020;
+      double nearU = 0.0, nearV = 0.0, farU = 0.0, farV = 0.0;
+      double tx = 1.0, ty = 0.0;
+      if (projectWideRayPointToUw(dxW, dyW, zNear, tUse, uwCam, nearU, nearV) &&
+          projectWideRayPointToUw(dxW, dyW, zFar, tUse, uwCam, farU, farV)) {
+        const double du = farU - nearU;
+        const double dv = farV - nearV;
+        const double segLen = std::sqrt(du * du + dv * dv);
+        if (std::isfinite(segLen) && segLen > 1e-4) {
+          tx = du / segLen;
+          ty = dv / segLen;
+        }
+      }
+
+      rayState[i] = 2u;
+      rayZM[i] = zM;
+      rayUMid[i] = uMid;
+      rayVMid[i] = vMid;
+      rayTx[i] = tx;
+      rayTy[i] = ty;
+      inFovCount++;
+
+      const int rLo = std::max(0, static_cast<int>(std::floor(vMid)) - rowPad);
+      const int rHi = std::min(static_cast<int>(uwH) - 1, static_cast<int>(std::ceil(vMid)) + rowPad);
+      if (rLo < minUwRow) minUwRow = rLo;
+      if (rHi > maxUwRow) maxUwRow = rHi;
     }
-
-    rayState[i] = 2u;
-    rayZM[i] = zM;
-    rayUMid[i] = uMid;
-    rayVMid[i] = vMid;
-    rayTx[i] = tx;
-    rayTy[i] = ty;
-    inFovCount++;
-
-    const int rLo = std::max(0, static_cast<int>(std::floor(vMid)) - rowPad);
-    const int rHi = std::min(static_cast<int>(uwH) - 1, static_cast<int>(std::ceil(vMid)) + rowPad);
-    if (rLo < minUwRow) minUwRow = rLo;
-    if (rHi > maxUwRow) maxUwRow = rHi;
   }
 
   thread_local TemporalUwBiasEma biasEma;
@@ -2548,6 +2813,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     gpuJobs[i] = job;
   }
 
+  const auto tUwPrepEnd = std::chrono::steady_clock::now();
   bool usedGpuPhase1 = false;
   int raysWithAnyPeak = 0;
   if (yEnd > yOff && uEnd > uOff && vEnd > vOff) {
@@ -2573,15 +2839,36 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     gCfg.earlyExitCap = static_cast<float>(earlyExitCap);
     gCfg.uwScale = static_cast<float>(uwScale);
 
-    auto fillUw = [&](uint8_t* dstY, uint8_t* dstU, uint8_t* dstV) -> bool {
-      env->GetByteArrayRegion(uwYJ, yOff, yEnd - yOff, reinterpret_cast<jbyte *>(dstY));
-      env->GetByteArrayRegion(uwUJ, uOff, uEnd - uOff, reinterpret_cast<jbyte *>(dstU));
-      env->GetByteArrayRegion(uwVJ, vOff, vEnd - vOff, reinterpret_cast<jbyte *>(dstV));
-      return !env->ExceptionCheck();
-    };
-    usedGpuPhase1 = supervins::VkComputeHub::instance().runUwPlaneGatePhase1(
-        gCfg, fillUw, gpuJobs, gpuRes);
-    if (env->ExceptionCheck()) return JNI_FALSE;
+    if (std::max(wideCam.w, wideCam.h) > HIGH_RES_LASER_OPT_MIN_DIM) {
+      // High-res (> 2048): run uwGate Phase 1 directly on 3T BIG CPU (`runPhase1CpuBitExact`
+      // with active-strip UW LUT) instead of `VkComputeHub` — keeping Adreno 740 dedicated to
+      // 50 Hz VIO PyrLK + Rust 12 MP GpuLaserFull + VRAM-fused ridge with ZERO 3rd Vulkan fence
+      // stall and ZERO GPU queue contention while maintaining 100% 0-ULP bit-exactness.
+      thread_local std::vector<uint8_t> tlUwY, tlUwU, tlUwV;
+      const size_t yNeed = static_cast<size_t>(yEnd - yOff);
+      const size_t uNeed = static_cast<size_t>(uEnd - uOff);
+      const size_t vNeed = static_cast<size_t>(vEnd - vOff);
+      if (tlUwY.size() < yNeed) tlUwY.resize(yNeed);
+      if (tlUwU.size() < uNeed) tlUwU.resize(uNeed);
+      if (tlUwV.size() < vNeed) tlUwV.resize(vNeed);
+      env->GetByteArrayRegion(uwYJ, yOff, yEnd - yOff, reinterpret_cast<jbyte *>(tlUwY.data()));
+      env->GetByteArrayRegion(uwUJ, uOff, uEnd - uOff, reinterpret_cast<jbyte *>(tlUwU.data()));
+      env->GetByteArrayRegion(uwVJ, vOff, vEnd - vOff, reinterpret_cast<jbyte *>(tlUwV.data()));
+      if (env->ExceptionCheck()) return JNI_FALSE;
+      high_res_uw_gate::runPhase1CpuBitExact(
+          gCfg, tlUwY.data(), tlUwU.data(), tlUwV.data(), gpuJobs, gpuRes);
+      usedGpuPhase1 = true;
+    } else {
+      auto fillUw = [&](uint8_t* dstY, uint8_t* dstU, uint8_t* dstV) -> bool {
+        env->GetByteArrayRegion(uwYJ, yOff, yEnd - yOff, reinterpret_cast<jbyte *>(dstY));
+        env->GetByteArrayRegion(uwUJ, uOff, uEnd - uOff, reinterpret_cast<jbyte *>(dstU));
+        env->GetByteArrayRegion(uwVJ, vOff, vEnd - vOff, reinterpret_cast<jbyte *>(dstV));
+        return !env->ExceptionCheck();
+      };
+      usedGpuPhase1 = supervins::VkComputeHub::instance().runUwPlaneGatePhase1(
+          gCfg, fillUw, gpuJobs, gpuRes);
+      if (env->ExceptionCheck()) return JNI_FALSE;
+    }
     if (usedGpuPhase1 && static_cast<int>(gpuRes.size()) == rawCount) {
       for (int i = 0; i < rawCount; ++i) {
         const auto& r = gpuRes[i];
@@ -2623,6 +2910,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   }
   supervins::flightLogRecovered("native_uw_gate", "UW_GATE", "GpuUwGate active (raw=%d inFov=%d)", rawCount, inFovCount);
 
+  const auto tUwGpuEnd = std::chrono::steady_clock::now();
   // ---------------- Phase 2: Bias Estimation (Stage-1A Anti-Hijack + V9 Temporal EMA) ----------------
   const double biasCap = 5.5 * uwScale;
   const double calibTightCap = 2.2 * uwScale;
@@ -3040,12 +3328,14 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
               static_cast<double>(data[rawOffset + startAnchor * 2 + 1] - data[rawOffset + endAnchor * 2 + 1]));
           const double dzAnchor = std::fabs(rayZM[startAnchor] - rayZM[endAnchor]);
           const double runSpan = std::hypot(ex - sx, ey - sy);
-          if (anchorSep < runSpan * 0.55 || dzAnchor < 0.012) {
+          const double minDzAnchorM = hiResOpt ? 0.004 : 0.012;
+          if (anchorSep < runSpan * 0.55 || dzAnchor < minDzAnchorM) {
             keepBridge = false;
           }
           if (keepBridge) {
-            const double zMin = std::min(rayZM[startAnchor], rayZM[endAnchor]) - 0.015;
-            const double zMax = std::max(rayZM[startAnchor], rayZM[endAnchor]) + 0.015;
+            const double bridgeZPadM = hiResOpt ? 0.008 : 0.015;
+            const double zMin = std::min(rayZM[startAnchor], rayZM[endAnchor]) - bridgeZPadM;
+            const double zMax = std::max(rayZM[startAnchor], rayZM[endAnchor]) + bridgeZPadM;
             int outRange = 0;
             for (int k = r0; k < r1; ++k) {
               if (rayZM[k] < zMin || rayZM[k] > zMax) outRange++;
@@ -3198,8 +3488,13 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   }
 
   // Segment-aware continuity, off-plane bridge blocking, and isolated 1-4 pt speckle guard.
-  const int maxBridgePts = clampInt(kotlinRoundToInt(12.0 * wideScale), 8, 24);
-  const int maxEndBlurPts = clampInt(kotlinRoundToInt(4.0 * wideScale), 3, 6);
+  const double wideScaleHi = static_cast<double>(std::max(wideCam.w, wideCam.h)) / 960.0;
+  const int maxBridgePts = hiResOpt
+      ? clampInt(kotlinRoundToInt(10.0 * wideScaleHi), 24, 42)
+      : clampInt(kotlinRoundToInt(12.0 * wideScale), 8, 24);
+  const int maxEndBlurPts = hiResOpt
+      ? clampInt(kotlinRoundToInt(2.5 * wideScaleHi), 6, 10)
+      : clampInt(kotlinRoundToInt(4.0 * wideScale), 3, 6);
   uwKeep.assign(static_cast<size_t>(rawCount), 0u);
 
   thread_local std::vector<uint8_t> strongSeg;
@@ -3423,6 +3718,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
                              confirmedCount, inFovCount, outOfFovCount, 0, false, sBias);
   }
 
+  const auto tUwP2End = std::chrono::steady_clock::now();
   // Feed passive Auto-Ly DiodeOffsetEstimator using ONLY UW-confirmed points.
   const bool hasEstimator = (estBins42J != nullptr && estState6J != nullptr &&
                              env->GetArrayLength(estBins42J) >= 42 &&
@@ -3438,7 +3734,9 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     est.load(estBinsRaw, estStateRaw);
     diodeEstimatorFeedFrame(
         est, data.data(), rawOffset, rawCount, wideCam,
-        planeNx, planeNy, planeNz, planeDMm, uwKeep.data());
+        planeNx, planeNy, planeNz, planeDMm, uwKeep.data(),
+        hiResOpt ? rayDxW.data() : nullptr,
+        hiResOpt ? rayDyW.data() : nullptr);
   }
 
   // Optional fused DiodeRayV3 pass (catches degenerate perpendicular mirrors with zero UW disparity).
@@ -3451,6 +3749,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   int finalKeptCount = uwKeptCount;
   int diodeDropped = 0;
   bool diodeMismatch = false;
+  bool diodeUsedRustCache = false;
 
   if (std::isfinite(effDiodeOffset)) {
     const WideYuvDirectView wideYuv = stageWideDirectViewBandCached(
@@ -3458,12 +3757,14 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
             env, wideYBufJ, wideUBufJ, wideVBufJ,
             wideYLimit, wideUvLimit, wideCam.w, wideCam.h,
             wideYStride, wideUvStride, wideUvPixStride),
-        data.data(), rawOffset, rawCount);
+        data.data(), rawOffset, rawCount, &diodeUsedRustCache);
     const DiodeRayMaskResult dr = computeDiodeRayKeepMask(
         data.data(), rawOffset, rawCount, wideCam,
         planeNx, planeNy, planeNz, planeDMm,
         effDiodeOffset, mode, wideYuv,
-        uwErrNorm.data(), uwKeep.data(), drKeep);
+        uwErrNorm.data(), uwKeep.data(), drKeep,
+        hiResOpt ? rayDxW.data() : nullptr,
+        hiResOpt ? rayDyW.data() : nullptr);
     if (dr.uwMismatch) {
       diodeMismatch = true;
       if (hasEstimator) est.reportUwMismatch();
@@ -3483,6 +3784,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       }
     }
   }
+  const auto tUwDiodeEnd = std::chrono::steady_clock::now();
 
   if (hasEstimator) {
     est.store(estBinsRaw, estStateRaw);
@@ -3491,9 +3793,46 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     if (env->ExceptionCheck()) return JNI_FALSE;
   }
 
-  return writeAppliedPrune(rawOffset, rawCount, finalKeepPtr, finalKeptCount,
-                           confirmedCount, inFovCount, outOfFovCount,
-                           diodeDropped, diodeMismatch, sBias);
+  const jboolean pruneOk = writeAppliedPrune(
+      rawOffset, rawCount, finalKeepPtr, finalKeptCount,
+      confirmedCount, inFovCount, outOfFovCount,
+      diodeDropped, diodeMismatch, sBias);
+  if (hiResOpt) {
+    const auto tUwDone = std::chrono::steady_clock::now();
+    static std::atomic<uint32_t> sUwProfN{0};
+    static double sPrep = 0.0, sGpu = 0.0, sP2 = 0.0, sDiode = 0.0, sPrune = 0.0;
+    static uint32_t sCacheHits = 0;
+    const uint32_t n = sUwProfN.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    sPrep += std::chrono::duration<double, std::milli>(tUwPrepEnd - tUwStart).count();
+    sGpu += std::chrono::duration<double, std::milli>(tUwGpuEnd - tUwPrepEnd).count();
+    sP2 += std::chrono::duration<double, std::milli>(tUwP2End - tUwGpuEnd).count();
+    sDiode += std::chrono::duration<double, std::milli>(tUwDiodeEnd - tUwP2End).count();
+    sPrune += std::chrono::duration<double, std::milli>(tUwDone - tUwDiodeEnd).count();
+    if (diodeUsedRustCache) sCacheHits++;
+    if (n == 1u || (n % 120u) == 0u) {
+      const double d = (n == 1u) ? 1.0 : 120.0;
+      const double prepAvg = sPrep / d;
+      const double p1Avg = sGpu / d;
+      const double p2Avg = sP2 / d;
+      const double diodeAvg = sDiode / d;
+      const double pruneAvg = sPrune / d;
+      const double totAvg = (sPrep + sGpu + sP2 + sDiode + sPrune) / d;
+      const double cachePct = (static_cast<double>(sCacheHits) * 100.0) / d;
+      __android_log_print(
+          ANDROID_LOG_INFO, "NativeLivePipe",
+          "HiResUwGateProf frames=%u pts=%d->%d prep=%.2f p1Cpu=%.2f p2=%.2f diode=%.2f prune=%.2f tot=%.2fms rustCache=%.0f%%",
+          n, rawCount, finalKeptCount,
+          prepAvg, p1Avg, p2Avg, diodeAvg, pruneAvg, totAvg, cachePct);
+      supervins::flightLogRateLimited(
+          "hires_uw_prof", supervins::FlightLevel::INFO, "HIRES_PROF", 8000,
+          "HiResUwGateProf frames=%u pts=%d->%d prep=%.2f p1Cpu=%.2f p2=%.2f diode=%.2f prune=%.2f tot=%.2fms rustCache=%.0f%%",
+          n, rawCount, finalKeptCount,
+          prepAvg, p1Avg, p2Avg, diodeAvg, pruneAvg, totAvg, cachePct);
+      sPrep = sGpu = sP2 = sDiode = sPrune = 0.0;
+      sCacheHits = 0;
+    }
+  }
+  return pruneOk;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -3829,6 +4168,9 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeProjectLaserWorldAndFeedDri
   const int maxOutPts = static_cast<int>(outCapFloats / 3);
   if (maxOutPts <= 0) return 0;
 
+  // Stride evenly along the full stripe when the caller requested a bounded preview count
+  // (e.g. 320 pts for coarse 3.5 mm AR voxelization) instead of truncating the tail of the line.
+  const int stride = (effCamCnt > maxOutPts) ? ((effCamCnt + maxOutPts - 1) / maxOutPts) : 1;
   worldPts.resize(static_cast<size_t>(std::min(effCamCnt, maxOutPts)) * 3u);
   const double r0 = r9[0], r1 = r9[1], r2 = r9[2];
   const double r3 = r9[3], r4 = r9[4], r5 = r9[5];
@@ -3836,7 +4178,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeProjectLaserWorldAndFeedDri
   const double tx = t3[0], ty = t3[1], tz = t3[2];
 
   int wPts = 0;
-  for (int i = 0; i < effCamCnt && wPts < maxOutPts; ++i) {
+  for (int i = 0; i < effCamCnt && wPts < maxOutPts; i += stride) {
     const double lx = static_cast<double>(buf[effCamOff + i * 3]) * 0.001;
     const double ly = static_cast<double>(buf[effCamOff + i * 3 + 1]) * 0.001;
     const double lz = static_cast<double>(buf[effCamOff + i * 3 + 2]) * 0.001;
@@ -4261,4 +4603,579 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeProjectVioMemoryBuckets(
   jint counts[5] = {bgN, objN, actN, relN, roiTot};
   env->SetIntArrayRegion(outCounts5J, 0, 5, counts);
   return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+}
+
+// ============================================================================
+// High-resolution (> 2048) bit-exact native helpers for `es-proc` Kotlin hot loops:
+//  1) `nativeUnskewLaserCamInPlace`: exact IEEE-754 double port of `LaserRollingShutter.FrameTwist`
+//  2) `nativeProjectLaserCamToUwPixels`: exact IEEE-754 double port of `projectLaserCamToUwPixels`
+// ============================================================================
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeUnskewLaserCamInPlace(
+    JNIEnv *env, jclass /*clazz*/,
+    jfloatArray frameDataJ, jint offset, jint count,
+    jdouble skewSec,
+    jdouble omX, jdouble omY, jdouble omZ,
+    jdouble velXMps, jdouble velYMps, jdouble velZMps,
+    jdouble fy, jdouble cy, jint frameHeight,
+    jdouble k1, jdouble k2, jdouble p1, jdouble p2, jdouble k3) {
+  if (!frameDataJ || offset < 0 || count <= 0 || frameHeight < 16) return 0;
+  const jsize arrLen = env->GetArrayLength(frameDataJ);
+  const jlong endIdx = static_cast<jlong>(offset) + static_cast<jlong>(count) * 3LL;
+  if (endIdx > arrLen) return 0;
+
+  thread_local std::vector<float> buf;
+  const size_t nFloats = static_cast<size_t>(count) * 3u;
+  buf.resize(nFloats);
+  env->GetFloatArrayRegion(frameDataJ, offset, static_cast<jsize>(nFloats), buf.data());
+  if (env->ExceptionCheck()) return 0;
+
+  const bool hasDist = (k1 != 0.0 || k2 != 0.0 || p1 != 0.0 || p2 != 0.0 || k3 != 0.0);
+  const double hm1 = static_cast<double>(std::max(1, static_cast<int>(frameHeight) - 1));
+  const double invHm1 = 1.0 / hm1;
+  const double vxMm = velXMps * 1000.0;
+  const double vyMm = velYMps * 1000.0;
+  const double vzMm = velZMps * 1000.0;
+
+  int adjusted = 0;
+  for (int i = 0; i < count; ++i) {
+    const size_t idx = static_cast<size_t>(i) * 3u;
+    const double px = static_cast<double>(buf[idx]);
+    const double py = static_cast<double>(buf[idx + 1u]);
+    const double pz = static_cast<double>(buf[idx + 2u]);
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) || pz <= 10.0) continue;
+
+    const double xn = px / pz;
+    const double yn = py / pz;
+    double yd = yn;
+    if (hasDist) {
+      const double r2 = std::min(xn * xn + yn * yn, 2.5);
+      const double r4 = r2 * r2;
+      const double rad = std::clamp(1.0 + k1 * r2 + k2 * r4 + k3 * r4 * r2, 0.6, 1.4);
+      yd = yn * rad + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn;
+    }
+    const double vRow = std::clamp(fy * yd + cy, 0.0, hm1);
+    const double dt = skewSec * (vRow * invHm1 - 0.5);
+
+    const double rx = omX * dt;
+    const double ry = omY * dt;
+    const double rz = omZ * dt;
+    const double theta = std::sqrt(rx * rx + ry * ry + rz * rz);
+    double ox, oy, oz;
+    if (theta > 1e-9) {
+      const double kx = rx / theta;
+      const double ky = ry / theta;
+      const double kz = rz / theta;
+      const double s = std::sin(theta);
+      const double c = std::cos(theta);
+      const double c1 = 1.0 - c;
+      const double kdp = kx * px + ky * py + kz * pz;
+      const double cxp = ky * pz - kz * py;
+      const double cyp = kz * px - kx * pz;
+      const double czp = kx * py - ky * px;
+      ox = px * c + cxp * s + kx * kdp * c1;
+      oy = py * c + cyp * s + ky * kdp * c1;
+      oz = pz * c + czp * s + kz * kdp * c1;
+    } else {
+      ox = px + (ry * pz - rz * py);
+      oy = py + (rz * px - rx * pz);
+      oz = pz + (rx * py - ry * px);
+    }
+    ox += vxMm * dt;
+    oy += vyMm * dt;
+    oz += vzMm * dt;
+    buf[idx] = static_cast<float>(ox);
+    buf[idx + 1u] = static_cast<float>(oy);
+    buf[idx + 2u] = static_cast<float>(oz);
+    ++adjusted;
+  }
+
+  if (adjusted > 0) {
+    env->SetFloatArrayRegion(frameDataJ, offset, static_cast<jsize>(nFloats), buf.data());
+    if (env->ExceptionCheck()) return 0;
+  }
+  return static_cast<jint>(adjusted);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeProjectLaserCamToUwPixels(
+    JNIEnv *env, jclass /*clazz*/,
+    jfloatArray camMmJ, jint count,
+    jdoubleArray tUwFromWide16J,
+    jdouble fx, jdouble fy, jdouble cx, jdouble cy,
+    jdouble k1, jdouble k2, jdouble p1, jdouble p2, jdouble k3,
+    jint uwW, jint uwH, jint step,
+    jfloatArray outUwPxJ) {
+  if (!camMmJ || !tUwFromWide16J || !outUwPxJ || count <= 0 || step <= 0 || uwW <= 0 || uwH <= 0) {
+    return 0;
+  }
+  if (env->GetArrayLength(tUwFromWide16J) < 12) return 0;
+  const jsize camLen = env->GetArrayLength(camMmJ);
+  if (static_cast<jlong>(count) * 3LL > camLen) return 0;
+  const int maxOutPts = (count + step - 1) / step;
+  const jsize outCap = env->GetArrayLength(outUwPxJ);
+  if (static_cast<jlong>(maxOutPts) * 2LL > outCap) return 0;
+
+  double t[12];
+  env->GetDoubleArrayRegion(tUwFromWide16J, 0, 12, t);
+  if (env->ExceptionCheck()) return 0;
+
+  thread_local std::vector<float> camBuf;
+  thread_local std::vector<float> outBuf;
+  camBuf.resize(static_cast<size_t>(count) * 3u);
+  outBuf.resize(static_cast<size_t>(maxOutPts) * 2u);
+  env->GetFloatArrayRegion(camMmJ, 0, count * 3, camBuf.data());
+  if (env->ExceptionCheck()) return 0;
+
+  const double tx = t[3] * 1000.0;
+  const double ty = t[7] * 1000.0;
+  const double tz = t[11] * 1000.0;
+  const bool hasDist = (k1 != 0.0 || k2 != 0.0 || p1 != 0.0 || p2 != 0.0 || k3 != 0.0);
+  const double wLim = static_cast<double>(uwW);
+  const double hLim = static_cast<double>(uwH);
+
+  int wOut = 0;
+  for (int i = 0; i < count; i += step) {
+    const size_t base = static_cast<size_t>(i) * 3u;
+    const double x = static_cast<double>(camBuf[base]);
+    const double y = static_cast<double>(camBuf[base + 1u]);
+    const double z = static_cast<double>(camBuf[base + 2u]);
+    const double uz = t[8] * x + t[9] * y + t[10] * z + tz;
+    if (!std::isfinite(uz) || uz <= 20.0) continue;
+
+    const double ux = t[0] * x + t[1] * y + t[2] * z + tx;
+    const double uy = t[4] * x + t[5] * y + t[6] * z + ty;
+    const double xn = ux / uz;
+    const double yn = uy / uz;
+    double xd = xn;
+    double yd = yn;
+    if (hasDist) {
+      const double r2 = xn * xn + yn * yn;
+      if (r2 > 9.0) continue;
+      const double radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+      if (!std::isfinite(radial) || radial <= 0.1) continue;
+      xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn);
+      yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn;
+    }
+    const double u = fx * xd + cx;
+    const double v = fy * yd + cy;
+    if (std::isfinite(u) && std::isfinite(v) && u >= 0.0 && u < wLim && v >= 0.0 && v < hLim) {
+      outBuf[static_cast<size_t>(wOut++)] = static_cast<float>(u);
+      outBuf[static_cast<size_t>(wOut++)] = static_cast<float>(v);
+    }
+  }
+
+  if (wOut > 0) {
+    env->SetFloatArrayRegion(outUwPxJ, 0, wOut, outBuf.data());
+    if (env->ExceptionCheck()) return 0;
+  }
+  return static_cast<jint>(wOut);
+}
+
+// Declared in stereo_laser_jni.cpp (same libsupervins_jni.so).
+extern bool classifyLaserRidgePointsHighRes(
+    const uint8_t* yPtr, const uint8_t* uPtr, const uint8_t* vPtr,
+    int effYLim, int effUvLim, jlong uCap, jlong vCap,
+    int width, int height, int yStride, int uvStride, int uvPixelStride,
+    const float* coords, int count, int mode,
+    std::vector<int8_t>& outCodes);
+
+// High-resolution (> 2048) fused ridge classification + bridging + contiguous-run +
+// spatial-band + O(N) layer compaction in ONE JNI call (0-ULP bit-exact with
+// `LaserStripeFilter.filterInPlace` + `computeKeepMask` + `compactLaserLayers`).
+// Lower resolutions (<= 2048) stay 100% on the untouched Kotlin/Vulkan path.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeFilterLaserRidgeAndCompactHi(
+    JNIEnv *env, jclass,
+    jfloatArray frameDataJ, jint frameLength,
+    jobject yBufJ, jobject uBufJ, jobject vBufJ,
+    jint yLimit, jint uvLimit,
+    jint width, jint height, jint yStride, jint uvStride, jint uvPixelStride,
+    jint mode, jboolean skipSpatialBandJ,
+    jdoubleArray dist5J,
+    jintArray outDiag13J) {
+  if (!frameDataJ || !yBufJ || !uBufJ || !vBufJ || !outDiag13J ||
+      frameLength < H_LEN || width < 16 || height < 16 ||
+      std::max<int>(width, height) <= HIGH_RES_LASER_OPT_MIN_DIM ||
+      env->GetArrayLength(outDiag13J) < 13) {
+    return JNI_FALSE;
+  }
+  const jsize dataCap = env->GetArrayLength(frameDataJ);
+  if (frameLength > dataCap) return JNI_FALSE;
+
+  const auto *yPtr = static_cast<const uint8_t *>(env->GetDirectBufferAddress(yBufJ));
+  const auto *uPtr = static_cast<const uint8_t *>(env->GetDirectBufferAddress(uBufJ));
+  const auto *vPtr = static_cast<const uint8_t *>(env->GetDirectBufferAddress(vBufJ));
+  if (!yPtr || !uPtr || !vPtr) return JNI_FALSE;
+  const jlong yCap = env->GetDirectBufferCapacity(yBufJ);
+  const jlong uCap = env->GetDirectBufferCapacity(uBufJ);
+  const jlong vCap = env->GetDirectBufferCapacity(vBufJ);
+  const int effYLim = static_cast<int>(std::min<jlong>(yCap, std::max<jint>(0, yLimit)));
+  const int effUvLim = static_cast<int>(std::min<jlong>(std::min(uCap, vCap), std::max<jint>(0, uvLimit)));
+  if (effYLim <= 0 || effUvLim <= 0) return JNI_FALSE;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  thread_local std::vector<float> data;
+  data.resize(static_cast<size_t>(frameLength));
+  env->GetFloatArrayRegion(frameDataJ, 0, frameLength, data.data());
+  if (env->ExceptionCheck()) return JNI_FALSE;
+
+  int rawOffset = -1;
+  int rawCount = 0;
+  bool hasAnyLaser = false;
+  bool hasInOrOut = false;
+  {
+    int pos = H_LEN;
+    while (pos + 3 <= frameLength) {
+      const int kind = static_cast<int>(data[pos]);
+      const int stride = static_cast<int>(data[pos + 1]);
+      const int count = static_cast<int>(data[pos + 2]);
+      if (stride < 0 || count < 0 || pos + 3 + stride * count > frameLength) break;
+      if (kind == LAYER_LASER_RAW && stride == 2 && count > 0) {
+        rawOffset = pos + 3;
+        rawCount = count;
+        hasAnyLaser = true;
+      } else if (kind == LAYER_LASER_IN || kind == LAYER_LASER_OUT) {
+        if (count > 0) {
+          hasAnyLaser = true;
+          hasInOrOut = true;
+        }
+      } else if (kind == LAYER_LASER_CAM || kind == LAYER_LASER_FIT) {
+        if (count > 0) hasAnyLaser = true;
+      }
+      pos += 3 + stride * count;
+    }
+  }
+
+  auto writeDiag = [&](int accepted, int newLen, int raw, int ridgePass, int afterSeg, int kept,
+                       int fEdge, int fSatHalo, int fCore, int fPeak, int fInk, int fShoulder, int fBand) -> jboolean {
+    jint d[13] = {accepted, newLen, raw, ridgePass, afterSeg, kept,
+                  fEdge, fSatHalo, fCore, fPeak, fInk, fShoulder, fBand};
+    env->SetIntArrayRegion(outDiag13J, 0, 13, d);
+    return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+  };
+
+  constexpr int MIN_PASS_POINTS = 10;
+  constexpr float MIN_STRIPE_SPAN_PX = 30.0f;
+
+  if (!hasAnyLaser) {
+    return writeDiag(1, frameLength, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  }
+  if (rawOffset < 0 || rawCount < MIN_PASS_POINTS) {
+    return writeDiag(0, frameLength, rawCount, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  }
+
+  thread_local std::vector<int8_t> codes;
+  if (!classifyLaserRidgePointsHighRes(
+          yPtr, uPtr, vPtr, effYLim, effUvLim, uCap, vCap,
+          static_cast<int>(width), static_cast<int>(height),
+          static_cast<int>(yStride), static_cast<int>(uvStride), static_cast<int>(uvPixelStride),
+          data.data() + rawOffset, rawCount, static_cast<int>(mode), codes)) {
+    return JNI_FALSE;
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+
+  const float scale = std::max(0.6f, static_cast<float>(std::max<int>(width, height)) / 960.0f);
+  // Preserve 1.5-2.7 mm small bosses/grooves & bridge <= 0.58 mm shadowed micro-grooves/ink gaps on > 2048.
+  const int minSegPts = std::clamp(kotlinRoundToInt(14.0 * static_cast<double>(scale)), 8, 16);
+  const float minSegSpan = std::min(MIN_STRIPE_SPAN_PX * scale, 28.0f);
+  const float maxSegGap2 = (16.0f * scale) * (16.0f * scale);
+  const float bridgeMaxDist2 = (10.0f * scale) * (10.0f * scale);
+  const int bridgeK = std::clamp(kotlinRoundToInt(1.5 * static_cast<double>(scale)), 2, 6);
+
+  thread_local std::vector<uint8_t> rawPass, keep, segKeep;
+  thread_local std::vector<int> runIdx;
+  thread_local std::vector<float> minorVals;
+  rawPass.assign(static_cast<size_t>(rawCount), 0u);
+
+  int ridgePassCount = 0;
+  int fEdge = 0, fSatHalo = 0, fCore = 0, fPeak = 0, fInk = 0, fShoulder = 0;
+  for (int i = 0; i < rawCount; ++i) {
+    switch (codes[static_cast<size_t>(i)]) {
+      case 0: rawPass[static_cast<size_t>(i)] = 1u; ridgePassCount++; break;
+      case 1: fEdge++; break;
+      case 2: fSatHalo++; break;
+      case 3: fCore++; break;
+      case 4: fPeak++; break;
+      case 5: fInk++; break;
+      case 6: fShoulder++; break;
+      default: break;
+    }
+  }
+
+  const float *coords = data.data() + rawOffset;
+  keep = rawPass;
+  for (int i = 1; i < rawCount - 1; ++i) {
+    if (keep[static_cast<size_t>(i)]) continue;
+    const float px = coords[i * 2];
+    const float py = coords[i * 2 + 1];
+    if (!std::isfinite(px) || !std::isfinite(py)) continue;
+    bool leftOk = false;
+    for (int k = 1; k <= bridgeK; ++k) {
+      const int j = i - k;
+      if (j >= 0 && rawPass[static_cast<size_t>(j)]) {
+        const float dx = px - coords[j * 2];
+        const float dy = py - coords[j * 2 + 1];
+        if (dx * dx + dy * dy <= bridgeMaxDist2) { leftOk = true; break; }
+      }
+    }
+    if (!leftOk) continue;
+    for (int k = 1; k <= bridgeK; ++k) {
+      const int j = i + k;
+      if (j < rawCount && rawPass[static_cast<size_t>(j)]) {
+        const float dx = px - coords[j * 2];
+        const float dy = py - coords[j * 2 + 1];
+        if (dx * dx + dy * dy <= bridgeMaxDist2) { keep[static_cast<size_t>(i)] = 1u; break; }
+      }
+    }
+  }
+
+  segKeep.assign(static_cast<size_t>(rawCount), 0u);
+  runIdx.resize(static_cast<size_t>(rawCount));
+  int runLen = 0;
+  auto flushRun = [&]() {
+    if (runLen >= minSegPts) {
+      float rx0 = std::numeric_limits<float>::infinity();
+      float rx1 = -std::numeric_limits<float>::infinity();
+      float ry0 = std::numeric_limits<float>::infinity();
+      float ry1 = -std::numeric_limits<float>::infinity();
+      for (int r = 0; r < runLen; ++r) {
+        const int idx = runIdx[static_cast<size_t>(r)];
+        const float x = coords[idx * 2];
+        const float y = coords[idx * 2 + 1];
+        if (x < rx0) rx0 = x;
+        if (x > rx1) rx1 = x;
+        if (y < ry0) ry0 = y;
+        if (y > ry1) ry1 = y;
+      }
+      if (std::max(rx1 - rx0, ry1 - ry0) >= minSegSpan) {
+        for (int r = 0; r < runLen; ++r) segKeep[static_cast<size_t>(runIdx[static_cast<size_t>(r)])] = 1u;
+      }
+    }
+    runLen = 0;
+  };
+  for (int i = 0; i < rawCount; ++i) {
+    if (!keep[static_cast<size_t>(i)]) continue;
+    if (runLen > 0) {
+      const int prev = runIdx[static_cast<size_t>(runLen - 1)];
+      const float dx = coords[i * 2] - coords[prev * 2];
+      const float dy = coords[i * 2 + 1] - coords[prev * 2 + 1];
+      if (dx * dx + dy * dy > maxSegGap2) flushRun();
+    }
+    runIdx[static_cast<size_t>(runLen++)] = i;
+  }
+  flushRun();
+  keep.swap(segKeep);
+
+  int keptN = 0;
+  float kMinX = std::numeric_limits<float>::infinity();
+  float kMaxX = -std::numeric_limits<float>::infinity();
+  float kMinY = std::numeric_limits<float>::infinity();
+  float kMaxY = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < rawCount; ++i) {
+    if (!keep[static_cast<size_t>(i)]) continue;
+    const float px = coords[i * 2];
+    const float py = coords[i * 2 + 1];
+    if (px < kMinX) kMinX = px;
+    if (px > kMaxX) kMaxX = px;
+    if (py < kMinY) kMinY = py;
+    if (py > kMaxY) kMaxY = py;
+    keptN++;
+  }
+  if (keptN < MIN_PASS_POINTS) {
+    return writeDiag(0, frameLength, rawCount, ridgePassCount, keptN, 0,
+                     fEdge, fSatHalo, fCore, fPeak, fInk, fShoulder, 0);
+  }
+  const bool horizontal = (kMaxX - kMinX) >= (kMaxY - kMinY);
+  const float majorSpan = horizontal ? (kMaxX - kMinX) : (kMaxY - kMinY);
+  if (majorSpan < minSegSpan) {
+    return writeDiag(0, frameLength, rawCount, ridgePassCount, keptN, 0,
+                     fEdge, fSatHalo, fCore, fPeak, fInk, fShoulder, keptN);
+  }
+
+  int finalKept = keptN;
+  int fBand = 0;
+  if (!skipSpatialBandJ) {
+    minorVals.resize(static_cast<size_t>(keptN));
+    int wv = 0;
+    for (int i = 0; i < rawCount; ++i) {
+      if (keep[static_cast<size_t>(i)]) {
+        minorVals[static_cast<size_t>(wv++)] = horizontal ? coords[i * 2 + 1] : coords[i * 2];
+      }
+    }
+    std::sort(minorVals.begin(), minorVals.end());
+    const float bandHalf = 220.0f * scale;
+    int bestCount = 0;
+    float bestCenter = minorVals[static_cast<size_t>(keptN / 2)];
+    int rIdx = 0;
+    for (int lIdx = 0; lIdx < keptN; ++lIdx) {
+      const float hi = minorVals[static_cast<size_t>(lIdx)] + bandHalf * 2.0f;
+      while (rIdx < keptN && minorVals[static_cast<size_t>(rIdx)] <= hi) rIdx++;
+      if (rIdx - lIdx > bestCount) {
+        bestCount = rIdx - lIdx;
+        bestCenter = minorVals[static_cast<size_t>((lIdx + rIdx) / 2)];
+      }
+    }
+    float postSpanMin = std::numeric_limits<float>::infinity();
+    float postSpanMax = -std::numeric_limits<float>::infinity();
+    finalKept = 0;
+    fBand = 0;
+    for (int i = 0; i < rawCount; ++i) {
+      if (!keep[static_cast<size_t>(i)]) continue;
+      const float minor = horizontal ? coords[i * 2 + 1] : coords[i * 2];
+      if (std::fabs(minor - bestCenter) > bandHalf) {
+        keep[static_cast<size_t>(i)] = 0u;
+        fBand++;
+      } else {
+        const float major = horizontal ? coords[i * 2] : coords[i * 2 + 1];
+        if (major < postSpanMin) postSpanMin = major;
+        if (major > postSpanMax) postSpanMax = major;
+        finalKept++;
+      }
+    }
+    if (finalKept < MIN_PASS_POINTS || (postSpanMax - postSpanMin) < minSegSpan) {
+      return writeDiag(0, frameLength, rawCount, ridgePassCount, keptN, 0,
+                       fEdge, fSatHalo, fCore, fPeak, fInk, fShoulder, keptN);
+    }
+  }
+
+  const auto t2 = std::chrono::steady_clock::now();
+  int newLen = frameLength;
+  if (finalKept < rawCount || hasInOrOut) {
+    double distArr[5] = {};
+    const double *distPtr = nullptr;
+    if (dist5J && env->GetArrayLength(dist5J) >= 4) {
+      const jsize dLen = std::min<jsize>(5, env->GetArrayLength(dist5J));
+      env->GetDoubleArrayRegion(dist5J, 0, dLen, distArr);
+      if (env->ExceptionCheck()) return JNI_FALSE;
+      distPtr = distArr;
+    }
+    newLen = compactLaserLayersInBuffer(
+        data, frameLength, rawOffset, rawCount, keep.data(), finalKept, distPtr);
+    if (newLen > dataCap) return JNI_FALSE;
+    env->SetFloatArrayRegion(frameDataJ, 0, newLen, data.data());
+    if (env->ExceptionCheck()) return JNI_FALSE;
+  }
+  const auto t3 = std::chrono::steady_clock::now();
+
+  static std::atomic<uint32_t> sFusedFrames{0};
+  static double sClsSum = 0.0, sPostSum = 0.0, sCmpSum = 0.0;
+  const uint32_t fno = sFusedFrames.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  sClsSum += std::chrono::duration<double, std::milli>(t1 - t0).count();
+  sPostSum += std::chrono::duration<double, std::milli>(t2 - t1).count();
+  sCmpSum += std::chrono::duration<double, std::milli>(t3 - t2).count();
+  if (fno == 1u || (fno % 120u) == 0u) {
+    const double d = (fno == 1u) ? 1.0 : 120.0;
+    const double clsAvg = sClsSum / d;
+    const double postAvg = sPostSum / d;
+    const double cmpAvg = sCmpSum / d;
+    const double totAvg = (sClsSum + sPostSum + sCmpSum) / d;
+    __android_log_print(
+        ANDROID_LOG_INFO, "NativeLivePipe",
+        "HiResRidgeFused frames=%u pts=%d->%d cls=%.2fms post=%.2fms cmp=%.2fms tot=%.2fms",
+        fno, rawCount, finalKept, clsAvg, postAvg, cmpAvg, totAvg);
+    supervins::flightLogRateLimited(
+        "hires_ridge_prof", supervins::FlightLevel::INFO, "HIRES_PROF", 8000,
+        "HiResRidgeFused frames=%u pts=%d->%d cls=%.2fms post=%.2fms cmp=%.2fms tot=%.2fms",
+        fno, rawCount, finalKept, clsAvg, postAvg, cmpAvg, totAvg);
+    sClsSum = 0.0; sPostSum = 0.0; sCmpSum = 0.0;
+  }
+
+  return writeDiag(1, newLen, rawCount, ridgePassCount, keptN, finalKept,
+                   fEdge, fSatHalo, fCore, fPeak, fInk, fShoulder, fBand);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeDetectLaserAfBreakHi(
+    JNIEnv *env, jclass,
+    jfloatArray laserCamMmJ, jint pointCount,
+    jdouble fx, jdouble fy, jdouble cx, jdouble cy,
+    jint frameW, jint frameH,
+    jfloat maxDiopters, jfloat maxDepthM,
+    jdouble preferredDiopters,
+    jboolean hasWorldPose, jdoubleArray worldPoseR9J, jdoubleArray worldPoseT3J,
+    jboolean hasScanBox,
+    jdouble boxWx, jdouble boxWy, jdouble boxWz,
+    jdouble boxHalfX, jdouble boxHalfY, jdouble boxHalfZ,
+    jdouble boxYawRad,
+    jboolean hasPreScanTable,
+    jdouble tblNx, jdouble tblNy, jdouble tblNz, jdouble tblD,
+    jboolean hasOnlinePlane,
+    jdouble plNx, jdouble plNy, jdouble plNz, jdouble plD,
+    jboolean allowFlatFallbackWhenBoxEmpty,
+    jfloatArray outFloats9J, jdoubleArray outWorld3J, jintArray outInts3J) {
+  if (!laserCamMmJ || pointCount < 4 || !outFloats9J || !outWorld3J || !outInts3J) {
+    return JNI_FALSE;
+  }
+  const jsize camLen = env->GetArrayLength(laserCamMmJ);
+  if (camLen < pointCount * 3 ||
+      env->GetArrayLength(outFloats9J) < 9 ||
+      env->GetArrayLength(outWorld3J) < 3 ||
+      env->GetArrayLength(outInts3J) < 3) {
+    return JNI_FALSE;
+  }
+
+  thread_local std::vector<float> tlCamMm;
+  thread_local high_res_laser_af::Scratch tlAfScratch;
+  const size_t needFloats = static_cast<size_t>(pointCount) * 3u;
+  if (tlCamMm.size() < needFloats) tlCamMm.resize(needFloats);
+  env->GetFloatArrayRegion(laserCamMmJ, 0, pointCount * 3, tlCamMm.data());
+  if (env->ExceptionCheck()) return JNI_FALSE;
+
+  high_res_laser_af::DetectInput in{};
+  in.laserCamMm = tlCamMm.data();
+  in.pointCount = static_cast<int>(pointCount);
+  in.fx = fx;
+  in.fy = fy;
+  in.cx = cx;
+  in.cy = cy;
+  in.frameW = static_cast<int>(frameW);
+  in.frameH = static_cast<int>(frameH);
+  in.maxDiopters = maxDiopters;
+  in.maxDepthM = maxDepthM;
+  in.preferredDiopters = preferredDiopters;
+  if (hasWorldPose && worldPoseR9J && worldPoseT3J &&
+      env->GetArrayLength(worldPoseR9J) >= 9 &&
+      env->GetArrayLength(worldPoseT3J) >= 3) {
+    env->GetDoubleArrayRegion(worldPoseR9J, 0, 9, in.wpR);
+    env->GetDoubleArrayRegion(worldPoseT3J, 0, 3, in.wpT);
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    in.hasWorldPose = true;
+  }
+  in.hasScanBox = (hasScanBox == JNI_TRUE);
+  in.boxWx = boxWx;
+  in.boxWy = boxWy;
+  in.boxWz = boxWz;
+  in.boxHalfX = boxHalfX;
+  in.boxHalfY = boxHalfY;
+  in.boxHalfZ = boxHalfZ;
+  in.boxYawRad = boxYawRad;
+  in.hasPreScanTable = (hasPreScanTable == JNI_TRUE);
+  in.tblNx = tblNx;
+  in.tblNy = tblNy;
+  in.tblNz = tblNz;
+  in.tblD = tblD;
+  in.hasOnlinePlane = (hasOnlinePlane == JNI_TRUE);
+  in.plNx = plNx;
+  in.plNy = plNy;
+  in.plNz = plNz;
+  in.plD = plD;
+  in.allowFlatFallbackWhenBoxEmpty = (allowFlatFallbackWhenBoxEmpty == JNI_TRUE);
+
+  high_res_laser_af::SpotResult res{};
+  if (!high_res_laser_af::detectObjectBreakBitExact(in, tlAfScratch, res)) {
+    return JNI_FALSE;
+  }
+
+  jfloat outF[9] = {
+      res.diopters, res.distanceM, res.readU, res.readV,
+      res.spanU0, res.spanV0, res.spanU1, res.spanV1, res.maxProtrusionMm};
+  jdouble outW[3] = {res.worldX, res.worldY, res.worldZ};
+  jint outI[3] = {res.mode, res.pointCount, res.sourceTagId};
+  env->SetFloatArrayRegion(outFloats9J, 0, 9, outF);
+  env->SetDoubleArrayRegion(outWorld3J, 0, 3, outW);
+  env->SetIntArrayRegion(outInts3J, 0, 3, outI);
+  if (env->ExceptionCheck()) return JNI_FALSE;
+  return JNI_TRUE;
 }

@@ -2321,11 +2321,14 @@ public:
       is_fixed[i] = keep_fixed ? 1 : 0;
       if (keep_fixed) ++eff_fixed_cnt;
     }
-    if (eff_fixed_cnt == 0) {
-      is_fixed[0] = 1;  // Fix gauge at first keyframe when no external board anchors exist
-    }
+    // When no external board anchors remain fixed (`eff_fixed_cnt == 0`), pick the gauge anchor
+    // right after `prepareImuViBaPriors` below so we anchor an IMU-grounded scan KF rather than
+    // a pre-scan KF 0 that has no IMU gravity prior.
     int n_var = 0;
     for (int i = 0; i < M; ++i) if (!is_fixed[i]) ++n_var;
+    if (eff_fixed_cnt == 0 && M <= 1) {
+      n_var = 0;
+    }
     if (n_var == 0) {
       res.ba_ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t_ba0).count();
@@ -2366,6 +2369,50 @@ public:
       }
     }
     const ImuViBaPriors* imu_priors_ptr = imu_priors.active ? &imu_priors : nullptr;
+    if (eff_fixed_cnt == 0) {
+      int best_anc = 0;
+      if (imu_priors.active) {
+        int first_imu = -1;
+        int last_imu = -1;
+        for (int i = 0; i < M; ++i) {
+          if (imu_priors.has_grav_prior[(size_t)i]) {
+            if (first_imu < 0) first_imu = i;
+            last_imu = i;
+          }
+        }
+        if (first_imu >= 0) {
+          const int mid_imu = (first_imu + last_imu) / 2;
+          double best_score = 1e9;
+          for (int i = 0; i < M; ++i) {
+            if (!imu_priors.has_grav_prior[(size_t)i]) continue;
+            const Eigen::Vector3d g_cur = R_cw[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
+            const double g_ang = std::acos(std::clamp(g_cur.dot(imu_priors.grav_cam[(size_t)i]), -1.0, 1.0)) * (180.0 / M_PI);
+            const double sc = g_ang + 0.002 * std::abs(i - mid_imu);
+            if (sc < best_score) {
+              best_score = sc;
+              best_anc = i;
+            }
+          }
+          // Align the single gauge KF's roll/pitch to unbiased 480 Hz accel gravity so a tilted
+          // initial VIO pose never forces a global gravity twist across the whole reconstruction.
+          const Eigen::Vector3d g_cur = R_cw[best_anc] * Eigen::Vector3d(0.0, 0.0, 1.0);
+          const Eigen::Vector3d g_imu = imu_priors.grav_cam[(size_t)best_anc];
+          const Eigen::Vector3d axis = g_cur.cross(g_imu);
+          const double sin_a = axis.norm();
+          const double cos_a = std::clamp(g_cur.dot(g_imu), -1.0, 1.0);
+          if (sin_a > 1e-8) {
+            const Eigen::Matrix3d dR_g = expSO3((axis / sin_a) * std::atan2(sin_a, cos_a));
+            R_cw[best_anc] = dR_g * R_cw[best_anc];
+            t_cw[best_anc] = -R_cw[best_anc] * kfs[best_anc]->p_CinW_init;
+          }
+          GBALOG("Gauge anchor: IMU-grounded KF %d/%d (score=%.3f deg, aligned to 480 Hz gravity)",
+                 best_anc, M, best_score);
+        }
+      }
+      is_fixed[best_anc] = 1;
+      n_var = 0;
+      for (int i = 0; i < M; ++i) if (!is_fixed[i]) ++n_var;
+    }
 
     // Optional True Stereo Dual-Camera Wide (cam1) RaCo + ALIKED + LightGlue+ tracks (PC-CUDA):
     // Runs in BOTH Pass 1 and Pass 2 alongside UW tracks via exact per-KF `(wide_R_10, wide_t_10)`
@@ -2579,7 +2626,54 @@ public:
     const int max_wide_pts = effectiveMaxWideBaPoints(opt);
     if (!wide_aliked_points.empty()) {
       wide_points = std::move(wide_aliked_points);
-      res.wide_patch_ms = wide_aliked_ms;
+      double wide_extra_ms = 0.0;
+      if (opt.use_patch_refine && opt.enable_full_img_zncc_completion &&
+          snap.has_cam1 && snap.cam1.fx > 10.0 && snap.cam1.fy > 10.0 && full_wide_kfs >= 2) {
+        const auto t_wp0 = std::chrono::steady_clock::now();
+        bool wp_gpu = false;
+        int wp_tr = 0, wp_obs = 0, wp_pruned = 0;
+        polishWideAlikedTracksZncc(
+            kfs, snap.cam1, R_cw, t_cw, wide_points, num_threads,
+            wp_tr, wp_obs, wp_pruned, wp_gpu);
+        if (wp_gpu) res.used_gpu_zncc = true;
+        int n_coupled = 0;
+        std::vector<uint8_t> uw_claimed;
+        coupleWideTracksToUwPoints(
+            kfs, work_un, snap.cam, snap.cam1, R_cw, t_cw, points, wide_points,
+            uw_claimed, n_coupled);
+        // Supplement with direct UW->Wide ZNCC stereo-coupled tracks on in_roi/laser UW landmarks
+        // not already claimed by a Wide ALIKED track so Pass-2 Schur-LM gets rich stereo coupling!
+        if (n_coupled < 2000 && max_wide_pts > 0) {
+          std::vector<WideBaPoint> extra_wide;
+          bool ew_gpu = false;
+          const int extra_cap = std::min(max_wide_pts, 2500);
+          buildWidePhotometricTracksFullImage(
+              kfs, snap.cam, snap.cam1, R_cw, t_cw, points, extra_cap, num_threads,
+              extra_wide, ew_gpu);
+          if (ew_gpu) res.used_gpu_zncc = true;
+          int extra_added = 0;
+          for (auto& ewp : extra_wide) {
+            if (!ewp.valid || ewp.obs.size() < 2) continue;
+            if (ewp.parent_pt_idx >= 0 && ewp.parent_pt_idx < (int)uw_claimed.size() &&
+                uw_claimed[(size_t)ewp.parent_pt_idx]) {
+              continue;
+            }
+            for (auto& wob : ewp.obs) wob.zncc_refined = true;
+            if (ewp.parent_pt_idx >= 0 && ewp.parent_pt_idx < (int)uw_claimed.size()) {
+              uw_claimed[(size_t)ewp.parent_pt_idx] = 1u;
+            }
+            wide_points.push_back(std::move(ewp));
+            ++extra_added;
+          }
+          if (extra_added > 0) {
+            GBALOG("Wide stereo coupling supplement: +%d coupled UW->Wide ZNCC tracks (ALIKED coupled=%d)",
+                   extra_added, n_coupled);
+          }
+        }
+        wide_extra_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_wp0).count();
+      }
+      res.wide_patch_ms = wide_aliked_ms + wide_extra_ms;
       int w_valid = 0, wobs = 0;
       for (const auto& wp : wide_points) {
         if (!wp.valid) continue;
@@ -2645,12 +2739,14 @@ public:
       }
       return true;
     };
+    const bool use_imu_grav_gate = (imu_priors.active && imu_priors.grav_kfs >= 6);
     auto gravStats = [&](const std::vector<Eigen::Matrix3d>& Rv, double& out_p95, double& out_max) {
       std::vector<double> gds;
       gds.reserve((size_t)M);
       double mg = 0.0;
       for (int i = 0; i < M; ++i) {
-        const Eigen::Vector3d gm = (imu_priors.active && imu_priors.has_grav_prior[(size_t)i])
+        if (use_imu_grav_gate && !imu_priors.has_grav_prior[(size_t)i]) continue;
+        const Eigen::Vector3d gm = use_imu_grav_gate
             ? imu_priors.grav_cam[(size_t)i]
             : (R_cw_vio[i] * Eigen::Vector3d(0.0, 0.0, 1.0));
         const Eigen::Vector3d go = Rv[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
@@ -2667,20 +2763,30 @@ public:
         out_p95 = gds[idx95];
       }
     };
-    const double grav_p95_lim = imu_priors.active
+    const double grav_p95_lim = use_imu_grav_gate
         ? opt.max_grav_delta_deg
         : std::max(8.0, opt.max_grav_delta_deg * 2.0);
-    const double grav_max_lim = imu_priors.active
+    const double grav_max_lim = use_imu_grav_gate
         ? std::max(7.5, opt.max_grav_delta_deg * 1.85)
         : std::max(12.0, opt.max_grav_delta_deg * 3.0);
+    const bool has_metric_scale_confirm =
+        (res.wide_tracks_added >= 500 && snap.has_cam1) ||
+        (res.laser_depth_terms >= 200 && res.laser_gate_n >= 24 &&
+         std::fabs(res.laser_gate_med - 1.0) <= 0.08);
+    const double eff_min_scale = has_metric_scale_confirm
+        ? std::min(opt.min_scale_ratio, 0.84)
+        : opt.min_scale_ratio;
+    const double eff_max_scale = has_metric_scale_confirm
+        ? std::max(opt.max_scale_ratio, 1.16)
+        : opt.max_scale_ratio;
     const double scale_p1 = (init_path_len > 0.05) ? (computePathLength(R_cw_p1, t_cw_p1) / init_path_len) : 1.0;
     double grav_p1_p95 = 0.0, grav_p1 = 0.0;
     gravStats(R_cw_p1, grav_p1_p95, grav_p1);
     const double scale_p2 = (init_path_len > 0.05) ? (computePathLength(R_cw, t_cw) / init_path_len) : 1.0;
     double grav_p2_p95 = 0.0, grav_p2 = 0.0;
     gravStats(R_cw, grav_p2_p95, grav_p2);
-    const bool p1_scale_ok = (scale_p1 >= opt.min_scale_ratio && scale_p1 <= opt.max_scale_ratio);
-    const bool p2_scale_broke = p1_scale_ok && (scale_p2 < opt.min_scale_ratio || scale_p2 > opt.max_scale_ratio);
+    const bool p1_scale_ok = (scale_p1 >= eff_min_scale && scale_p1 <= eff_max_scale);
+    const bool p2_scale_broke = p1_scale_ok && (scale_p2 < eff_min_scale || scale_p2 > eff_max_scale);
     const bool p1_grav_ok = (grav_p1_p95 <= grav_p95_lim && grav_p1 <= grav_max_lim);
     const bool p2_grav_broke = p1_grav_ok && (grav_p2_p95 > grav_p95_lim || grav_p2 > grav_max_lim);
     const bool used_pass2_laser = (res.laser_depth_terms > 0);
@@ -2732,7 +2838,7 @@ public:
       const double scale_rb = (init_path_len > 0.05) ? (computePathLength(R_cw, t_cw) / init_path_len) : 1.0;
       double grav_rb_p95 = 0.0, grav_rb = 0.0;
       gravStats(R_cw, grav_rb_p95, grav_rb);
-      const bool rb_scale_broke = p1_scale_ok && (scale_rb < opt.min_scale_ratio || scale_rb > opt.max_scale_ratio);
+      const bool rb_scale_broke = p1_scale_ok && (scale_rb < eff_min_scale || scale_rb > eff_max_scale);
       const bool rb_grav_broke = p1_grav_ok && (grav_rb_p95 > grav_p95_lim || grav_rb > grav_max_lim);
       if (!posesFinite(R_cw, t_cw) || !std::isfinite(rms_p2) ||
           rb_scale_broke || rb_grav_broke ||
@@ -2740,6 +2846,7 @@ public:
         R_cw = R_cw_p1;
         t_cw = t_cw_p1;
         points = points_p1;
+        wide_points = wide_points_p1;
         work_un = work_un_p1;
         work_refined = work_refined_p1;
         valid_final = valid_p1;
@@ -2786,14 +2893,18 @@ public:
         all_finite = false;
         break;
       }
-      // Check gravity tilt deviation vs unbiased IMU accel gravity (when VI-BA active) or VIO gravity.
-      const Eigen::Vector3d g_meas = (imu_priors.active && imu_priors.has_grav_prior[(size_t)i])
-          ? imu_priors.grav_cam[(size_t)i]
-          : (R_cw_vio[i] * Eigen::Vector3d(0.0, 0.0, 1.0));
-      const Eigen::Vector3d g_opt = R_cw[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
-      const double g_deg = std::acos(std::clamp(g_meas.dot(g_opt), -1.0, 1.0)) * (180.0 / M_PI);
-      final_gds.push_back(g_deg);
-      if (g_deg > max_grav_deg) max_grav_deg = g_deg;
+      // Check gravity tilt deviation strictly against real 480 Hz IMU accel gravity when VI-BA
+      // has >= 6 gravity KFs (never mix drifted live VIO gravity from non-IMU KFs into the
+      // strict IMU gravity gate, otherwise fixing >4 deg of VIO tilt trips p95 on non-IMU KFs).
+      if (!use_imu_grav_gate || imu_priors.has_grav_prior[(size_t)i]) {
+        const Eigen::Vector3d g_meas = use_imu_grav_gate
+            ? imu_priors.grav_cam[(size_t)i]
+            : (R_cw_vio[i] * Eigen::Vector3d(0.0, 0.0, 1.0));
+        const Eigen::Vector3d g_opt = R_cw[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
+        const double g_deg = std::acos(std::clamp(g_meas.dot(g_opt), -1.0, 1.0)) * (180.0 / M_PI);
+        final_gds.push_back(g_deg);
+        if (g_deg > max_grav_deg) max_grav_deg = g_deg;
+      }
 
       // Measure shift relative to starting (PoseGraph4DoF) pose.
       const double dp = (res.opt_p_CinW[i] - kfs[i]->p_CinW_init).norm();
@@ -2818,7 +2929,7 @@ public:
       res.reject_reason = "high_final_rms";
     } else if (std::isfinite(res.init_rms_px) && res.init_rms_px > 0.85 && res.final_rms_px > res.init_rms_px * 1.02) {
       res.reject_reason = "rms_did_not_improve";
-    } else if (res.scale_ratio < opt.min_scale_ratio || res.scale_ratio > opt.max_scale_ratio) {
+    } else if (res.scale_ratio < eff_min_scale || res.scale_ratio > eff_max_scale) {
       res.reject_reason = "scale_ratio_out_of_bounds";
     } else if (p95_grav_deg > grav_p95_lim || max_grav_deg > grav_max_lim) {
       res.reject_reason = "gravity_tilt_exceeded";
@@ -3196,7 +3307,7 @@ private:
           if (std::fabs(n - 9.81) >= 0.65) continue;
           const Eigen::Vector3d u = v / n;
           const double ang = std::acos(std::clamp(u.dot(ao.g_vio_imu), -1.0, 1.0)) * (180.0 / M_PI);
-          if (!std::isfinite(ang) || ang >= 3.5) continue;
+          if (!std::isfinite(ang) || ang >= 5.5) continue;
           out.has_grav_prior[(size_t)ao.kf_idx] = 1u;
           out.grav_cam[(size_t)ao.kf_idx] = (R_IC.transpose() * u).normalized();
           ++out.grav_kfs;
@@ -3227,6 +3338,7 @@ private:
     float cov_yy = 1.0f;
     float match_score = 1.0f;
     bool has_aniso_cov = false;
+    bool zncc_refined = false;
   };
 
   struct WideBaPoint {
@@ -5689,6 +5801,564 @@ private:
            t_ext_ms * 0.001, t_lg_ms * 0.001, t_ran_ms * 0.001, t_tri_ms * 0.001);
   }
 
+  /// Sub-pixel native-resolution (1920x1440) ZNCC polish for Wide ALIKED+LG+ tracks:
+  /// RaCo+ALIKED extracts Wide keypoints on downsampled 896x672 (~2.8 px RMS on 1920x1440).
+  /// After Pass-1 poses converge, this builds a fronto-parallel affine-warped PatchTemplate on
+  /// each track's cleanest `wide_luma` reference KF and runs parallel coarse-to-fine ZNCC across
+  /// all covisible observations of that track, upgrading observations to true 1920x1440 sub-pixel
+  /// precision, re-triangulating `wp.X` with Huber GN, and pruning >4.0 px unpolished outliers.
+  static void polishWideAlikedTracksZncc(
+      const std::vector<const Keyframe*>& kfs,
+      const Camera& cam1,
+      const std::vector<Eigen::Matrix3d>& R_cw,
+      const std::vector<Eigen::Vector3d>& t_cw,
+      std::vector<WideBaPoint>& wide_points,
+      int num_threads,
+      int& out_tracks_polished,
+      int& out_obs_polished,
+      int& out_obs_pruned,
+      bool& out_used_gpu) {
+    out_tracks_polished = 0;
+    out_obs_polished = 0;
+    out_obs_pruned = 0;
+    out_used_gpu = false;
+    if (kfs.size() < 2 || wide_points.empty() || cam1.fx <= 10.0 || cam1.fy <= 10.0) return;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const double rms_before = computeWideRawRmsHiPx(kfs, cam1, R_cw, t_cw, wide_points);
+
+    const int M = (int)kfs.size();
+    std::vector<Eigen::Matrix3d> R_1w((size_t)M, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> t_1w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Eigen::Vector3d> C1_w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Camera> cam1_kf((size_t)M, cam1);
+    std::vector<int> kf_to_img((size_t)M, -1);
+    std::vector<ZnccImageView> images;
+    images.reserve((size_t)M);
+    for (int i = 0; i < M; ++i) {
+      const Keyframe& kf = *kfs[i];
+      if (!hasFullWideLuma(kf)) continue;
+      const Eigen::Matrix3d r1w = kf.wide_R_10 * R_cw[i];
+      const Eigen::Vector3d t1w = kf.wide_R_10 * t_cw[i] + kf.wide_t_10;
+      if (!r1w.allFinite() || !t1w.allFinite()) continue;
+      R_1w[i] = r1w;
+      t_1w[i] = t1w;
+      C1_w[i] = -r1w.transpose() * t1w;
+      cam1_kf[i] = cam1.withFocusCorrection(kf.wide_fx_sc, kf.wide_fy_sc, kf.wide_dcx, kf.wide_dcy);
+      kf_to_img[i] = (int)images.size();
+      images.push_back(ZnccImageView{kf.wide_luma->data(), kf.wide_luma_w, kf.wide_luma_h});
+    }
+    if (images.size() < 2) return;
+
+    // Prioritize in_roi, loop-spanning, foreground, and rich multi-view Wide tracks.
+    std::vector<int> wp_order;
+    wp_order.reserve(wide_points.size());
+    for (int wi = 0; wi < (int)wide_points.size(); ++wi) {
+      const auto& wp = wide_points[wi];
+      if (wp.valid && wp.X.allFinite() && wp.obs.size() >= 2) {
+        wp_order.push_back(wi);
+      }
+    }
+    auto trackPrio = [&](int wi) -> int {
+      const auto& wp = wide_points[wi];
+      int sc = std::min(100, (int)wp.obs.size()) * 10;
+      if (wp.in_roi) sc += 10000;
+      if (wp.spans_loop) sc += 5000;
+      const int k0 = wp.obs[0].kf;
+      if (k0 >= 0 && k0 < M && kf_to_img[k0] >= 0) {
+        if ((wp.X - C1_w[k0]).squaredNorm() <= 1.44) sc += 4000;
+      }
+      return sc;
+    };
+    std::stable_sort(wp_order.begin(), wp_order.end(),
+                     [&](int a, int b) { return trackPrio(a) > trackPrio(b); });
+
+    const int kMaxPolishJobs = 450000;
+    struct WideObsCand {
+      int obs_idx = -1;
+      int kf = -1;
+      Eigen::Vector3d X_c1 = Eigen::Vector3d::Zero();
+      Eigen::Vector3d vw = Eigen::Vector3d::Zero();
+      double x1_proj = 0.0, y1_proj = 0.0;
+      double u_obs_hi = 0.0, v_obs_hi = 0.0;
+      double u_proj_hi = 0.0, v_proj_hi = 0.0;
+      double sc = 3.0;
+      float tpl_scale = 1.5f;
+      double rerr_hi = 0.0;
+      double ref_score = 0.0;
+    };
+    struct WidePolishPlan {
+      int wp_idx = -1;
+      int ref_obs_idx = -1;
+      int ref_kf = -1;
+      Eigen::Vector2d ref_un = Eigen::Vector2d::Zero();
+      int job_begin = 0;
+      int job_end = 0;
+    };
+    struct WidePolishMeta {
+      int obs_idx = -1;
+      int kf = -1;
+      double sc = 3.0;
+      double orig_u_hi = 0.0;
+      double orig_v_hi = 0.0;
+      double orig_rerr_hi = 0.0;
+    };
+
+    std::vector<PatchTemplate> prebuilt_tpls;
+    std::vector<ZnccBatchJob> jobs;
+    std::vector<WidePolishMeta> metas;
+    std::vector<WidePolishPlan> plans;
+    prebuilt_tpls.reserve(wp_order.size());
+    jobs.reserve(std::min<size_t>(wp_order.size() * 10, (size_t)kMaxPolishJobs));
+    metas.reserve(jobs.capacity());
+    plans.reserve(wp_order.size());
+
+    std::vector<WideObsCand> cands;
+    cands.reserve(64);
+
+    for (int wi : wp_order) {
+      if ((int)jobs.size() >= kMaxPolishJobs) break;
+      const WideBaPoint& wp = wide_points[wi];
+      cands.clear();
+      Eigen::Vector3d v_sum = Eigen::Vector3d::Zero();
+
+      for (int oi = 0; oi < (int)wp.obs.size(); ++oi) {
+        const WideObs& ob = wp.obs[oi];
+        if (ob.kf < 0 || ob.kf >= M || kf_to_img[ob.kf] < 0) continue;
+        const Keyframe& kf = *kfs[ob.kf];
+        const Eigen::Vector3d X_c1 = R_1w[ob.kf] * wp.X + t_1w[ob.kf];
+        if (!X_c1.allFinite() || X_c1.z() < 0.06 || X_c1.z() > 6.0) continue;
+        const Eigen::Vector3d dv = C1_w[ob.kf] - wp.X;
+        const double dn = dv.norm();
+        if (!std::isfinite(dn) || dn < 0.05) continue;
+        const Eigen::Vector3d vw = dv / dn;
+        const double x1 = X_c1.x() / X_c1.z();
+        const double y1 = X_c1.y() / X_c1.z();
+        if (x1 * x1 + y1 * y1 > 2.25) continue;
+
+        const Camera& c1 = cam1_kf[ob.kf];
+        const double sc = double(kf.wide_luma_scale);
+        const double rerr_hi = std::hypot(c1.fx * sc * (x1 - ob.un_x), c1.fy * sc * (y1 - ob.un_y));
+        if (!std::isfinite(rerr_hi) || rerr_hi > 14.0) continue;
+
+        const Eigen::Vector2d uv_obs = c1.projectNormalized(ob.un_x, ob.un_y);
+        const Eigen::Vector2d uv_proj = c1.projectNormalized(x1, y1);
+        const double u_obs_hi = (uv_obs.x() + 0.5) * sc - 0.5;
+        const double v_obs_hi = (uv_obs.y() + 0.5) * sc - 0.5;
+        const double u_proj_hi = (uv_proj.x() + 0.5) * sc - 0.5;
+        const double v_proj_hi = (uv_proj.y() + 0.5) * sc - 0.5;
+        const float t_sc = std::clamp(kf.wide_luma_scale / 2.0f, 1.0f, 1.75f);
+        const double margin = std::max(12.0, 4.0 * double(t_sc) + 2.0);
+        if (!std::isfinite(u_obs_hi) || !std::isfinite(v_obs_hi) ||
+            !std::isfinite(u_proj_hi) || !std::isfinite(v_proj_hi) ||
+            u_obs_hi < margin || u_obs_hi > double(kf.wide_luma_w - 1) - margin ||
+            v_obs_hi < margin || v_obs_hi > double(kf.wide_luma_h - 1) - margin ||
+            u_proj_hi < margin || u_proj_hi > double(kf.wide_luma_w - 1) - margin ||
+            v_proj_hi < margin || v_proj_hi > double(kf.wide_luma_h - 1) - margin) {
+          continue;
+        }
+        v_sum += vw;
+        WideObsCand wc;
+        wc.obs_idx = oi;
+        wc.kf = ob.kf;
+        wc.X_c1 = X_c1;
+        wc.vw = vw;
+        wc.x1_proj = x1;
+        wc.y1_proj = y1;
+        wc.u_obs_hi = u_obs_hi;
+        wc.v_obs_hi = v_obs_hi;
+        wc.u_proj_hi = u_proj_hi;
+        wc.v_proj_hi = v_proj_hi;
+        wc.sc = sc;
+        wc.tpl_scale = t_sc;
+        wc.rerr_hi = rerr_hi;
+        cands.push_back(wc);
+      }
+      if (cands.size() < 2) continue;
+      const double vlen = v_sum.norm();
+      if (!std::isfinite(vlen) || vlen < 1e-5) continue;
+      const Eigen::Vector3d n_w = v_sum / vlen;
+
+      for (auto& c : cands) {
+        c.ref_score = c.vw.dot(n_w) / (1.0 + 0.15 * c.rerr_hi);
+      }
+      std::sort(cands.begin(), cands.end(),
+                [](const WideObsCand& a, const WideObsCand& b) { return a.ref_score > b.ref_score; });
+
+      int ref_slot = -1;
+      PatchTemplate tpl;
+      for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if (cands[ci].vw.dot(n_w) < 0.45) continue;
+        const Keyframe& kf_r = *kfs[cands[ci].kf];
+        if (buildPatchTemplateFromImage(
+                kf_r.wide_luma->data(), kf_r.wide_luma_w, kf_r.wide_luma_h,
+                static_cast<float>(cands[ci].u_obs_hi), static_cast<float>(cands[ci].v_obs_hi),
+                cands[ci].tpl_scale, tpl)) {
+          ref_slot = (int)ci;
+          break;
+        }
+      }
+      if (ref_slot < 0) continue;
+
+      const WideObsCand& ref = cands[(size_t)ref_slot];
+      const Camera& c1_ref = cam1_kf[ref.kf];
+      const double Z_ref = ref.X_c1.z();
+      const Eigen::Vector3d m_ref = -(R_1w[ref.kf] * n_w);
+      const double D_ref = m_ref.dot(ref.X_c1);
+      if (!std::isfinite(D_ref) || D_ref <= 0.1 * ref.X_c1.norm()) continue;
+      Eigen::Matrix<double, 3, 2> dP_ref;
+      dP_ref.col(0) = Eigen::Vector3d(Z_ref, 0.0, 0.0) - (Z_ref / D_ref) * m_ref.x() * ref.X_c1;
+      dP_ref.col(1) = Eigen::Vector3d(0.0, Z_ref, 0.0) - (Z_ref / D_ref) * m_ref.y() * ref.X_c1;
+
+      const Eigen::Matrix2d Jd_ref = c1_ref.distortJacobian(ref.x1_proj, ref.y1_proj);
+      Eigen::Matrix2d K_hi_ref;
+      K_hi_ref.row(0) = (c1_ref.fx * ref.sc) * Jd_ref.row(0);
+      K_hi_ref.row(1) = (c1_ref.fy * ref.sc) * Jd_ref.row(1);
+      const double det_kref = K_hi_ref.determinant();
+      if (!std::isfinite(det_kref) || std::fabs(det_kref) < 1e-6) continue;
+      const Eigen::Matrix2d K_hi_ref_inv = K_hi_ref.inverse();
+
+      const int tpl_id = (int)prebuilt_tpls.size();
+      const int j_begin = (int)jobs.size();
+      for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if ((int)ci == ref_slot) continue;
+        if ((int)jobs.size() >= kMaxPolishJobs) break;
+        const WideObsCand& tgt = cands[ci];
+        if (tgt.vw.dot(n_w) < 0.45 || ref.vw.dot(tgt.vw) < 0.669) continue;  // <= 48 deg
+
+        const Camera& c1_j = cam1_kf[tgt.kf];
+        const double Z_j = tgt.X_c1.z();
+        const Eigen::Matrix3d R_j_ref = R_1w[tgt.kf] * R_1w[ref.kf].transpose();
+        const Eigen::Matrix<double, 3, 2> dP_j = R_j_ref * dP_ref;
+        const double iz_j = 1.0 / Z_j;
+        Eigen::Matrix<double, 2, 3> J_proj_j;
+        J_proj_j << iz_j, 0.0, -tgt.x1_proj * iz_j,
+                    0.0, iz_j, -tgt.y1_proj * iz_j;
+        const Eigen::Matrix2d H_norm = J_proj_j * dP_j;
+        const Eigen::Matrix2d Jd_j = c1_j.distortJacobian(tgt.x1_proj, tgt.y1_proj);
+        Eigen::Matrix2d K_hi_j;
+        K_hi_j.row(0) = (c1_j.fx * tgt.sc) * Jd_j.row(0);
+        K_hi_j.row(1) = (c1_j.fy * tgt.sc) * Jd_j.row(1);
+        const Eigen::Matrix2d A = K_hi_j * H_norm * K_hi_ref_inv;
+
+        const double detA = A(0, 0) * A(1, 1) - A(0, 1) * A(1, 0);
+        if (!std::isfinite(detA) || detA <= 0.0) continue;
+        const double s1 = A.squaredNorm();
+        const double discA = std::sqrt(std::max(0.0, s1 * s1 - 4.0 * detA * detA));
+        const double sv_max = std::sqrt(0.5 * (s1 + discA));
+        const double sv_min = std::sqrt(std::max(0.0, 0.5 * (s1 - discA)));
+        if (!std::isfinite(sv_max) || !std::isfinite(sv_min) ||
+            sv_min < 0.50 || sv_max > 1.85) {
+          continue;
+        }
+
+        const float max_sh = std::clamp(3.0f * float(tgt.sc), 5.0f, 9.0f);
+        ZnccBatchJob jb;
+        jb.ref_img_idx = kf_to_img[ref.kf];
+        jb.tgt_img_idx = kf_to_img[tgt.kf];
+        jb.ref_u = static_cast<float>(ref.u_obs_hi);
+        jb.ref_v = static_cast<float>(ref.v_obs_hi);
+        jb.tgt_u = static_cast<float>(tgt.u_proj_hi);
+        jb.tgt_v = static_cast<float>(tgt.v_proj_hi);
+        jb.a00 = static_cast<float>(A(0, 0));
+        jb.a01 = static_cast<float>(A(0, 1));
+        jb.a10 = static_cast<float>(A(1, 0));
+        jb.a11 = static_cast<float>(A(1, 1));
+        jb.max_shift_px = max_sh;
+        jb.min_zncc = 0.80f;
+        jb.tpl_scale = ref.tpl_scale;
+        jb.tpl_id = tpl_id;
+        jobs.push_back(jb);
+        metas.push_back(WidePolishMeta{tgt.obs_idx, tgt.kf, tgt.sc, tgt.u_obs_hi, tgt.v_obs_hi, tgt.rerr_hi});
+      }
+
+      if ((int)jobs.size() > j_begin) {
+        prebuilt_tpls.push_back(tpl);
+        plans.push_back(WidePolishPlan{
+            wi, ref.obs_idx, ref.kf,
+            Eigen::Vector2d(wp.obs[ref.obs_idx].un_x, wp.obs[ref.obs_idx].un_y),
+            j_begin, (int)jobs.size()});
+      }
+    }
+
+    if (jobs.empty()) return;
+
+    std::vector<ZnccBatchResult> results;
+    runZnccBatch(images, jobs, &prebuilt_tpls, num_threads, results, out_used_gpu);
+
+    struct PolishedHit {
+      int job_idx;
+      Eigen::Vector2d un_meas;
+      double shift_from_orig_hi;
+    };
+    std::vector<PolishedHit> hits;
+    hits.reserve(64);
+    std::vector<double> shift_list;
+    shift_list.reserve(jobs.size() / 2);
+
+    for (const auto& tp : plans) {
+      WideBaPoint& wp = wide_points[tp.wp_idx];
+      hits.clear();
+      for (int ji = tp.job_begin; ji < tp.job_end; ++ji) {
+        const auto& r = results[(size_t)ji];
+        if (!r.valid || !std::isfinite(r.du) || !std::isfinite(r.dv) || r.zncc < 0.80f) continue;
+        const auto& jb = jobs[(size_t)ji];
+        const auto& jm = metas[(size_t)ji];
+        const double u_hi = double(jb.tgt_u) + double(r.du);
+        const double v_hi = double(jb.tgt_v) + double(r.dv);
+        const double sh_orig = std::hypot(u_hi - jm.orig_u_hi, v_hi - jm.orig_v_hi);
+        if (!std::isfinite(sh_orig) || sh_orig > 8.0) continue;
+        const double u640 = (u_hi + 0.5) / jm.sc - 0.5;
+        const double v640 = (v_hi + 0.5) / jm.sc - 0.5;
+        const Eigen::Vector2d un_meas = cam1_kf[jm.kf].undistort(u640, v640);
+        if (!un_meas.allFinite()) continue;
+        hits.push_back({ji, un_meas, sh_orig});
+      }
+      if (hits.empty()) continue;
+
+      // 5-iter Huber 3x3 GN over (ref + ZNCC hits) so wp.X snaps to native 1920x1440 sub-pixel truth.
+      Eigen::Vector3d X_check = wp.X;
+      bool gn_ok = true;
+      for (int gn = 0; gn < 5; ++gn) {
+        Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d g = Eigen::Vector3d::Zero();
+        auto accumObs = [&](int kf_idx, const Eigen::Vector2d& un_obs) {
+          const Eigen::Vector3d xc = R_1w[kf_idx] * X_check + t_1w[kf_idx];
+          if (xc.z() <= 0.05) return;
+          const Camera& c1 = cam1_kf[kf_idx];
+          const double iz = 1.0 / xc.z();
+          const double xn = xc.x() * iz;
+          const double yn = xc.y() * iz;
+          const Eigen::Vector2d r2(c1.fx * (xn - un_obs.x()), c1.fy * (yn - un_obs.y()));
+          const double wh = huberWeight(r2.norm(), 1.5);
+          Eigen::Matrix<double, 2, 3> Jp;
+          Jp << c1.fx * iz, 0.0, -c1.fx * xn * iz,
+                0.0, c1.fy * iz, -c1.fy * yn * iz;
+          const Eigen::Matrix<double, 2, 3> J = Jp * R_1w[kf_idx];
+          H.noalias() += wh * (J.transpose() * J);
+          g.noalias() += wh * (J.transpose() * r2);
+        };
+        accumObs(tp.ref_kf, tp.ref_un);
+        for (const auto& h : hits) accumObs(metas[(size_t)h.job_idx].kf, h.un_meas);
+        H.diagonal().array() += 1e-6;
+        const Eigen::Vector3d dX = H.ldlt().solve(-g);
+        if (!dX.allFinite() || dX.norm() > 0.15) { gn_ok = false; break; }
+        X_check += dX;
+        if (dX.norm() < 1e-6) break;
+      }
+      if (!gn_ok || !X_check.allFinite() || (X_check - wp.X).norm() > 0.05) {
+        X_check = wp.X;
+      }
+
+      int track_accepted = 0;
+      for (const auto& h : hits) {
+        const auto& jm = metas[(size_t)h.job_idx];
+        const Eigen::Vector3d xc = R_1w[jm.kf] * X_check + t_1w[jm.kf];
+        if (!xc.allFinite() || xc.z() < 0.06 || xc.z() > 6.0) continue;
+        const Camera& c1 = cam1_kf[jm.kf];
+        const double err_hi = std::hypot(c1.fx * jm.sc * (xc.x() / xc.z() - h.un_meas.x()),
+                                         c1.fy * jm.sc * (xc.y() / xc.z() - h.un_meas.y()));
+        if (!std::isfinite(err_hi) || (err_hi > 2.8 && err_hi > jm.orig_rerr_hi * 0.90)) continue;
+        WideObs& wo = wp.obs[(size_t)jm.obs_idx];
+        wo.un_x = h.un_meas.x();
+        wo.un_y = h.un_meas.y();
+        wo.has_aniso_cov = false;
+        wo.zncc_refined = true;
+        shift_list.push_back(h.shift_from_orig_hi);
+        ++track_accepted;
+      }
+
+      if (track_accepted > 0) {
+        WideObs& wref = wp.obs[(size_t)tp.ref_obs_idx];
+        wref.has_aniso_cov = false;
+        wref.zncc_refined = true;
+        ++out_tracks_polished;
+        out_obs_polished += track_accepted + 1;
+        if (track_accepted >= 2) {
+          wp.X = X_check;
+          // Prune unpolished ALIKED outlier obs (>4.0 px hi-res) on ZNCC-verified tracks.
+          std::vector<WideObs> cleaned;
+          cleaned.reserve(wp.obs.size());
+          for (const auto& ob : wp.obs) {
+            if (ob.zncc_refined || ob.kf < 0 || ob.kf >= M || kf_to_img[ob.kf] < 0) {
+              cleaned.push_back(ob);
+              continue;
+            }
+            const Eigen::Vector3d xc = R_1w[ob.kf] * wp.X + t_1w[ob.kf];
+            if (!xc.allFinite() || xc.z() <= 0.05) { ++out_obs_pruned; continue; }
+            const Camera& c1 = cam1_kf[ob.kf];
+            const double sc = double(kfs[ob.kf]->wide_luma_scale);
+            const double err_hi = std::hypot(c1.fx * sc * (xc.x() / xc.z() - ob.un_x),
+                                             c1.fy * sc * (xc.y() / xc.z() - ob.un_y));
+            if (std::isfinite(err_hi) && err_hi <= 4.0) {
+              cleaned.push_back(ob);
+            } else {
+              ++out_obs_pruned;
+            }
+          }
+          if (cleaned.size() >= 2) {
+            wp.obs = std::move(cleaned);
+          }
+        }
+      }
+    }
+
+    double med_shift = 0.0;
+    if (!shift_list.empty()) {
+      const size_t mid = shift_list.size() / 2;
+      std::nth_element(shift_list.begin(), shift_list.begin() + mid, shift_list.end());
+      med_shift = shift_list[mid];
+    }
+    const double rms_after = computeWideRawRmsHiPx(kfs, cam1, R_cw, t_cw, wide_points);
+    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    GBALOG("Wide ALIKED 1920x1440 ZNCC polish: tracks=%d/%zu obs=%d/%zu pruned=%d medShift=%.2fpx rmsHi=%.3f->%.3fpx (%.2fs)",
+           out_tracks_polished, wp_order.size(), out_obs_polished, jobs.size(), out_obs_pruned,
+           med_shift, rms_before, rms_after, dt_s);
+  }
+
+  /// Strict 1-to-1 3D spatial-hash + mutual reprojection coupling between Wide tracks and UW BaPoints.
+  /// Couples `wp.parent_pt_idx = best_uw` ONLY when BOTH `||wp.X - uw.X|| <= 8 mm`, they share >= 1 KF,
+  /// AND mutual median reprojection error (`uw.X -> Wide` and `wp.X -> UW`) is <= 1.35 canonical px.
+  static void coupleWideTracksToUwPoints(
+      const std::vector<const Keyframe*>& kfs,
+      const std::vector<std::vector<float>>& work_un,
+      const Camera& cam0,
+      const Camera& cam1,
+      const std::vector<Eigen::Matrix3d>& R_cw,
+      const std::vector<Eigen::Vector3d>& t_cw,
+      const std::vector<BaPoint>& points,
+      std::vector<WideBaPoint>& wide_points,
+      std::vector<uint8_t>& out_uw_claimed,
+      int& out_coupled) {
+    out_coupled = 0;
+    out_uw_claimed.assign(points.size(), 0u);
+    if (kfs.empty() || points.empty() || wide_points.empty() || cam1.fx <= 10.0) return;
+
+    const int M = (int)kfs.size();
+    std::vector<Camera> cam0_kf((size_t)M, cam0);
+    std::vector<Camera> cam1_kf((size_t)M, cam1);
+    std::vector<Eigen::Matrix3d> R_1w((size_t)M, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> t_1w((size_t)M, Eigen::Vector3d::Zero());
+    for (int i = 0; i < M; ++i) {
+      const Keyframe& kf = *kfs[i];
+      cam0_kf[i] = cam0.withFocusCorrection(kf.cam0_fx_sc, kf.cam0_fy_sc, kf.cam0_dcx, kf.cam0_dcy);
+      if (kf.has_wide) {
+        R_1w[i] = kf.wide_R_10 * R_cw[i];
+        t_1w[i] = kf.wide_R_10 * t_cw[i] + kf.wide_t_10;
+        cam1_kf[i] = cam1.withFocusCorrection(kf.wide_fx_sc, kf.wide_fy_sc, kf.wide_dcx, kf.wide_dcy);
+      }
+    }
+
+    constexpr double kCellM = 0.008;  // 8 mm spatial hash cells
+    constexpr double kInvCell = 1.0 / kCellM;
+    auto hashCell = [](int64_t ix, int64_t iy, int64_t iz) -> uint64_t {
+      return (uint64_t(ix) * 73856093ULL) ^ (uint64_t(iy) * 19349663ULL) ^ (uint64_t(iz) * 83492791ULL);
+    };
+
+    std::unordered_map<uint64_t, std::vector<int>> grid;
+    grid.reserve(points.size() * 2);
+    for (int pi = 0; pi < (int)points.size(); ++pi) {
+      const auto& pt = points[pi];
+      if (!pt.valid || !pt.X.allFinite() || pt.obs.size() < 2) continue;
+      const int64_t ix = (int64_t)std::floor(pt.X.x() * kInvCell);
+      const int64_t iy = (int64_t)std::floor(pt.X.y() * kInvCell);
+      const int64_t iz = (int64_t)std::floor(pt.X.z() * kInvCell);
+      grid[hashCell(ix, iy, iz)].push_back(pi);
+    }
+
+    std::vector<uint8_t> wp_kf_seen((size_t)M, 0u);
+    std::vector<double> errs;
+    errs.reserve(32);
+
+    auto medianErr = [&](std::vector<double>& v) -> double {
+      if (v.empty()) return 1e9;
+      const size_t mid = v.size() / 2;
+      std::nth_element(v.begin(), v.begin() + mid, v.end());
+      return v[mid];
+    };
+
+    for (auto& wp : wide_points) {
+      if (!wp.valid || !wp.X.allFinite() || wp.obs.size() < 2 || wp.parent_pt_idx >= 0) continue;
+      const int64_t cx = (int64_t)std::floor(wp.X.x() * kInvCell);
+      const int64_t cy = (int64_t)std::floor(wp.X.y() * kInvCell);
+      const int64_t cz = (int64_t)std::floor(wp.X.z() * kInvCell);
+
+      for (const auto& ob : wp.obs) {
+        if (ob.kf >= 0 && ob.kf < M) wp_kf_seen[(size_t)ob.kf] = 1u;
+      }
+
+      int best_pi = -1;
+      double best_score = 1e9;
+      for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dz = -1; dz <= 1; ++dz) {
+            auto it = grid.find(hashCell(cx + dx, cy + dy, cz + dz));
+            if (it == grid.end()) continue;
+            for (int pi : it->second) {
+              if (out_uw_claimed[(size_t)pi]) continue;
+              const BaPoint& pt = points[pi];
+              const double d3 = (wp.X - pt.X).norm();
+              if (d3 > 0.008) continue;
+
+              int shared_kfs = 0;
+              for (const auto& uob : pt.obs) {
+                if (uob.kf >= 0 && uob.kf < M && wp_kf_seen[(size_t)uob.kf]) ++shared_kfs;
+              }
+              if (shared_kfs < 1) continue;
+
+              // Forward check: UW landmark projects within <= 1.35 canonical px of Wide obs.
+              errs.clear();
+              for (const auto& wob : wp.obs) {
+                if (wob.kf < 0 || wob.kf >= M || !kfs[wob.kf]->has_wide) continue;
+                const Eigen::Vector3d xc1 = R_1w[wob.kf] * pt.X + t_1w[wob.kf];
+                if (xc1.z() <= 0.05) continue;
+                const Camera& c1 = cam1_kf[wob.kf];
+                const double e = std::hypot(c1.fx * (xc1.x() / xc1.z() - wob.un_x),
+                                            c1.fy * (xc1.y() / xc1.z() - wob.un_y));
+                if (std::isfinite(e)) errs.push_back(e);
+              }
+              if (errs.size() < 2) continue;
+              const double med_w = medianErr(errs);
+              if (med_w > 1.35) continue;
+
+              // Reverse check: Wide landmark projects within <= 1.35 canonical px of UW obs.
+              errs.clear();
+              for (const auto& uob : pt.obs) {
+                if (uob.kf < 0 || uob.kf >= M || uob.kp < 0 || uob.kp * 2 + 1 >= (int)work_un[uob.kf].size()) continue;
+                const Eigen::Vector3d xc0 = R_cw[uob.kf] * wp.X + t_cw[uob.kf];
+                if (xc0.z() <= 0.05) continue;
+                const Camera& c0 = cam0_kf[uob.kf];
+                const double e = std::hypot(c0.fx * (xc0.x() / xc0.z() - double(work_un[uob.kf][uob.kp * 2])),
+                                            c0.fy * (xc0.y() / xc0.z() - double(work_un[uob.kf][uob.kp * 2 + 1])));
+                if (std::isfinite(e)) errs.push_back(e);
+              }
+              if (errs.size() < 2) continue;
+              const double med_u = medianErr(errs);
+              if (med_u > 1.35) continue;
+
+              const double sc = med_w + med_u + 100.0 * d3;
+              if (sc < best_score) {
+                best_score = sc;
+                best_pi = pi;
+              }
+            }
+          }
+        }
+      }
+
+      for (const auto& ob : wp.obs) {
+        if (ob.kf >= 0 && ob.kf < M) wp_kf_seen[(size_t)ob.kf] = 0u;
+      }
+
+      if (best_pi >= 0) {
+        wp.parent_pt_idx = best_pi;
+        out_uw_claimed[(size_t)best_pi] = 1u;
+        ++out_coupled;
+      }
+    }
+    GBALOG("Wide<->UW 3D stereo coupling: %d Wide ALIKED tracks coupled onto UW landmarks", out_coupled);
+  }
+
   /// Full-resolution Wide (1920x1440, cam1) dense multi-view ZNCC track building:
   /// Projects ALL converged Pass-1 3D points (not just keypoints that had live stereo depth at
   /// capture!) into EVERY viewing Wide KF carrying `wide_luma` (<= 45 deg, depth 0.08..2.5 m),
@@ -7176,7 +7846,7 @@ private:
         for (int wi : coupled_wide_by_lp[(size_t)lp]) {
           const auto& wp = (*wide_points)[wi];
           for (const auto& wob : wp.obs) {
-            const double w_eff = wide_base_w * (wob.in_roi ? 1.20 : 1.0);
+            const double w_eff = wide_base_w * (wob.in_roi ? 1.20 : 1.0) * (wob.zncc_refined ? 1.20 : 1.0);
             const double wide_f_ratio = std::clamp(cam1_kf[wob.kf].fx / std::max(100.0, cam.fx), 1.0, 2.5);
             terms.push_back({lp, wob.kf, true,
                              wob.un_x, wob.un_y,
@@ -7207,12 +7877,15 @@ private:
                              cam1_kf[ob.kf].fx, cam1_kf[ob.kf].fy,
                              W00, W01, W11, huber_px * wide_base_w, 0.0, 0.0});
           } else {
-            const double w_eff = wide_base_w * (ob.in_roi ? 1.20 : 1.0);
+            const double w_eff = wide_base_w * (ob.in_roi ? 1.20 : 1.0) * (ob.zncc_refined ? 1.20 : 1.0);
             const double wide_f_ratio = std::clamp(cam1_kf[ob.kf].fx / std::max(100.0, cam.fx), 1.0, 2.5);
+            const double h_delta = ob.zncc_refined
+                ? (std::max(0.85, huber_px) * wide_base_w)
+                : (1.2 * wide_f_ratio * w_eff);
             terms.push_back({pt_local, ob.kf, true,
                              ob.un_x, ob.un_y,
                              cam1_kf[ob.kf].fx, cam1_kf[ob.kf].fy,
-                             w_eff, 0.0, w_eff, 1.2 * wide_f_ratio * w_eff, 0.0, 0.0});
+                             w_eff, 0.0, w_eff, h_delta, 0.0, 0.0});
           }
         }
       }
@@ -7249,13 +7922,20 @@ private:
     }
 
     // Precompute IMU gravity vectors in each camera frame (unbiased accel gravity when VI-BA active).
+    // When real 480 Hz IMU gravity priors are active (`grav_kfs >= 6`), do NOT constrain non-IMU
+    // KFs against the drifted live VIO Z-axis — let visual tracks + 480 Hz gyro edges lock them
+    // cleanly to the IMU-grounded keyframes without fighting the true gravity alignment.
+    const bool use_imu_grav_only = (imu_priors && imu_priors->active && imu_priors->grav_kfs >= 6);
     std::vector<Eigen::Vector3d> grav_meas((size_t)M);
+    std::vector<uint8_t> grav_active((size_t)M, 0u);
     for (int i = 0; i < M; ++i) {
       if (imu_priors && imu_priors->active &&
           i < (int)imu_priors->has_grav_prior.size() && imu_priors->has_grav_prior[(size_t)i]) {
         grav_meas[i] = imu_priors->grav_cam[(size_t)i];
-      } else {
+        grav_active[(size_t)i] = 1u;
+      } else if (!use_imu_grav_only) {
         grav_meas[i] = R_cw_vio[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
+        grav_active[(size_t)i] = 1u;
       }
     }
     const double inv_sig_g = (opt.grav_sigma_rad > 1e-6) ? (1.0 / opt.grav_sigma_rad) : 0.0;
@@ -7342,7 +8022,7 @@ private:
       }
       if (inv_sig_g > 0.0) {
         for (int i = 0; i < M; ++i) {
-          if (pose_slot[i] < 0) continue;
+          if (pose_slot[i] < 0 || !grav_active[(size_t)i]) continue;
           const Eigen::Vector3d eg = (Rv[i] * Eigen::Vector3d(0.0, 0.0, 1.0) - grav_meas[i]) * inv_sig_g;
           cost += huberCost(eg.norm(), kPriorHuber);
         }
@@ -7728,7 +8408,7 @@ private:
       if (inv_sig_g > 0.0) {
         for (int i = 0; i < M; ++i) {
           const int si = pose_slot[i];
-          if (si < 0) continue;
+          if (si < 0 || !grav_active[(size_t)i]) continue;
           const Eigen::Vector3d g_cur = cur_R[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
           const Eigen::Vector3d eg = (g_cur - grav_meas[i]) * inv_sig_g;
           const double wg = huberWeight(eg.norm(), kPriorHuber);

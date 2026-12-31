@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Base64
 import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -1330,6 +1331,99 @@ object PcOffloadClient {
                 if (model.deskMadMm.isFinite()) model.deskMadMm else model.residualMadMm,
                 elapsed, gpu,
             ),
+        )
+    }
+
+    data class PcPreScanBaResponse(
+        val lockBlob: ByteArray,
+        val lockedKfs: Int,
+        val lockedPoints: Int,
+        val summary: String,
+        val jsonReport: String?,
+        val gpu: String,
+        val elapsedSec: Double,
+    )
+
+    /**
+     * Streams a Pre-Scan `ba_snapshot.bin` directly to `POST /prescan_ba` on the PC CUDA worker
+     * for full ALIKED + LightGlue+ + Wide 6-DoF Pre-Scan BA Lock.
+     * Fails fast (1.5 s probe, instant skip when `activeJobs > 0` or HTTP 503) so the caller can
+     * transparently fall back to the 1 s on-phone Pre-Scan BA Lock without stalling capture.
+     */
+    fun solvePreScanBaOnPc(
+        snapFile: File,
+        rawBaseUrl: String,
+        maxKp: Int = 768,
+    ): PcPreScanBaResponse {
+        val (baseUrl, health) = resolveReachableEndpoint(rawBaseUrl, timeoutMs = 1500)
+        if (!health.reachable) {
+            throw IOException("PC worker unreachable (${health.error ?: "offline"})")
+        }
+        if (!health.ok) {
+            throw IOException("PC worker not ready (${health.shortSummary()})")
+        }
+        if (health.activeJobs > 0) {
+            throw IOException("PC worker busy (${health.activeJobs} active job)")
+        }
+
+        val conn = (URL("$baseUrl/prescan_ba").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 5_000
+            readTimeout = 120_000
+            setFixedLengthStreamingMode(snapFile.length())
+            setRequestProperty("Content-Type", "application/octet-stream")
+            setRequestProperty("X-Max-Kp", maxKp.coerceIn(512, 1536).toString())
+        }
+        val body = try {
+            conn.outputStream.use { os ->
+                BufferedInputStream(snapFile.inputStream(), 64 * 1024).use { ins ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        os.write(buf, 0, n)
+                    }
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                val errMsg = runCatching { JSONObject(text).optString("error") }.getOrNull().orEmpty()
+                throw IOException(errMsg.ifBlank { "PC Pre-Scan BA HTTP $code: ${text.take(160)}" })
+            }
+            text
+        } finally {
+            conn.disconnect()
+        }
+
+        val j = JSONObject(body)
+        if (!j.optBoolean("ok", false)) {
+            throw IOException(j.optString("error", "PC CUDA Pre-Scan BA rejected"))
+        }
+        val b64 = j.optString("lock_blob_b64", "")
+        if (b64.isBlank()) {
+            throw IOException("PC Pre-Scan BA response missing lock_blob_b64")
+        }
+        val blob = Base64.decode(b64, Base64.DEFAULT)
+        if (blob.size < 20) {
+            throw IOException("PC Pre-Scan BA lock blob too small (${blob.size} bytes)")
+        }
+        val gpu = j.optString("gpu", "PC CUDA")
+        val elapsed = j.optDouble("elapsed_s", 0.0)
+        val metricsJson = j.optJSONObject("metrics")?.toString()
+        val summary = j.optString("summary", "").ifBlank {
+            String.format(Locale.US, "PC-CUDA %d KFs · %d pts in %.1fs (%s)", j.optInt("locked_kfs", 0), j.optInt("locked_points", 0), elapsed, gpu)
+        }
+        return PcPreScanBaResponse(
+            lockBlob = blob,
+            lockedKfs = j.optInt("locked_kfs", 0),
+            lockedPoints = j.optInt("locked_points", 0),
+            summary = summary,
+            jsonReport = metricsJson,
+            gpu = gpu,
+            elapsedSec = elapsed,
         )
     }
 

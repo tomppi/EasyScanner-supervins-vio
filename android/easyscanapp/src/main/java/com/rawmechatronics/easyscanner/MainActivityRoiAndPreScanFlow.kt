@@ -830,33 +830,107 @@ internal fun MainActivity.runPreScanBaLockAsync(
         onDone?.invoke(null)
         return
     }
+    val pcUrl = settings?.pcWorkerUrl?.trim().orEmpty()
+    val tryPcPreScan = pcUrl.isNotBlank()
     preScanBaLocking = true
-    ScanFlightLog.act("PRESCAN_BA", "Starting Pre-Scan 6-DoF BA Lock ($kfsBefore KFs)")
-    banner("LOCKING 3D MAP (6-DoF BA)\nOptimizing $kfsBefore pre-scan keyframes…")
-    status("Locking 3D map with 6-DoF BA ($kfsBefore KFs)…")
+    ScanFlightLog.act(
+        "PRESCAN_BA",
+        "Starting Pre-Scan 6-DoF BA Lock ($kfsBefore KFs${if (tryPcPreScan) ", PC CUDA preferred" else ""})",
+    )
+    banner(
+        if (tryPcPreScan) {
+            "LOCKING 3D MAP (PC CUDA BA)\nOptimizing $kfsBefore pre-scan keyframes on PC GPU…"
+        } else {
+            "LOCKING 3D MAP (6-DoF BA)\nOptimizing $kfsBefore pre-scan keyframes…"
+        },
+    )
+    status(
+        if (tryPcPreScan) "Locking 3D map with PC CUDA BA ($kfsBefore KFs)…"
+        else "Locking 3D map with 6-DoF BA ($kfsBefore KFs)…",
+    )
     syncVioPointsAndPreScanUi()
     renderWizard()
 
     Thread({
-        val res = cur.lockPreScanMapWithGlobalBa()
+        var solvedOnPc = false
+        var pcElapsed = 0.0
+        var res: VioRunner.PreScanBaLockResult? = null
+        if (tryPcPreScan) {
+            val snapDir = File(cacheDir, "prescan_ba_tmp")
+            val snapFile = File(snapDir, "ba_snapshot.bin")
+            try {
+                val exported = cur.exportPreScanSnapshotForPc(snapFile)
+                if (exported != null) {
+                    val pcResp = PcOffloadClient.solvePreScanBaOnPc(snapFile, pcUrl)
+                    val applied = cur.applyExternalPreScanBaLock(
+                        lockBlob = pcResp.lockBlob,
+                        export = exported,
+                        pcSummary = pcResp.summary,
+                        jsonReport = pcResp.jsonReport,
+                    )
+                    if (applied.accepted) {
+                        res = applied
+                        solvedOnPc = true
+                        pcElapsed = pcResp.elapsedSec
+                    } else if (applied.summary?.contains("restarted") == true ||
+                        applied.summary?.contains("cleared") == true
+                    ) {
+                        // VIO rebooted or user cleared map during PC solve — do not lock stale state.
+                        res = applied
+                    } else {
+                        ScanFlightLog.warn(
+                            "PRESCAN_BA",
+                            "PC Pre-Scan BA apply skipped (${applied.summary}); falling back to on-phone BA",
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                ScanFlightLog.warn(
+                    "PRESCAN_BA",
+                    "PC Pre-Scan BA unavailable (${t.message ?: t.javaClass.simpleName}); falling back to on-phone BA",
+                )
+            } finally {
+                runCatching { snapFile.delete() }
+            }
+        }
+        if (res == null) {
+            if (tryPcPreScan) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && preScanBaLocking) {
+                        banner("LOCKING 3D MAP (ON-PHONE BA)\nOptimizing $kfsBefore pre-scan keyframes…")
+                        status("PC unavailable — locking 3D map on phone ($kfsBefore KFs)…")
+                    }
+                }
+            }
+            res = cur.lockPreScanMapWithGlobalBa()
+        }
+        val finalRes = res
         runOnUiThread {
             preScanBaLocking = false
             if (isFinishing || isDestroyed) return@runOnUiThread
             banner(null)
-            if (res.accepted) {
+            if (finalRes.accepted) {
                 preScanPhotoSession?.paused = true
-                val msg = "✓ 3D Map BA-Locked (${res.lockedKfs} KFs · ${res.lockedPoints} pts)"
+                val msg = if (solvedOnPc) {
+                    String.format(
+                        java.util.Locale.US,
+                        "✓ 3D Map PC-CUDA Locked (%d KFs · %d pts · %.1fs)",
+                        finalRes.lockedKfs, finalRes.lockedPoints, pcElapsed,
+                    )
+                } else {
+                    "✓ 3D Map BA-Locked (${finalRes.lockedKfs} KFs · ${finalRes.lockedPoints} pts)"
+                }
                 status("$msg — tap Start Scan to sweep with laser")
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             } else {
-                val reason = res.summary?.takeIf { it.isNotBlank() } ?: "rejected"
+                val reason = finalRes.summary?.takeIf { it.isNotBlank() } ?: "rejected"
                 val msg = "Pre-Scan BA Lock failed: $reason"
                 status(msg)
                 Toast.makeText(this, "$msg — orbit more smoothly or Clear & retry", Toast.LENGTH_LONG).show()
             }
             syncVioPointsAndPreScanUi()
             renderWizard()
-            onDone?.invoke(res)
+            onDone?.invoke(finalRes)
         }
     }, "prescan-ba-lock").start()
 }

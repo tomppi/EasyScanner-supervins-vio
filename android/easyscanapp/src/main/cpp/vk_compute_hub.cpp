@@ -4535,10 +4535,10 @@ bool VkComputeHub::runUwPlaneGatePhase1(
   for (size_t k = static_cast<size_t>(cfg.uwVLen); k < vBytes; ++k) dstV[k] = 0u;
 
   std::memcpy(impl_->buf_uw_jobs.mapped, jobs.data(), jobBytes);
-  impl_->flushBuf(impl_->buf_uw_y);
-  impl_->flushBuf(impl_->buf_uw_u);
-  impl_->flushBuf(impl_->buf_uw_v);
-  impl_->flushBuf(impl_->buf_uw_jobs);
+  impl_->flushBufRange(impl_->buf_uw_y, 0u, yBytes);
+  impl_->flushBufRange(impl_->buf_uw_u, 0u, uBytes);
+  impl_->flushBufRange(impl_->buf_uw_v, 0u, vBytes);
+  impl_->flushBufRange(impl_->buf_uw_jobs, 0u, jobBytes);
 
   const GpuBuf* bufs[5] = {
       &impl_->buf_uw_y,
@@ -4617,7 +4617,7 @@ bool VkComputeHub::runUwPlaneGatePhase1(
   }
   flightLogRecovered("vk_uw_gate_mtx", "UW_GATE", "runUwPlaneGatePhase1 GPU dispatch succeeded");
   flightLogRecovered("vk_uw_gate_sub", "UW_GATE", "runUwPlaneGatePhase1 GPU dispatch succeeded");
-  impl_->invalidateBuf(impl_->buf_uw_res);
+  impl_->invalidateBufRange(impl_->buf_uw_res, 0u, resBytes);
 
   out_results.resize(rawCount);
   std::memcpy(out_results.data(), impl_->buf_uw_res.mapped, resBytes);

@@ -619,6 +619,37 @@ inline void trimMeshByDensity(
         }
     }
 
+    // Strip jagged sawtooth ear/fin triangles along trimmed open borders (triangles with >= 2
+    // boundary edges). Has zero effect on closed watertight meshes (which have 0 boundary edges).
+    for (int earPass = 0; earPass < 3 && mesh.tris.size() > 64; ++earPass) {
+        std::unordered_map<uint64_t, uint32_t> edgeCount;
+        edgeCount.reserve(mesh.tris.size() * 2);
+        auto eKey = [](uint32_t a, uint32_t b) -> uint64_t {
+            if (a > b) std::swap(a, b);
+            return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
+        };
+        for (const auto& t : mesh.tris) {
+            ++edgeCount[eKey(t[0], t[1])];
+            ++edgeCount[eKey(t[1], t[2])];
+            ++edgeCount[eKey(t[2], t[0])];
+        }
+        std::vector<std::array<uint32_t, 3>> keptTris;
+        keptTris.reserve(mesh.tris.size());
+        size_t stripped = 0;
+        for (const auto& t : mesh.tris) {
+            const int bEdges = (edgeCount[eKey(t[0], t[1])] == 1u ? 1 : 0)
+                             + (edgeCount[eKey(t[1], t[2])] == 1u ? 1 : 0)
+                             + (edgeCount[eKey(t[2], t[0])] == 1u ? 1 : 0);
+            if (bEdges >= 2) {
+                ++stripped;
+            } else {
+                keptTris.push_back(t);
+            }
+        }
+        if (stripped == 0 || keptTris.size() < 32) break;
+        mesh.tris.swap(keptTris);
+    }
+
     // Compact vertices (remove hanging unreferenced vertices).
     std::vector<uint32_t> remap(mesh.verts.size(), UINT32_MAX);
     std::vector<MeshVertex> compact;
@@ -998,8 +1029,8 @@ inline void estimateCameraOrientedNormals(
     const float originZ = rz.second;
     const float spanM = std::max({ rx.first, ry.first, rz.first, 0.02f });
     const float rScale = std::clamp(radiusScale, 0.4f, 4.0f);
-    // Fine adaptive voxel width (0.75 mm .. 8.0 mm) with exact closest-k=32 selection (zero per-cell striding).
-    const float cellM = std::clamp((spanM / 250.0f) * rScale, 0.75e-3f, 8.0e-3f);
+    // Fine adaptive voxel width (0.25 mm .. 8.0 mm) with exact closest-k=32 selection (zero per-cell striding).
+    const float cellM = std::clamp((spanM / 250.0f) * rScale, 0.25e-3f, 8.0e-3f);
     const float invCell = 1.0f / cellM;
     const float rMax = 2.0f * cellM;
     const float maxR2 = rMax * rMax;

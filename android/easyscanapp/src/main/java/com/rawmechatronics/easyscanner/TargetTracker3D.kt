@@ -1540,7 +1540,12 @@ class TargetTracker3D {
             pad3dM: Double,
             padPx: Int,
             outRect4: IntArray,
+            outDepthMm2: DoubleArray? = null,
         ): Int {
+            if (outDepthMm2 != null && outDepthMm2.size >= 2) {
+                outDepthMm2[0] = 0.0
+                outDepthMm2[1] = 0.0
+            }
             if (fx <= 10.0 || fy <= 10.0 || w <= 0 || h <= 0 || outRect4.size < 4) return -1
             val cosY = cos(a.yawRad)
             val sinY = sin(a.yawRad)
@@ -1584,6 +1589,21 @@ class TargetTracker3D {
             }
 
             val nearZ = 0.05
+            if (outDepthMm2 != null && outDepthMm2.size >= 2) {
+                var minZ = Double.POSITIVE_INFINITY
+                var maxZ = Double.NEGATIVE_INFINITY
+                for (k in 0 until 8) {
+                    val zk = camZ[k]
+                    if (zk.isFinite()) {
+                        if (zk < minZ) minZ = zk
+                        if (zk > maxZ) maxZ = zk
+                    }
+                }
+                if (minZ.isFinite() && maxZ.isFinite() && maxZ > nearZ) {
+                    outDepthMm2[0] = minZ.coerceAtLeast(nearZ) * 1000.0
+                    outDepthMm2[1] = maxZ * 1000.0
+                }
+            }
             var minU = Double.POSITIVE_INFINITY
             var minV = Double.POSITIVE_INFINITY
             var maxU = Double.NEGATIVE_INFINITY

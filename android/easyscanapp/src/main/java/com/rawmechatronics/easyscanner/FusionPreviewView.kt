@@ -23,10 +23,123 @@ import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+/**
+ * Zero-GC coarse 3D spatial voxel deduplicator for the live AR laser overlay (unit-testable on JVM).
+ *
+ * Keeps at most one representative world point per [voxelSizeM] cube (default `3.5 mm`) up to
+ * [maxVoxels] unique cells (`131,072` cells ~= `1.60 m^2` of scanned surface), so re-sweeping the
+ * same area consumes zero new GPU slots and painted coarse laser lines remain visible for the
+ * entire scan at a tiny fraction of raw 4K point-cloud cost.
+ */
+internal class CoarseVoxelCloud(
+    val voxelSizeM: Float = DEFAULT_VOXEL_SIZE_M,
+    val maxVoxels: Int = MAX_COARSE_VOXELS,
+) {
+    private val invVoxel: Float = 1f / voxelSizeM.coerceAtLeast(1e-4f)
+    private val hashCap: Int = run {
+        var c = 1024
+        val want = max(1024, maxVoxels * 2)
+        while (c < want && c < (1 shl 22)) c = c shl 1
+        c
+    }
+    private val hashMask: Int = hashCap - 1
+    private val hashEpoch = IntArray(hashCap)
+    private val hashKey = LongArray(hashCap)
+    private var epoch = 1
+
+    /** Flat `[x0, y0, z0, ...]` CPU mirror of every unique occupied voxel for instant EGL restore. */
+    val pointsXyz = FloatArray(maxVoxels * 3)
+    var count: Int = 0
+        private set
+    var totalSeenPoints: Int = 0
+        private set
+
+    fun reset() {
+        if (epoch == Int.MAX_VALUE) {
+            hashEpoch.fill(0)
+            epoch = 1
+        } else {
+            epoch++
+        }
+        count = 0
+        totalSeenPoints = 0
+    }
+
+    /**
+     * Ingests interleaved world-metre coordinates `[x, y, z, ...]` in `[startFloat, endFloat)` and
+     * writes only newly discovered coarse voxels into [outNewFloats] (if non-null).
+     * Returns the number of newly added voxels.
+     */
+    fun ingest(
+        worldPts: FloatArray,
+        startFloat: Int = 0,
+        endFloat: Int = worldPts.size,
+        outNewFloats: FloatArray? = null,
+    ): Int {
+        val lim = min(endFloat, worldPts.size)
+        val outMaxPts = if (outNewFloats != null) outNewFloats.size / 3 else Int.MAX_VALUE
+        var added = 0
+        var i = startFloat
+        while (i + 2 < lim) {
+            val x = worldPts[i]
+            val y = worldPts[i + 1]
+            val z = worldPts[i + 2]
+            i += 3
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+            totalSeenPoints++
+            if (count >= maxVoxels || added >= outMaxPts) continue
+
+            val vx = floor((x * invVoxel).toDouble()).toInt()
+            val vy = floor((y * invVoxel).toDouble()).toInt()
+            val vz = floor((z * invVoxel).toDouble()).toInt()
+            val key = ((vx + COORD_BIAS).toLong() and COORD_MASK) or
+                (((vy + COORD_BIAS).toLong() and COORD_MASK) shl 21) or
+                (((vz + COORD_BIAS).toLong() and COORD_MASK) shl 42)
+
+            val h = key * HASH_MUL
+            var slot = ((h xor (h ushr 32)).toInt()) and hashMask
+            var found = false
+            while (hashEpoch[slot] == epoch) {
+                if (hashKey[slot] == key) {
+                    found = true
+                    break
+                }
+                slot = (slot + 1) and hashMask
+            }
+            if (found) continue
+
+            hashEpoch[slot] = epoch
+            hashKey[slot] = key
+            val dst = count * 3
+            pointsXyz[dst] = x
+            pointsXyz[dst + 1] = y
+            pointsXyz[dst + 2] = z
+            count++
+            if (outNewFloats != null) {
+                val od = added * 3
+                outNewFloats[od] = x
+                outNewFloats[od + 1] = y
+                outNewFloats[od + 2] = z
+            }
+            added++
+        }
+        return added
+    }
+
+    companion object {
+        const val DEFAULT_VOXEL_SIZE_M = 0.0035f
+        const val MAX_COARSE_VOXELS = 131_072
+        private const val COORD_BIAS = 1 shl 20
+        private const val COORD_MASK = 0x1FFFFFL
+        private const val HASH_MUL = -7046029254386353131L // 0x9E3779B97F4A7C15
+    }
+}
 
 /**
  * Pure-Kotlin geometry/bounds tracker for the live Fusion 3D coverage preview (unit-testable on JVM).
@@ -295,6 +408,7 @@ class FusionPreviewView @JvmOverloads constructor(
 
     private val queue = ConcurrentLinkedQueue<PendingBatch>()
     private val totalCapturedPointsAtomic = AtomicInteger(0)
+    private val coarseVoxelCountAtomic = AtomicInteger(0)
     private val totalKeyframesAtomic = AtomicInteger(0)
     private val displayDensity = resources.displayMetrics.density.coerceAtLeast(1f)
 
@@ -311,22 +425,25 @@ class FusionPreviewView @JvmOverloads constructor(
             requestRender()
         }
 
+    /** True during active laser capture so all 3D minimap trajectory/frustum/orbit work is skipped. */
+    @Volatile var minimapSuspended: Boolean = false
+
     @Volatile var viewMode: ViewMode = ViewMode.MINI_ORBIT
         private set
 
     /** Target AR overlay cadence in Hz (synced to camera target FPS, default 30 Hz — never 120 Hz). */
     @Volatile var targetArFps: Int = FusionArThrottle.DEFAULT_AR_FPS
+    @Volatile var targetOrbitFps: Int = FusionArThrottle.DEFAULT_AR_FPS
 
     private val renderer = PreviewRenderer(
         queue = queue,
         displayDensity = displayDensity,
         getViewMode = { viewMode },
+        isMinimapSuspended = { minimapSuspended },
         getSensorOrientation = { sensorOrientation },
         getArPose = { k4, d5, wh2 -> arPoseProvider?.invoke(k4, d5, wh2) },
         getArCalibration = { k4, d5, wh2 -> arCalibrationProvider?.invoke(k4, d5, wh2) == true },
-        onCloudLost = { lostPts ->
-            totalCapturedPointsAtomic.updateAndGet { cur -> (cur - lostPts).coerceAtLeast(0) }
-        },
+        onCoarseVoxelCountChanged = { c -> coarseVoxelCountAtomic.set(c) },
     )
 
     // --- Dedicated EGL14 render thread state ---
@@ -359,6 +476,8 @@ class FusionPreviewView @JvmOverloads constructor(
 
     val totalCapturedPoints: Int
         get() = totalCapturedPointsAtomic.get()
+    val coarseVoxelCount: Int
+        get() = coarseVoxelCountAtomic.get()
     val totalKeyframes: Int
         get() = totalKeyframesAtomic.get()
 
@@ -535,13 +654,18 @@ class FusionPreviewView @JvmOverloads constructor(
                 requestRender()
             }
         } else {
-            requestRender()
+            val nowNs = System.nanoTime()
+            if (FusionArThrottle.shouldTriggerTick(nowNs, lastPushTickNs, targetOrbitFps)) {
+                lastPushTickNs = nowNs
+                requestRender()
+            }
         }
     }
 
     fun clearPreview() {
         queue.clear()
         totalCapturedPointsAtomic.set(0)
+        coarseVoxelCountAtomic.set(0)
         totalKeyframesAtomic.set(0)
         queueEvent {
             renderer.clear()
@@ -574,8 +698,8 @@ class FusionPreviewView @JvmOverloads constructor(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        // In AR Scan Overlay mode, pass all taps/drags/pinches straight through to OverlayView (3D Scan Box, AF, etc.).
-        if (viewMode == ViewMode.AR_OVERLAY) return false
+        // In AR Scan Overlay mode (or while minimap is suspended during laser capture), pass all touches straight through.
+        if (viewMode == ViewMode.AR_OVERLAY || minimapSuspended) return false
         parent?.requestDisallowInterceptTouchEvent(true)
         taps.onTouchEvent(e)
         when (e.actionMasked) {
@@ -811,10 +935,11 @@ class FusionPreviewView @JvmOverloads constructor(
         private val queue: ConcurrentLinkedQueue<PendingBatch>,
         private val displayDensity: Float,
         private val getViewMode: () -> ViewMode,
+        private val isMinimapSuspended: () -> Boolean,
         private val getSensorOrientation: () -> Int,
         private val getArPose: (DoubleArray, DoubleArray, IntArray) -> RigidPose?,
         private val getArCalibration: (DoubleArray, DoubleArray, IntArray) -> Boolean,
-        private val onCloudLost: (Int) -> Unit,
+        private val onCoarseVoxelCountChanged: (Int) -> Unit,
     ) {
         private var cloudProg = 0
         private var arCloudProg = 0
@@ -846,9 +971,11 @@ class FusionPreviewView @JvmOverloads constructor(
         private var arLocPos = -1
 
         private val stats = FusionPreviewStats()
+        private val coarseCloud = CoarseVoxelCloud(
+            voxelSizeM = CoarseVoxelCloud.DEFAULT_VOXEL_SIZE_M,
+            maxVoxels = MAX_CLOUD_PTS,
+        )
         private var cloudCount = 0
-        private var uploadedCloudPoints = 0
-        private var cloudWriteCursor = 0
         private var cloudGpuCap = MAX_CLOUD_PTS
         private var liveCount = 0
         private var kfCount = 0
@@ -913,9 +1040,10 @@ class FusionPreviewView @JvmOverloads constructor(
             hasLastArDraw = false
         }
 
-        // Small reusable 24 KB direct staging buffer (zero per-frame direct allocations).
+        // Small reusable 24 KB direct staging buffer & CPU scratch array (zero per-frame allocs).
         private val stageFloats = 6144
         private val stageBuf = ByteBuffer.allocateDirect(stageFloats * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        private val newVoxelStage = FloatArray(stageFloats)
         private val frustumLines = FloatArray(18 * 3) // 8 pyramid edges + 1 forward aiming ray = 18 vertices
 
         fun onSurfaceCreated() {
@@ -952,21 +1080,26 @@ class FusionPreviewView @JvmOverloads constructor(
             cloudVbo = ids[0]; liveVbo = ids[1]; kfVbo = ids[2]; frustumVbo = ids[3]
             gridVbo = ids[4]; axesVbo = ids[5]
 
-            // GPU cloud VBO cannot survive full EGL context loss, so reset cloud counts & badge counter;
-            // restore CPU-backed trajectory, live frustum, and live laser so expand/hide never wipes the minimap.
-            val lostPts = uploadedCloudPoints
-            cloudCount = 0
-            uploadedCloudPoints = 0
-            cloudWriteCursor = 0
-            if (lostPts > 0) {
-                stats.resetLaserCloud()
-                onCloudLost(lostPts)
-            }
             lastGridStep = -1f
 
-            // Pre-allocate GPU-resident VBOs (6 MB for 524k laser points, 96 KB for 8k keyframes).
+            // Pre-allocate GPU-resident VBOs (1.5 MB for 131k coarse 3.5 mm voxels, 96 KB for 8k keyframes).
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, cloudGpuCap * 12, null, GLES30.GL_DYNAMIC_DRAW)
+            // Restore CPU-mirrored coarse 3.5 mm voxel cloud so EGL recreate or AR OFF->ON never wipes lines.
+            cloudCount = coarseCloud.count
+            if (cloudCount > 0) {
+                var off = 0
+                val maxChunk = stageFloats / 3
+                while (off < cloudCount) {
+                    val batch = min(cloudCount - off, maxChunk)
+                    stageBuf.clear()
+                    stageBuf.put(coarseCloud.pointsXyz, off * 3, batch * 3)
+                    stageBuf.flip()
+                    GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, off * 12, batch * 12, stageBuf)
+                    off += batch
+                }
+            }
+            onCoarseVoxelCountChanged(cloudCount)
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, kfVbo)
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, MAX_KF_PTS * 12, null, GLES30.GL_DYNAMIC_DRAW)
             if (kfCount > 0) {
@@ -981,8 +1114,8 @@ class FusionPreviewView @JvmOverloads constructor(
                 }
             }
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-            lastPoseCpu?.let { uploadFrustum(it) }
-            lastLiveCpu?.let { uploadLiveLaser(it) }
+            lastPoseCpu?.let { if (!isMinimapSuspended() && getViewMode() != ViewMode.AR_OVERLAY) uploadFrustum(it) }
+            lastLiveCpu?.let { if (!isMinimapSuspended() || cloudCount == 0) uploadLiveLaser(it) }
             invalidateArCache()
         }
 
@@ -1004,9 +1137,9 @@ class FusionPreviewView @JvmOverloads constructor(
 
         fun clear() {
             stats.reset()
+            coarseCloud.reset()
             cloudCount = 0
-            uploadedCloudPoints = 0
-            cloudWriteCursor = 0
+            onCoarseVoxelCountChanged(0)
             liveCount = 0
             kfCount = 0
             hasFrustum = false
@@ -1139,15 +1272,17 @@ class FusionPreviewView @JvmOverloads constructor(
             var latestLive: FloatArray? = null
             var latestPose: RigidPose? = null
             var anyAdded = false
+            val noMinimap = isMinimapSuspended()
+            val arMode = noMinimap || getViewMode() == ViewMode.AR_OVERLAY
 
             while (true) {
                 val b = queue.poll() ?: break
                 if (b.capturedLaser != null && b.capturedLaser.size >= 3) {
-                    uploadCloudChunk(b.capturedLaser)
-                    uploadedCloudPoints += b.capturedLaser.size / 3
-                    stats.recordLaserPoints(b.capturedLaser)
-                    anyAdded = true
-                    cloudVersion++
+                    val added = uploadCoarseCloudChunk(b.capturedLaser)
+                    if (added > 0) {
+                        anyAdded = true
+                        cloudVersion++
+                    }
                 }
                 if (b.liveLaser != null) {
                     latestLive = b.liveLaser
@@ -1155,33 +1290,41 @@ class FusionPreviewView @JvmOverloads constructor(
                 }
                 if (b.pose != null) {
                     latestPose = b.pose
-                    val pr = b.pose.r
-                    val pt = b.pose.t
-                    val cx = -(pr[0] * pt[0] + pr[3] * pt[1] + pr[6] * pt[2]).toFloat()
-                    val cy = -(pr[1] * pt[0] + pr[4] * pt[1] + pr[7] * pt[2]).toFloat()
-                    val cz = -(pr[2] * pt[0] + pr[5] * pt[1] + pr[8] * pt[2]).toFloat()
-                    stats.recordCameraPosition(cx, cy, cz, b.isKeyframe)
-                    if (b.isKeyframe && kfCount < MAX_KF_PTS) {
-                        kfCpu[kfCount * 3] = cx
-                        kfCpu[kfCount * 3 + 1] = cy
-                        kfCpu[kfCount * 3 + 2] = cz
-                        stageBuf.clear()
-                        stageBuf.put(cx).put(cy).put(cz)
-                        stageBuf.flip()
-                        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, kfVbo)
-                        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, kfCount * 12, 12, stageBuf)
-                        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-                        kfCount++
-                        anyAdded = true
+                    if (!noMinimap) {
+                        val pr = b.pose.r
+                        val pt = b.pose.t
+                        val cx = -(pr[0] * pt[0] + pr[3] * pt[1] + pr[6] * pt[2]).toFloat()
+                        val cy = -(pr[1] * pt[0] + pr[4] * pt[1] + pr[7] * pt[2]).toFloat()
+                        val cz = -(pr[2] * pt[0] + pr[5] * pt[1] + pr[8] * pt[2]).toFloat()
+                        stats.recordCameraPosition(cx, cy, cz, b.isKeyframe)
+                        if (b.isKeyframe && kfCount < MAX_KF_PTS) {
+                            kfCpu[kfCount * 3] = cx
+                            kfCpu[kfCount * 3 + 1] = cy
+                            kfCpu[kfCount * 3 + 2] = cz
+                            stageBuf.clear()
+                            stageBuf.put(cx).put(cy).put(cz)
+                            stageBuf.flip()
+                            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, kfVbo)
+                            GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, kfCount * 12, 12, stageBuf)
+                            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+                            kfCount++
+                            anyAdded = true
+                        }
                     }
                 }
             }
 
-            if (latestLive != null) {
+            if (anyAdded) {
+                onCoarseVoxelCountChanged(cloudCount)
+            }
+
+            // In AR_OVERLAY, once coarse voxels exist, OverlayView already draws the live 2D stripe,
+            // so skip redundant liveVbo uploads while scanning.
+            if (latestLive != null && (!arMode || cloudCount == 0)) {
                 uploadLiveLaser(latestLive)
             }
 
-            if ((anyAdded || (latestPose != null && cloudCount == 0)) && !userMoved) {
+            if (!arMode && (anyAdded || (latestPose != null && cloudCount == 0)) && !userMoved) {
                 val f = stats.computeFraming()
                 val alpha = if (cloudCount < 400) 0.35f else 0.12f
                 centreX += (f[0] - centreX) * alpha
@@ -1193,7 +1336,7 @@ class FusionPreviewView @JvmOverloads constructor(
 
             if (latestPose != null) {
                 lastPoseCpu = latestPose
-                if (getViewMode() != ViewMode.AR_OVERLAY) {
+                if (!arMode) {
                     uploadFrustum(latestPose)
                     frustumDirty = false
                 } else {
@@ -1202,28 +1345,36 @@ class FusionPreviewView @JvmOverloads constructor(
             }
         }
 
-        private fun uploadCloudChunk(pts: FloatArray) {
+        private fun uploadCoarseCloudChunk(pts: FloatArray): Int {
             val totalPts = pts.size / 3
-            if (totalPts <= 0 || cloudVbo == 0) return
-            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
+            if (totalPts <= 0 || cloudVbo == 0) return 0
+            val maxChunkPts = stageFloats / 3
             var srcPt = 0
+            var totalAdded = 0
+            var bound = false
             while (srcPt < totalPts) {
-                val spaceLeft = cloudGpuCap - cloudWriteCursor
-                val batchPts = min(min(totalPts - srcPt, stageFloats / 3), spaceLeft)
-                if (batchPts > 0) {
+                val chunkPts = min(totalPts - srcPt, maxChunkPts)
+                val baseIdx = coarseCloud.count
+                val added = coarseCloud.ingest(pts, srcPt * 3, (srcPt + chunkPts) * 3, newVoxelStage)
+                if (added > 0) {
+                    if (!bound) {
+                        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
+                        bound = true
+                    }
                     stageBuf.clear()
-                    stageBuf.put(pts, srcPt * 3, batchPts * 3)
+                    stageBuf.put(newVoxelStage, 0, added * 3)
                     stageBuf.flip()
-                    GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, cloudWriteCursor * 12, batchPts * 12, stageBuf)
-                    cloudWriteCursor += batchPts
-                    if (cloudWriteCursor > cloudCount) cloudCount = cloudWriteCursor
-                    if (cloudWriteCursor >= cloudGpuCap) cloudWriteCursor = 0
-                    srcPt += batchPts
-                } else {
-                    cloudWriteCursor = 0
+                    GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, baseIdx * 12, added * 12, stageBuf)
+                    stats.recordLaserPoints(newVoxelStage, added * 3)
+                    cloudCount = coarseCloud.count
+                    totalAdded += added
                 }
+                srcPt += chunkPts
             }
-            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            if (bound) {
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            }
+            return totalAdded
         }
 
         private fun buildFrustumLines(pose: RigidPose, s: Float) {
@@ -1269,7 +1420,7 @@ class FusionPreviewView @JvmOverloads constructor(
 
         fun onDrawFrame(): Boolean {
             drainQueue()
-            return if (getViewMode() == ViewMode.AR_OVERLAY) {
+            return if (isMinimapSuspended() || getViewMode() == ViewMode.AR_OVERLAY) {
                 drawArOverlayFrame()
             } else {
                 drawOrbitFrame()
@@ -1357,11 +1508,11 @@ class FusionPreviewView @JvmOverloads constructor(
 
             GLES30.glEnableVertexAttribArray(arLocPos)
             if (cloudCount > 0) {
-                // Accumulated metric laser scan painted translucently over the real object (~1.1-3.2 dp).
-                GLES30.glUniform1f(arLocPtScale, 0.58f * displayDensity)
-                GLES30.glUniform1f(arLocPtMin, max(2.2f, 0.95f * displayDensity))
-                GLES30.glUniform1f(arLocPtMax, 3.4f * displayDensity)
-                GLES30.glUniform1f(arLocAlpha, 0.64f)
+                // Coarse 3.5 mm persistent AR scan voxels: light, clean broad coverage (~1.3-5.0 dp).
+                GLES30.glUniform1f(arLocPtScale, 0.92f * displayDensity)
+                GLES30.glUniform1f(arLocPtMin, max(2.8f, 1.25f * displayDensity))
+                GLES30.glUniform1f(arLocPtMax, 5.0f * displayDensity)
+                GLES30.glUniform1f(arLocAlpha, 0.72f)
                 GLES30.glUniform1i(arLocTintMode, 0)
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
                 GLES30.glVertexAttribPointer(arLocPos, 3, GLES30.GL_FLOAT, false, 12, 0)
@@ -1458,7 +1609,10 @@ class FusionPreviewView @JvmOverloads constructor(
                 val zHi = if (stats.maxZ.isFinite() && stats.maxZ > zLo + 0.01f) stats.maxZ else zLo + 0.2f
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(cloudProg, "uZMin"), zLo)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(cloudProg, "uZSpan"), zHi - zLo)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(cloudProg, "uPtSize"), if (isFull) 4.6f else 3.2f)
+                GLES30.glUniform1f(
+                    GLES30.glGetUniformLocation(cloudProg, "uPtSize"),
+                    if (isFull) 2.2f * displayDensity else 1.5f * displayDensity,
+                )
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
                 val aPos = GLES30.glGetAttribLocation(cloudProg, "aPos")
                 GLES30.glEnableVertexAttribArray(aPos)
@@ -1557,7 +1711,7 @@ class FusionPreviewView @JvmOverloads constructor(
     companion object {
         private const val TAG = "FusionPreviewView"
         private const val EGL_OPENGL_ES3_BIT = 0x0040
-        private const val MAX_CLOUD_PTS = 524_288
+        private const val MAX_CLOUD_PTS = CoarseVoxelCloud.MAX_COARSE_VOXELS
         private const val MAX_KF_PTS = 8_192
 
         private const val CLOUD_VS = """#version 300 es

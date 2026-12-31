@@ -73,20 +73,54 @@ data class CameraInfo(
     val hasContinuousPictureAf: Boolean = true,
 ) {
     /**
-     * The preview stream next to an [analysis] stream: the same size when the
-     * camera can stream it. Some HALs scale only to the largest stream and cut
-     * the smaller ones from its top-left corner (Galaxy A23: a 640x480 YUV next
-     * to a 1440x1080 preview held 640x480 pixels of the preview), so a larger
+     * The preview stream next to an [analysis] stream, capped to [maxLongSide] (normally the
+     * active VIO resolution, e.g. `960x720`) and never larger than [analysis]. Some HALs scale
+     * only to the largest stream and cut the smaller ones from its top-left corner (Galaxy A23:
+     * a 640x480 YUV next to a 1440x1080 preview held 640x480 pixels of the preview), so a larger
      * preview would leave the analysis with a corner of the view.
      */
-    fun previewFor(analysis: Size): Size =
-        if (maxOf(analysis.width, analysis.height) <= 1920 && analysis in textureSizes) {
+    fun previewFor(analysis: Size, maxLongSide: Int = 1920): Size {
+        val picked = choosePreviewDims(
+            analysisW = analysis.width,
+            analysisH = analysis.height,
+            textureDims = textureSizes.map { it.width to it.height },
+            maxLongSide = maxLongSide,
+        )
+        if (picked != null) {
+            return textureSizes.firstOrNull { it.width == picked.first && it.height == picked.second }
+                ?: Size(picked.first, picked.second)
+        }
+        return if (maxOf(analysis.width, analysis.height) <= minOf(maxLongSide, 1920) && analysis in textureSizes) {
             analysis
         } else {
             previewSize
         }
+    }
 
     companion object {
+        /**
+         * Pure-JVM helper choosing the largest same-aspect `SurfaceTexture` size whose long side
+         * fits within `min(analysisLongSide, maxLongSide)`. Keeps preview crop matched to
+         * analysis while avoiding redundant high-res IPE preview passes (e.g. `960x720` preview
+         * next to `4000x3000` / `1920x1440` laser capture).
+         */
+        internal fun choosePreviewDims(
+            analysisW: Int,
+            analysisH: Int,
+            textureDims: List<Pair<Int, Int>>,
+            maxLongSide: Int,
+        ): Pair<Int, Int>? {
+            if (analysisW <= 0 || analysisH <= 0 || textureDims.isEmpty()) return null
+            val cap = minOf(maxOf(analysisW, analysisH), maxLongSide.coerceAtLeast(320))
+            val aspect = analysisW.toDouble() / analysisH.toDouble()
+            return textureDims
+                .filter { (w, h) ->
+                    w > 0 && h > 0 &&
+                        maxOf(w, h) <= cap &&
+                        abs(w.toDouble() / h.toDouble() - aspect) < 0.005 * aspect
+                }
+                .maxByOrNull { (w, h) -> w.toLong() * h.toLong() }
+        }
         fun lensRoleLabel(focalMm: Float?, sensorWidthMm: Float?): String {
             if (focalMm == null || sensorWidthMm == null || sensorWidthMm <= 0.1f) return "Back"
             val fNorm = focalMm / sensorWidthMm
@@ -1795,7 +1829,16 @@ class CameraController(
         session?.close()
         session = null
         retireReader(keepUwReader = preserveUw)
-        inf.previewFor(size).let { texture?.setDefaultBufferSize(it.width, it.height) }
+        val previewMaxLongSide = if (rig != null) {
+            val usz = currentUwAnalysisSize(rig)
+            maxOf(usz.width, usz.height)
+        } else {
+            settings?.uwMaxLongSide?.takeIf { it > 0 } ?: AppSettings.DEFAULT_UW_MAX_LONG_SIDE
+        }
+        inf.previewFor(size, previewMaxLongSide).let { pv ->
+            texture?.setDefaultBufferSize(pv.width, pv.height)
+            Log.i(TAG, "Wide preview surface=${pv.width}x${pv.height} (analysis=${size.width}x${size.height}, vioCap=$previewMaxLongSide)")
+        }
 
         val targetFps = settings?.targetFps ?: 30
         val wideHighRes = size.width.toLong() * size.height.toLong() > 4_000_000L

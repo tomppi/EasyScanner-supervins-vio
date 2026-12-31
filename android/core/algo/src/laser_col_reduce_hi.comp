@@ -1,0 +1,178 @@
+#version 450
+
+// High-resolution (> 2048, e.g. 4000x3000) bit-exact fine sub-band column reduction (Pass 1a-col).
+// Lower resolutions (<= 2048) stay 100% on the untouched `laser_col_reduce.comp`.
+//
+// Optimizations (0-ULP bit-exact):
+//   1. Gates 12 MB `y_u32` DRAM loads behind `row_y215_mask` (already computed by `laser_pass1_hi`,
+//      12 KB L1-resident): skips ~95% of `y_buf` reads on normal non-saturated rows!
+//   2. Zero integer divisions (`div=0`): `n_bands <= 4` loop replaces `sbi / pc.sub_per_band`.
+//   3. Supports padded Y upload (`y_pad_top = (pc.uv_swap >> 8) & 0xFFu`).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+    uint cw;
+    uint ch;
+    uint y0;
+    uint rows;
+    uint cy_lo;
+    uint y_stride_u32;
+    uint uv_stride_u32;
+    uint resp_stride_u32;
+    uint uv_swap;       // bit 0 = NV21 swap, bits 8..15 = y_pad_top
+    uint is_red;
+    uint min_sat;
+    uint red_cut4;
+    uint grn_v_cut4;
+    uint grn_s_cut4;
+    uint n_bands;
+    uint band_rows;
+    uint win;
+    uint halo_r;
+    uint halo_min;
+    uint max_plat_r;
+    uint low_peak_val;
+    float low_min_mass;
+    uint min_sep;
+    uint strong_thresh;
+    uint col_peaks_off_u32;
+    uint col_sat_off_u32;
+    uint col_sat_cap;
+    uint min_col_v_without_halo;
+    uint sub_per_band;
+    uint sub_rows;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
+layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 4) readonly buffer RowMetaBuf { uint row_meta_u32[]; };
+layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer ColStatsBuf { uint col_stats[]; };
+
+void main() {
+    uint roi_x0 = g_hist[259];
+    uint roi_x1 = g_hist[260];
+    uint roi_w0 = roi_x0 >> 1;
+    uint roi_w1 = min((roi_x1 + 1u) >> 1, pc.resp_stride_u32);
+    uint wi = roi_w0 + gl_GlobalInvocationID.x;
+    uint sbi = gl_WorkGroupID.y;
+    uint n_sub = pc.n_bands * pc.sub_per_band;
+    if (wi >= roi_w1 || sbi >= n_sub) {
+        return;
+    }
+
+    uint bi = 0u;
+    uint si = sbi;
+    while (si >= pc.sub_per_band) {
+        si -= pc.sub_per_band;
+        bi++;
+    }
+    uint band_ry0 = bi * pc.band_rows;
+    uint band_ry1 = min(band_ry0 + pc.band_rows, pc.rows);
+    uint ry0 = min(band_ry0 + si * pc.sub_rows, band_ry1);
+    uint ry1 = min(ry0 + pc.sub_rows, band_ry1);
+
+    uint xbase = wi << 1;
+    uint y_wcol = wi >> 1;
+    uint y_shift = (wi & 1u) << 4;
+    uint y_pad_top = (pc.uv_swap >> 8) & 0xFFu;
+    uint min_bw = max((pc.w + 31u) >> 5, 2u);
+    uint bucket_shift = uint(findMSB(min_bw - 1u)) + 1u;
+    uint bucket_bit = 1u << (xbase >> bucket_shift);
+    uint y215_base = pc.rows * 36u;
+
+    uint max0 = 0u, max1 = 0u;
+    uint min0 = (ry0 < ry1) ? 0xFFFFu : 0u;
+    uint min1 = (ry0 < ry1) ? 0xFFFFu : 0u;
+    uint ylo0 = pc.h, ylo1 = pc.h;
+    uint yhi0 = 0u, yhi1 = 0u;
+    uint has_y215_0 = 0u, has_y215_1 = 0u;
+
+    for (uint ry = ry0; ry < ry1; ++ry) {
+        uint y215_mask = row_meta_u32[y215_base + ry];
+        bool maybe_y215 = (y215_mask & bucket_bit) != 0u;
+
+        uint mbase = ry * 4u;
+        uint meta_z = row_meta_u32[mbase + 2u];
+        bool resp_overlap = (meta_z != 0u)
+            && (xbase + 2u > row_meta_u32[mbase + 0u])
+            && (xbase < row_meta_u32[mbase + 1u]);
+
+        if (!resp_overlap) {
+            min0 = 0u;
+            min1 = 0u;
+            if (maybe_y215 && ((has_y215_0 & has_y215_1) == 0u)) {
+                uint yw = y_u32[(ry + y_pad_top) * pc.y_stride_u32 + y_wcol];
+                uint y_hi = yw & ((yw & 0x7F7F7F7Fu) + 0x29292929u) & 0x80808080u;
+                if (y_hi != 0u) {
+                    uint yp = y_hi >> y_shift;
+                    has_y215_0 |= ((yp & 0x0080u) != 0u) ? 1u : 0u;
+                    has_y215_1 |= ((yp & 0x8000u) != 0u) ? 1u : 0u;
+                }
+            }
+            continue;
+        }
+
+        uint packed = resp_u32[ry * pc.resp_stride_u32 + wi];
+        uint v0 = packed & 0xFFFFu;
+        uint v1 = packed >> 16;
+        min0 = min(min0, v0);
+        min1 = min(min1, v1);
+
+        if (maybe_y215 && ((has_y215_0 & has_y215_1) == 0u)) {
+            uint yw = y_u32[(ry + y_pad_top) * pc.y_stride_u32 + y_wcol];
+            uint y_hi = yw & ((yw & 0x7F7F7F7Fu) + 0x29292929u) & 0x80808080u;
+            if (y_hi != 0u) {
+                uint yp = y_hi >> y_shift;
+                uint y_pair = yw >> y_shift;
+                if (has_y215_0 == 0u && (yp & 0x0080u) != 0u) {
+                    uint y0_u8 = y_pair & 0xFFu;
+                    if (v0 < (y0_u8 << 8) && (v0 < pc.halo_min || (v0 < 17920u && y0_u8 >= 245u))) {
+                        has_y215_0 = 1u;
+                    }
+                }
+                if (has_y215_1 == 0u && (yp & 0x8000u) != 0u) {
+                    uint y1_u8 = (y_pair >> 8) & 0xFFu;
+                    if (v1 < (y1_u8 << 8) && (v1 < pc.halo_min || (v1 < 17920u && y1_u8 >= 245u))) {
+                        has_y215_1 = 1u;
+                    }
+                }
+            }
+        }
+        if (packed == 0u) {
+            continue;
+        }
+        uint y = pc.y0 + ry;
+        uint y_inv = 0xFFFFu - y;
+        uint yp1 = y + 1u;
+
+        if (v0 != 0u) {
+            max0 = max(max0, (v0 << 16) | y_inv);
+            ylo0 = min(ylo0, y);
+            yhi0 = max(yhi0, yp1);
+        }
+        if (v1 != 0u) {
+            max1 = max(max1, (v1 << 16) | y_inv);
+            ylo1 = min(ylo1, y);
+            yhi1 = max(yhi1, yp1);
+        }
+    }
+
+    uint n_col = n_sub * pc.w;
+    uint base = sbi * pc.w + xbase;
+    if (xbase < pc.w) {
+        col_stats[base] = max0;
+        col_stats[n_col + base] = ylo0;
+        col_stats[2u * n_col + base] = yhi0 | ((has_y215_0 != 0u) ? 0x80000000u : 0u);
+        col_stats[3u * n_col + base] = min0;
+    }
+    if (xbase + 1u < pc.w) {
+        col_stats[base + 1u] = max1;
+        col_stats[n_col + base + 1u] = ylo1;
+        col_stats[2u * n_col + base + 1u] = yhi1 | ((has_y215_1 != 0u) ? 0x80000000u : 0u);
+        col_stats[3u * n_col + base + 1u] = min1;
+    }
+}

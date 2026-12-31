@@ -1325,20 +1325,23 @@ public:
       Eigen::Vector3d plane_n_b = a_ok ? plane_n_a : po.plane_n;
       double plane_d_b = a_ok ? plane_d_a : po.plane_d;
 
-      // Stage B (Fine metrology lock: true multi-stripe 4.0 mm surfels requiring >= 12 pts & >= 3-frame
+      // Stage B (Fine metrology lock: true multi-stripe surfels requiring >= 12 pts & >= 3-frame
       // span so slow sweeps never collapse 2-frame Z jitter into tilted desk normals, plus sweep-coherent
       // 0.80 s knots with stiff odometry smoothness anchored directly to true init_frames).
+      // On dense 12 MP scans (>1500 pts/frame average), tighten Stage B surfels from 4.0 mm -> 2.8 mm
+      // so curved object facets & small walls contribute clean high-frequency pose constraints.
+      const bool is_dense_12mp = (!frames_b.empty() && (double(res.raw_points) / double(frames_b.size())) > 1500.0);
       P2PlStageOptions opt_b;
       opt_b.knot_dt_s = 0.80;
       opt_b.chunk_dt_s = 0.65;
-      opt_b.surfel_voxel_m = 0.0040;
+      opt_b.surfel_voxel_m = is_dense_12mp ? 0.0028 : 0.0040;
       opt_b.min_time_gap_s = 2.0;
       opt_b.min_chunk_gap = 3;
       opt_b.min_surfel_pts = 12;
       opt_b.min_surfel_frame_span = 3;
       opt_b.max_surfel_aniso_ratio = 0.10;
-      opt_b.max_surfel_ev0 = 4.5e-7;
-      opt_b.search_radius_m = 0.0045;
+      opt_b.max_surfel_ev0 = is_dense_12mp ? 2.8e-7 : 4.5e-7;
+      opt_b.search_radius_m = is_dense_12mp ? 0.0038 : 0.0045;
       opt_b.normal_min_dot = 0.90;
       opt_b.cauchy_delta_m = cau_b;
       opt_b.sigma_p2pl_m = sig_p2pl_b;
@@ -1535,9 +1538,12 @@ public:
         std::chrono::steady_clock::now() - t_start).count();
 
     // Strict physical safety rails (relaxed gently only when Global BA was absent/rejected).
+    // Note: Global BA permits up to 4.0 deg p95 / 7.5 deg max gravity tilt on long multi-minute
+    // scans, so P2Pl's post-BA tilt/rot rails must cover at least BA's own tilt envelope (4.5/5.0 deg)
+    // rather than rejecting valid 3.5+ deg bow corrections that collapse cross-sweep residuals 3-4x.
     const double max_shift_lim = opts.global_ba_accepted ? 22.0 : 32.0;
-    const double max_rot_lim   = opts.global_ba_accepted ? 4.0 : 6.0;
-    const double max_tilt_lim  = opts.global_ba_accepted ? 3.0 : 4.0;
+    const double max_rot_lim   = opts.global_ba_accepted ? 5.0 : 6.0;
+    const double max_tilt_lim  = opts.global_ba_accepted ? 4.5 : 5.0;
     if (!std::isfinite(res.final_p2pl_med_mm) || !std::isfinite(res.init_p2pl_med_mm) ||
         ev_final.matched < min_matched ||
         res.final_p2pl_med_mm >= res.init_p2pl_med_mm * 0.98 ||
@@ -1907,7 +1913,7 @@ private:
       }
     }
 
-    const double inv_vox = 1.0 / std::max(surfel_voxel_m, 0.0018);
+    const double inv_vox = 1.0 / std::max(surfel_voxel_m, 0.0010);
     const double min_l1 = std::pow(surfel_voxel_m * 0.14, 2);
     const bool do_pj = (compute_plane_jac && ray_cache != nullptr && std::fabs(plane_d_m) > 0.01);
     const double neg_d = -plane_d_m;
@@ -1945,7 +1951,7 @@ private:
             const int64_t iy = static_cast<int64_t>(std::floor(pw.y() * inv_vox));
             const int64_t iz = static_cast<int64_t>(std::floor(pw.z() * inv_vox));
             auto& acc = vox_map[hashVoxel3(ix, iy, iz)];
-            if (acc.pts.size() < 200) {
+            if (acc.pts.size() < 1000) {
               acc.pts.push_back(pw);
               acc.ws.push_back(qw);
               acc.w_sum += double(qw);

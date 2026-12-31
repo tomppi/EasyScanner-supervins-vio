@@ -259,6 +259,7 @@ class LiveLaserDriftMonitor {
         scanBox: TargetTracker3D.Anchor?,
         feedDrift: Boolean,
         wantWorldMeters: Boolean,
+        maxWorldPoints: Int = MAX_PREVIEW_WORLD_PTS,
     ): FloatArray? {
         var camOffset = -1
         var camCount = 0
@@ -272,9 +273,10 @@ class LiveLaserDriftMonitor {
         val doFeed = feedDrift && camCount >= MIN_POINTS_PER_FRAME
         if (!doFeed && !wantWorldMeters) return null
 
+        val outPtsCap = if (maxWorldPoints > 0) min(camCount, maxWorldPoints) else camCount
         val hasNative = runCatching { NativeLib.hasSuperVins }.getOrDefault(false)
         if (hasNative) {
-            val outBuf = if (wantWorldMeters) FloatArray(camCount * 3) else null
+            val outBuf = if (wantWorldMeters) FloatArray(outPtsCap * 3) else null
             if (doFeed && nativeHandle != 0L) {
                 synchronized(lock) {
                     val boxArr = if (scanBox != null) {
@@ -350,14 +352,17 @@ class LiveLaserDriftMonitor {
         val r3 = r[3]; val r4 = r[4]; val r5 = r[5]
         val r6 = r[6]; val r7 = r[7]; val r8 = r[8]
         val tx = t[0]; val ty = t[1]; val tz = t[2]
-        val pts = FloatArray(camCount * 3)
+        val stride = if (camCount > outPtsCap) (camCount + outPtsCap - 1) / outPtsCap else 1
+        val pts = FloatArray(outPtsCap * 3)
         val data = result.data
         var w = 0
-        for (i in 0 until camCount) {
+        var i = 0
+        while (i < camCount && w + 3 <= pts.size) {
             val base = camOffset + i * 3
             val lx = data[base] * 0.001
             val ly = data[base + 1] * 0.001
             val lz = data[base + 2] * 0.001
+            i += stride
             if (!lx.isFinite() || !ly.isFinite() || !lz.isFinite() || lz <= 0.04 || lz > 4.0) continue
             val dx = lx - tx
             val dy = ly - ty
@@ -988,6 +993,8 @@ class LiveLaserDriftMonitor {
         private val CARDINAL2_DZ = intArrayOf(0, 0, 0, 0, -2, 2)
 
         private const val MIN_POINTS_PER_FRAME = 6
+        /** Bounded strided point count emitted per frame for the coarse 3.5 mm live AR preview (~0.8 mm spacing across 4K stripe). */
+        const val MAX_PREVIEW_WORLD_PTS = 320
         private const val MAX_QUERY_POINTS_PER_FRAME = 48
         private const val MAX_SAMPLES_PER_FRAME = 6
         private const val MAX_VOXEL_MEAN_COUNT = 8

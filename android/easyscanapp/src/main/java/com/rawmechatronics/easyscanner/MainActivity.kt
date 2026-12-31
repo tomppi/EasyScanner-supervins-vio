@@ -941,6 +941,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         isError = true,
                     )
                 }
+            } else if (::processor.isInitialized && processor.recordingActive && processor.focusGateHolding) {
+                val fSkip = processor.focusSkippedFrames
+                return LaserAfHealth(
+                    pillLabel = "AF: Settling",
+                    cueText = "Focus shifting — capture skipped until settled ($fSkip skipped)",
+                    color = 0xFFFBBF24.toInt(),
+                    isError = false,
+                )
             } else if (hud.focusTooFast) {
                 val cue = if (hud.rejectedJump && hud.focusCm > 0) {
                     "Slow down — focus jump rejected (${hud.focusCm} cm locked)"
@@ -1247,14 +1255,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             if (!readiness.isCalibStep(wizard.step) && splatSession == null && wizard.step != Step.SPLAT) {
                 tiles += ToolTile(
                     title = "AR Scan Overlay",
-                    subtitle = "Live scan on camera",
+                    subtitle = if (isLaserCaptureSessionOpen()) "Coarse 3.5 mm AR" else "Live scan on camera",
                     badge = if (arScanOverlayEnabled) "ON" else "OFF",
                     active = arScanOverlayEnabled,
                     accent = 0xFF38BDF8.toInt(),
                     dismissAfter = true,
                 ) { toggleArScanOverlay() }
             }
-            if (photoDir != null || b.fusionPreviewCard.visibility == View.VISIBLE) {
+            if (!isLaserCaptureSessionOpen() && (photoDir != null || b.fusionPreviewCard.visibility == View.VISIBLE)) {
                 tiles += ToolTile(
                     title = "3D Preview",
                     subtitle = "Orbit point cloud",
@@ -1756,6 +1764,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         b.liveMeshView.onResume()
         b.fusionPreviewView.onResume()
+        registerHorizonRollSensor(true)
         usbLaserSwitch?.refreshDevices(autoPromptPermission = false)
         val zuptCfg = ZuptCalibration.load(filesDir)
         syncZuptToggleUi(zuptCfg)
@@ -1805,6 +1814,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         warmupActive = false
         warmupTicker?.let { main.removeCallbacks(it) }
         registerStillSensor(false)
+        registerHorizonRollSensor(false)
         stopTrackerRecorder()
         uwPreviewRenderer.enabled = false
         processor.uwPreviewHook = null
@@ -1906,6 +1916,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.liveLaserDriftMonitor.reset()
         b.overlay.showLaserAfCrosshair = false
         b.overlay.showLaserStraightness = false
+        b.overlay.showHorizonRollIndicator = false
         b.overlay.onPreviewTap = null
         b.overlay.onAutoBoxMaskTap = null
         b.overlay.autoBoxMaskOverlay = null
@@ -2396,20 +2407,30 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /**
-     * Omits the Wide preview surface from Camera2 repeating requests during active laser scanning
-     * (zero session teardown, zero VIO gap) and reveals a pure-black canvas under the live laser
-     * stripe, 3D Scan Box, and live point cloud overlay when `skipPreviewDuringScan` is enabled.
+     * Omits the Wide preview surface from Camera2 repeating requests for the entire laser capture
+     * session (zero session teardown, zero VIO gap, never restarts mid-capture) and reveals a
+     * pure-black canvas under the live laser stripe, 3D Scan Box, and coarse 3.5 mm AR overlay
+     * when `skipPreviewDuringScan` is enabled. Also ensures the 3D minimap stays stopped during
+     * laser capture.
      */
     internal fun syncScanPreviewStreaming() {
         val st = settings
-        val inLaserCapture = processor.recordingActive &&
-            (lastCaptureKind == Step.LASER_ONLY || fusionPass == FusionPass.LASER_FILL)
+        val inLaserCapture = isLaserCaptureSessionOpen() ||
+            (processor.recordingActive && (lastCaptureKind == Step.LASER_ONLY || fusionPass == FusionPass.LASER_FILL))
         val shouldSkip = (st?.skipPreviewDuringScan == true) && inLaserCapture && !captureBoard
         camera.setPreviewStreaming(!shouldSkip)
         val targetAlpha = if (shouldSkip) 0f else 1f
         if (b.texture.alpha != targetAlpha) {
             b.texture.alpha = targetAlpha
         }
+        // Coarse 3.5 mm voxel AR draws only ~10k unique points (vs 524k raw), staying silky at 20 Hz
+        // while keeping Adreno 740 dedicated to 4K laser + VIO.
+        val basePreviewFps = (st?.targetFps ?: 30).coerceAtMost(30)
+        val highResRec = inLaserCapture && (st?.maxLongSide ?: 0) > 2048
+        val effPreviewFps = if (highResRec) minOf(basePreviewFps, 20) else basePreviewFps
+        b.fusionPreviewView.targetArFps = effPreviewFps
+        b.fusionPreviewView.targetOrbitFps = effPreviewFps
+        syncMinimapPreview()
     }
 
     internal fun nativeConfigForCurrentStep(st: AppSettings, suppressLaser: Boolean): String {
@@ -2604,6 +2625,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     internal var gyroMag = 0f
     internal var stillSensors: android.hardware.SensorManager? = null
     internal var stillGyroListener: android.hardware.SensorEventListener? = null
+    internal var horizonSensors: android.hardware.SensorManager? = null
+    internal var horizonGravityListener: android.hardware.SensorEventListener? = null
 
 
     // ── guided steps ─────────────────────────────────────────────────────────

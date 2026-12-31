@@ -1,0 +1,723 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Bit-exact High-Resolution (> 2048 px) Vulkan Compute Pass 1b (Row-Axis Peak Extraction).
+// Dispatched ONLY for high-res frames (`max(w, h) > 2048`); lower resolutions (<= 2048) stay on
+// the original confirmed `laser_row_peaks.comp`.
+//
+// Zero-quality-loss, zero-barrier, Adreno-740-optimized design:
+//   1. Native `uint16_t resp_u16[]` loads/stores + compact unified loops cut SPIR-V size nearly
+//      in half (~45 KB vs 88 KB), eliminating Adreno 740 local-memory register spills.
+//   2. Scalar `dom_at()` in bRCE avoids 15 live `ivec3` registers & skips unused RGB channels.
+//   3. Exact clean-span tracking `[clean_lo, clean_hi)` skips redundant white-core re-scans
+//      across attempts 1..7 whenever a scanned range had zero restored pixels.
+//   4. Run-length coalesced `g_hist` atomics (`add_255` + `run_pb` + `run_yv`) cut serialized
+//      global L2 histogram atomics by ~20x on saturated green/red laser rows with 0 barriers.
+//   5. Exact precomputed exclusion bounds + strongest-first blocked-bucket segment-jump scan.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+    uint cw;
+    uint ch;
+    uint y0;
+    uint rows;
+    uint cy_lo;
+    uint y_stride_u32;
+    uint uv_stride_u32;
+    uint resp_stride_u32;
+    uint uv_swap;       // bit 0 = NV21 swap, bit 1 = full_width_roi
+    uint is_red;
+    uint min_sat;
+    uint red_cut4;
+    uint grn_v_cut4;
+    uint grn_s_cut4;
+    uint n_bands;
+    uint band_rows;
+    uint win;
+    uint halo_r;
+    uint halo_min;
+    uint max_plat_r;
+    uint low_peak_val;
+    float low_min_mass;
+    uint min_sep;
+    uint strong_thresh;
+    uint col_peaks_off_u32;
+    uint col_sat_off_u32;
+    uint col_sat_cap;
+    uint min_col_v_without_halo;
+    uint sub_per_band;
+    uint sub_rows;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint8_t y_u8[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
+layout(std430, set = 0, binding = 3) buffer RespBuf { uint16_t resp_u16[]; };
+layout(std430, set = 0, binding = 4) buffer RowMetaBuf { uint row_meta_u32[]; };
+layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
+layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
+
+uint load_y(uint y_row_off, uint x) {
+    return uint(y_u8[y_row_off + x]);
+}
+
+uvec2 load_uv(uint rcy, uint cx) {
+    uint p = (uv_u32[rcy * pc.uv_stride_u32 + (cx >> 1)] >> ((cx & 1u) << 4)) & 0xFFFFu;
+    uint b0 = p & 0xFFu;
+    uint b1 = (p >> 8) & 0xFFu;
+    return ((pc.uv_swap & 1u) == 0u) ? uvec2(b0, b1) : uvec2(b1, b0);
+}
+
+int dom_at(uint rcy, uint x, uint yv_u8) {
+    uvec2 uv = load_uv(rcy, min(x >> 1, pc.cw - 1u));
+    int cb = int(uv.x) * 16 - 2048;
+    int cr = int(uv.y) * 16 - 2048;
+    int yv = int(yv_u8);
+    if (pc.is_red == 0u) {
+        return clamp(yv - ((88 * cb + 183 * cr + 2048) >> 12), 0, 255);
+    }
+    return clamp(yv + ((359 * cr + 2048) >> 12), 0, 255);
+}
+
+ivec2 dom_exc_at(uint rcy, uint x, uint yv_u8) {
+    uvec2 uv = load_uv(rcy, min(x >> 1, pc.cw - 1u));
+    int cb = int(uv.x) * 16 - 2048;
+    int cr = int(uv.y) * 16 - 2048;
+    int yv = int(yv_u8);
+    int r = clamp(yv + ((359 * cr + 2048) >> 12), 0, 255);
+    int g = clamp(yv - ((88 * cb + 183 * cr + 2048) >> 12), 0, 255);
+    return (pc.is_red == 0u) ? ivec2(g, g - r) : ivec2(r, r - g);
+}
+
+int fancy_dom_at(uint x, uint yv_u8, uint rcy0, uint rcy1) {
+    uint cx = min(x >> 1, pc.cw - 1u);
+    uint nx = ((x & 1u) == 0u) ? ((cx > 0u) ? (cx - 1u) : 0u) : min(cx + 1u, pc.cw - 1u);
+    uvec2 uv0c = load_uv(rcy0, cx);
+    uvec2 uv1c = load_uv(rcy1, cx);
+    uvec2 uv0n = load_uv(rcy0, nx);
+    uvec2 uv1n = load_uv(rcy1, nx);
+    int u16 = 3 * int(3u * uv0c.x + uv1c.x) + int(3u * uv0n.x + uv1n.x);
+    int v16 = 3 * int(3u * uv0c.y + uv1c.y) + int(3u * uv0n.y + uv1n.y);
+    int cb = u16 - 2048;
+    int cr = v16 - 2048;
+    int yv = int(yv_u8);
+    if (pc.is_red == 0u) {
+        return clamp(yv - ((88 * cb + 183 * cr + 2048) >> 12), 0, 255);
+    }
+    return clamp(yv + ((359 * cr + 2048) >> 12), 0, 255);
+}
+
+bool hit_e(uint x, uint e) {
+    return x >= (e & 0xFFFFu) && x <= (e >> 16);
+}
+
+bool is_excl(uint x, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    return hit_e(x, e0) || hit_e(x, e1) || hit_e(x, e2) || hit_e(x, e3)
+        || hit_e(x, e4) || hit_e(x, e5) || hit_e(x, e6) || hit_e(x, e7);
+}
+
+uint skip_excl(uint xx, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    for (uint k = 0u; k < 8u; ++k) {
+        uint nx = xx;
+        if (hit_e(nx, e0)) nx = (e0 >> 16) + 1u;
+        if (hit_e(nx, e1)) nx = (e1 >> 16) + 1u;
+        if (hit_e(nx, e2)) nx = (e2 >> 16) + 1u;
+        if (hit_e(nx, e3)) nx = (e3 >> 16) + 1u;
+        if (hit_e(nx, e4)) nx = (e4 >> 16) + 1u;
+        if (hit_e(nx, e5)) nx = (e5 >> 16) + 1u;
+        if (hit_e(nx, e6)) nx = (e6 >> 16) + 1u;
+        if (hit_e(nx, e7)) nx = (e7 >> 16) + 1u;
+        if (nx == xx) return xx;
+        xx = nx;
+    }
+    return xx;
+}
+
+uint next_excl_lo(uint xx, uint lim, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    uint r = lim;
+    uint lo;
+    lo = e0 & 0xFFFFu; if (lo > xx && lo < r) r = lo;
+    lo = e1 & 0xFFFFu; if (lo > xx && lo < r) r = lo;
+    lo = e2 & 0xFFFFu; if (lo > xx && lo < r) r = lo;
+    lo = e3 & 0xFFFFu; if (lo > xx && lo < r) r = lo;
+    lo = e4 & 0xFFFFu; if (lo > xx && lo < r) r = lo;
+    lo = e5 & 0xFFFFu; if (lo > xx && lo < r) r = lo;
+    lo = e6 & 0xFFFFu; if (lo > xx && lo < r) r = lo;
+    lo = e7 & 0xFFFFu; if (lo > xx && lo < r) r = lo;
+    return r;
+}
+
+void update_excl_bounds(uint center, uint e, inout uint lo_raw, inout uint hi_raw) {
+    uint elo = e & 0xFFFFu;
+    uint ehi = e >> 16;
+    if (elo <= ehi) {
+        if (ehi < center) {
+            lo_raw = max(lo_raw, ehi + 1u);
+        } else if (elo > center) {
+            hi_raw = min(hi_raw, elo - 1u);
+        } else {
+            if (center > elo) lo_raw = max(lo_raw, center);
+            if (center < ehi) hi_raw = min(hi_raw, center);
+        }
+    }
+}
+
+void accum_centroid(
+    uint pos, uint rv, uint ped,
+    inout uint raw_mass, inout uint w_mass, inout uint w_mom_lo, inout uint w_mom_hi
+) {
+    raw_mass += rv;
+    if (rv > ped) {
+        uint wv = rv - ped;
+        w_mass += wv;
+        uint next_lo = w_mom_lo + wv * pos;
+        if (next_lo < w_mom_lo) w_mom_hi += 1u;
+        w_mom_lo = next_lo;
+    }
+}
+
+void accum_plat(uint pos, uint rv, inout uint sum_rv, inout uint mom_lo, inout uint mom_hi) {
+    sum_rv += rv;
+    uint next_lo = mom_lo + rv * pos;
+    if (next_lo < mom_lo) mom_hi += 1u;
+    mom_lo = next_lo;
+}
+
+void main() {
+    uint ry = gl_GlobalInvocationID.x;
+    if (ry >= pc.rows) return;
+    uint out_base = ry * 32u;
+
+    uint meta_base = ry * 4u;
+    uint dirty_lo = row_meta_u32[meta_base + 0u];
+    uint dirty_hi = row_meta_u32[meta_base + 1u];
+    uint best = row_meta_u32[meta_base + 2u];
+    uint cand_x = row_meta_u32[meta_base + 3u];
+    uvec2 span = roi_spans[ry];
+    uint sx0 = min(span.x, pc.w);
+    uint sx1 = min(span.y, pc.w);
+
+    if (best == 0u || dirty_lo >= dirty_hi || sx1 <= sx0) {
+        peaks_u32[out_base] = 0u;
+        return;
+    }
+
+    uint y = pc.y0 + ry;
+    uint y_row_off = (ry + ((pc.uv_swap >> 8) & 0xFFu)) * (pc.y_stride_u32 << 2);
+    uint row_off16 = ry * (pc.resp_stride_u32 << 1);
+    uint cy = min(y >> 1, pc.ch - 1u);
+    uint cyn = ((y & 1u) == 0u) ? ((cy > 0u) ? (cy - 1u) : 0u) : min(cy + 1u, pc.ch - 1u);
+    uint rcy0 = cy - pc.cy_lo;
+    uint rcy1 = cyn - pc.cy_lo;
+
+    uint cand_v = best;
+    bool meta_changed = false;
+    uint add_255 = 0u;
+    uint run_pb = 256u;
+    uint run_pb_cnt = 0u;
+    uint run_yv = 256u;
+    uint run_yv_cnt = 0u;
+    uint clean_lo = 0xFFFFu;
+    uint clean_hi = 0u;
+
+    uint peak_count = 0u;
+    uint n_excl = 0u;
+    uint e0 = 0x0000FFFFu, e1 = 0x0000FFFFu, e2 = 0x0000FFFFu, e3 = 0x0000FFFFu;
+    uint e4 = 0x0000FFFFu, e5 = 0x0000FFFFu, e6 = 0x0000FFFFu, e7 = 0x0000FFFFu;
+
+    uint brce_d1 = max(pc.win >> 1, 3u);
+    uint brce_d2 = max(pc.win * 2u, 8u);
+    uint sub_pk_base = pc.rows * 4u;
+    uint row_y215_mask = row_meta_u32[pc.rows * 36u + ry];
+    uint min_bw = max((pc.w + 31u) >> 5, 2u);
+    uint bucket_shift = uint(findMSB(min_bw - 1u)) + 1u;
+    bool have_active = false;
+    uint active_buckets = 0u;
+
+    for (uint attempt = 0u; attempt < 8u; ++attempt) {
+        if (cand_v < pc.low_peak_val) break;
+
+        // 1. O(N) single-pass saturated white-hot core restoration within laser-hue halo.
+        //    Restored pixels lie strictly inside (last_halo, x) between already-valid halos and
+        //    are never re-read by the forward x scan, so applying in-place in increasing fx order
+        //    is bit-identical to deferred bitmasks while dropping 8 live GPRs (fm0..fm7) and ~150
+        //    OpPhi nodes. Because every gap inside [scan_a, scan_b) is closed in one pass, the
+        //    scanned span is idempotently clean for attempts 1..7.
+        if (cand_v >= pc.halo_min && row_y215_mask != 0u && dirty_hi > dirty_lo + 2u) {
+            uint max_core = pc.halo_r * 2u;
+            uint rad = max_core + pc.win;
+            uint scan_a = max((cand_x > rad) ? (cand_x - rad) : 0u, max(sx0, dirty_lo));
+            uint scan_b = min(cand_x + rad + 1u, min(sx1, dirty_hi));
+            if (scan_b > scan_a + 2u && !(scan_a >= clean_lo && scan_b <= clean_hi)) {
+                uint sb0 = scan_a >> bucket_shift;
+                uint sb1 = (scan_b - 1u) >> bucket_shift;
+                uint dsb = sb1 - sb0;
+                uint span_mask = (dsb >= 31u) ? 0xFFFFFFFFu : (((2u << dsb) - 1u) << sb0);
+                if ((row_y215_mask & span_mask) != 0u) {
+                    bool has_halo = false;
+                    bool gap_cand = false;
+                    uint last_halo = 0u;
+                    for (uint x = scan_a; x < scan_b; ++x) {
+                        if (has_halo && x > last_halo + max_core + 1u) {
+                            has_halo = false;
+                            gap_cand = false;
+                        }
+                        uint rv = uint(resp_u16[row_off16 + x]);
+                        if (!has_halo) {
+                            if (rv >= pc.halo_min && (rv >= 17920u || load_y(y_row_off, x) < 245u)) {
+                                has_halo = true;
+                                gap_cand = false;
+                                last_halo = x;
+                            }
+                            continue;
+                        }
+                        if (rv >= pc.halo_min) {
+                            if (rv < 17920u && load_y(y_row_off, x) >= 245u) {
+                                gap_cand = true;
+                                continue;
+                            }
+                            if (gap_cand && x > last_halo + 1u && (x - last_halo) <= (max_core + 1u)) {
+                                for (uint fx = last_halo + 1u; fx < x; ++fx) {
+                                    uint yv = load_y(y_row_off, fx);
+                                    if (yv < 215u) continue;
+                                    uint yv_q8 = yv << 8;
+                                    uint prev = uint(resp_u16[row_off16 + fx]);
+                                    if (prev >= yv_q8) continue;
+                                    if (fancy_dom_at(fx, yv, rcy0, rcy1) >= 240) {
+                                        meta_changed = true;
+                                        bool add_bin = false;
+                                        if (prev > 0u) {
+                                            uint pb = prev >> 8;
+                                            if (pb != yv) {
+                                                if (pb == run_pb) {
+                                                    run_pb_cnt++;
+                                                } else {
+                                                    if (run_pb_cnt != 0u) atomicAdd(g_hist[run_pb], 0u - run_pb_cnt);
+                                                    run_pb = pb;
+                                                    run_pb_cnt = 1u;
+                                                }
+                                                add_bin = true;
+                                            }
+                                        } else {
+                                            add_bin = true;
+                                        }
+                                        if (add_bin) {
+                                            if (yv == 255u) {
+                                                add_255++;
+                                            } else if (yv == run_yv) {
+                                                run_yv_cnt++;
+                                            } else {
+                                                if (run_yv_cnt != 0u) atomicAdd(g_hist[run_yv], run_yv_cnt);
+                                                run_yv = yv;
+                                                run_yv_cnt = 1u;
+                                            }
+                                        }
+                                        resp_u16[row_off16 + fx] = uint16_t(yv_q8);
+                                        dirty_lo = min(dirty_lo, fx);
+                                        dirty_hi = max(dirty_hi, fx + 1u);
+                                        if (yv_q8 >= pc.low_peak_val) {
+                                            uint sbi = fx >> bucket_shift;
+                                            uint sp_idx = sub_pk_base + sbi * pc.rows + ry;
+                                            row_meta_u32[sp_idx] = max(row_meta_u32[sp_idx], (yv_q8 << 16) | (0xFFFFu - fx));
+                                            active_buckets |= (1u << sbi);
+                                        }
+                                        if (yv_q8 > cand_v) {
+                                            cand_v = yv_q8;
+                                            cand_x = fx;
+                                        }
+                                        if (yv_q8 > best) best = yv_q8;
+                                    }
+                                }
+                            }
+                            has_halo = true;
+                            gap_cand = false;
+                            last_halo = x;
+                        } else if (rv < pc.low_peak_val) {
+                            uint yv = load_y(y_row_off, x);
+                            if (yv < 165u) {
+                                has_halo = false;
+                                gap_cand = false;
+                            } else if (yv >= 215u && rv < (yv << 8)) {
+                                gap_cand = true;
+                            }
+                        } else if (!gap_cand) {
+                            uint yv = load_y(y_row_off, x);
+                            if (yv >= 215u && rv < (yv << 8)) {
+                                gap_cand = true;
+                            }
+                        }
+                    }
+                    if (clean_lo > clean_hi) {
+                        clean_lo = scan_a;
+                        clean_hi = scan_b;
+                    } else if (scan_a <= clean_hi && scan_b >= clean_lo) {
+                        clean_lo = min(clean_lo, scan_a);
+                        clean_hi = max(clean_hi, scan_b);
+                    } else if ((scan_b - scan_a) > (clean_hi - clean_lo)) {
+                        clean_lo = scan_a;
+                        clean_hi = scan_b;
+                    }
+                }
+            }
+        }
+
+        // 2. Exact exclusion bounds + compact plateau expansion with fused 64-bit moment accum.
+        uint excl_lo_raw = 0u;
+        uint excl_hi_raw = 0xFFFFu;
+        if (n_excl > 0u) {
+            update_excl_bounds(cand_x, e0, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 1u) update_excl_bounds(cand_x, e1, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 2u) update_excl_bounds(cand_x, e2, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 3u) update_excl_bounds(cand_x, e3, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 4u) update_excl_bounds(cand_x, e4, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 5u) update_excl_bounds(cand_x, e5, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 6u) update_excl_bounds(cand_x, e6, excl_lo_raw, excl_hi_raw);
+            if (n_excl > 7u) update_excl_bounds(cand_x, e7, excl_lo_raw, excl_hi_raw);
+        }
+
+        uint plat_min = (cand_v > 512u) ? (cand_v - 512u) : 0u;
+        uint lim_lo = max(max((cand_x > pc.max_plat_r) ? (cand_x - pc.max_plat_r) : 0u, sx0), excl_lo_raw);
+        uint lim_hi = min(min(cand_x + pc.max_plat_r, sx1 - 1u), excl_hi_raw);
+
+        uint plat_sum_rv = cand_v;
+        uint plat_mom_lo = cand_v * cand_x;
+        uint plat_mom_hi = 0u;
+
+        uint p_lo = cand_x;
+        while (p_lo > lim_lo) {
+            uint v = uint(resp_u16[row_off16 + p_lo - 1u]);
+            if (v < plat_min) break;
+            p_lo--;
+            accum_plat(p_lo, v, plat_sum_rv, plat_mom_lo, plat_mom_hi);
+        }
+        uint p_hi = cand_x;
+        while (p_hi < lim_hi) {
+            uint v = uint(resp_u16[row_off16 + p_hi + 1u]);
+            if (v < plat_min) break;
+            p_hi++;
+            accum_plat(p_hi, v, plat_sum_rv, plat_mom_lo, plat_mom_hi);
+        }
+
+        bool skirt_of_excl = (n_excl > 0u) && (
+            (p_lo > sx0 && p_lo == excl_lo_raw && uint(resp_u16[row_off16 + p_lo - 1u]) >= plat_min)
+            || (p_hi + 1u < sx1 && p_hi == excl_hi_raw && uint(resp_u16[row_off16 + p_hi + 1u]) >= plat_min)
+        );
+        uint half_plat = (p_hi - p_lo) >> 1;
+        uint win_eff = (p_hi > p_lo) ? max(pc.win, half_plat + 3u) : pc.win;
+        uint margin = (win_eff > half_plat) ? (win_eff - half_plat) : 0u;
+        uint a = max((p_lo > margin) ? (p_lo - margin) : 0u, sx0);
+        uint b = min(p_hi + 1u + margin, sx1);
+
+        // 3. Bidirectional ridge prominence check (bRCE) using scalar dom_at (zero ivec3 spills).
+        uint cy_u8 = load_y(y_row_off, cand_x);
+        int dom_c = dom_at(rcy0, cand_x, cy_u8);
+        bool wide_clipped = (p_hi >= p_lo + 4u) && (cand_v >= 55040u || cy_u8 >= 215u || dom_c >= 245);
+        uint brce_d2_eff = wide_clipped ? max(brce_d2, (p_hi - p_lo) + pc.win * 2u) : brce_d2;
+        bool has_both_shoulders = (p_lo >= sx0 + brce_d1) && (p_hi + brce_d1 < sx1);
+        bool ridge_ok = !skirt_of_excl;
+        uint sh_resp = 0u;
+        bool use_luma_cent = false;
+        int luma_sh_mid = 0;
+        int luma_sh_cx = 0;
+        int luma_slope_q8 = 0;
+        int luma_y_ped = 0;
+        if (ridge_ok && has_both_shoulders) {
+            uint lx1 = p_lo - brce_d1;
+            uint lx2 = max((p_lo > brce_d2_eff) ? (p_lo - brce_d2_eff) : 0u, sx0);
+            uint rx1 = p_hi + brce_d1;
+            uint rx2 = min(p_hi + brce_d2_eff, sx1 - 1u);
+            uint l1y = load_y(y_row_off, lx1);
+            uint l2y = load_y(y_row_off, lx2);
+            uint r1y = load_y(y_row_off, rx1);
+            uint r2y = load_y(y_row_off, rx2);
+            sh_resp = max(
+                min(uint(resp_u16[row_off16 + lx1]), uint(resp_u16[row_off16 + lx2])),
+                min(uint(resp_u16[row_off16 + rx1]), uint(resp_u16[row_off16 + rx2]))
+            );
+            uint brce_resp = (cand_v > sh_resp) ? (cand_v - sh_resp) : 0u;
+            int sh_dom = max(
+                min(dom_at(rcy0, lx1, l1y), dom_at(rcy0, lx2, l2y)),
+                min(dom_at(rcy0, rx1, r1y), dom_at(rcy0, rx2, r2y))
+            );
+            int brce_dom = dom_c - sh_dom;
+            int sh_y_l = min(int(l1y), int(l2y));
+            int sh_y_r = min(int(r1y), int(r2y));
+            int sh_y = max(sh_y_l, sh_y_r);
+            int brce_y = int(cy_u8) - sh_y;
+            ridge_ok = (brce_resp >= max(cand_v >> 2, 1536u) && (brce_dom >= 8 || dom_c >= 245))
+                || (brce_dom >= 28 && brce_resp >= 2048u)
+                || (int(cy_u8) >= 215 && brce_y >= 40 && (brce_dom >= 12 || dom_c >= 245));
+            // Full-res 4000x3000 Y luma-guided centroid guard (> 2048 only):
+            // engages strictly on unsaturated ridges over uniform background albedo (zero Sharpie/shadow step bias).
+            if (ridge_ok
+                && cy_u8 < 245u
+                && (p_hi - p_lo) <= 3u
+                && cand_v < 62720u
+                && brce_y >= 20
+                && abs(sh_y_l - sh_y_r) <= 18
+                && abs(int(l1y) - int(l2y)) <= 16
+                && abs(int(r1y) - int(r2y)) <= 16) {
+                int bg_l = (int(l1y) + int(l2y)) >> 1;
+                int bg_r = (int(r1y) + int(r2y)) >> 1;
+                int pos_l = int((lx1 + lx2) >> 1);
+                int pos_r = int((rx1 + rx2) >> 1);
+                int sh_span = max(pos_r - pos_l, 1);
+                use_luma_cent = true;
+                luma_sh_mid = (bg_l + bg_r) >> 1;
+                luma_sh_cx = (pos_l + pos_r) >> 1;
+                luma_slope_q8 = ((bg_r - bg_l) * 256) / sh_span;
+                luma_y_ped = max(brce_y >> 2, 4);
+            }
+        }
+
+        uint flat_lo = p_lo;
+        uint flat_hi = p_hi;
+        if (ridge_ok) {
+            uint ped_cap = (cand_v > 2048u) ? (cand_v - 2048u) : 0u;
+            uint ped_base = (cand_v >= 62720u && p_hi >= p_lo + 4u) ? (cand_v >> 1) : (cand_v >> 2);
+            uint ped = min(max(ped_base, sh_resp), ped_cap);
+            uint half_v = max((cand_v + sh_resp) >> 1, 1u);
+
+            uint raw_mass = 0u;
+            uint w_mass = 0u;
+            uint w_mom_lo = 0u;
+            uint w_mom_hi = 0u;
+            bool center_in_excl = (n_excl != 0u) && is_excl(cand_x, e0, e1, e2, e3, e4, e5, e6, e7);
+            if (plat_min > ped && !center_in_excl) {
+                uint n_plat = p_hi - p_lo + 1u;
+                raw_mass = plat_sum_rv;
+                w_mass = plat_sum_rv - n_plat * ped;
+                uint sum_pos = n_plat * p_lo + ((n_plat * (n_plat - 1u)) >> 1);
+                uint sub_hi, sub_lo;
+                umulExtended(ped, sum_pos, sub_hi, sub_lo);
+                uint borrow = (plat_mom_lo < sub_lo) ? 1u : 0u;
+                w_mom_lo = plat_mom_lo - sub_lo;
+                w_mom_hi = plat_mom_hi - sub_hi - borrow;
+            } else {
+                for (uint x = p_lo; x <= p_hi; ++x) {
+                    if (!center_in_excl || !is_excl(x, e0, e1, e2, e3, e4, e5, e6, e7)) {
+                        accum_centroid(x, uint(resp_u16[row_off16 + x]), ped, raw_mass, w_mass, w_mom_lo, w_mom_hi);
+                    }
+                }
+            }
+
+            // Compact single-loop FWHM + centroid on left wing [a, p_lo).
+            uint f_lo = p_lo;
+            bool f_lo_open = true;
+            if (a < p_lo) {
+                bool check_excl = (n_excl != 0u) && (a < excl_lo_raw);
+                uint lx = p_lo;
+                while (lx > a) {
+                    lx--;
+                    uint rv = uint(resp_u16[row_off16 + lx]);
+                    if (f_lo_open) { if (rv >= half_v) f_lo = lx; else f_lo_open = false; }
+                    if (rv != 0u && (!check_excl || !is_excl(lx, e0, e1, e2, e3, e4, e5, e6, e7))) {
+                        accum_centroid(lx, rv, ped, raw_mass, w_mass, w_mom_lo, w_mom_hi);
+                    }
+                }
+            }
+
+            // Compact single-loop FWHM + centroid on right wing [p_hi + 1, b).
+            uint f_hi = p_hi;
+            bool f_hi_open = true;
+            if (p_hi + 1u < b) {
+                bool check_excl = (n_excl != 0u) && ((b - 1u) > excl_hi_raw);
+                for (uint rx = p_hi + 1u; rx < b; ++rx) {
+                    uint rv = uint(resp_u16[row_off16 + rx]);
+                    if (f_hi_open) { if (rv >= half_v) f_hi = rx; else f_hi_open = false; }
+                    if (rv != 0u && (!check_excl || !is_excl(rx, e0, e1, e2, e3, e4, e5, e6, e7))) {
+                        accum_centroid(rx, rv, ped, raw_mass, w_mass, w_mom_lo, w_mom_hi);
+                    }
+                }
+            }
+
+            uint fwhm_u = f_hi - f_lo + 1u;
+            if (float(raw_mass) >= pc.low_min_mass && w_mass > 0u) {
+                uint seam_pad = wide_clipped ? max(half_plat + 3u, brce_d2_eff) : max(half_plat + 3u, 4u);
+                uint lx = max((p_lo > seam_pad) ? (p_lo - seam_pad) : 0u, sx0);
+                uint rx = min(p_hi + seam_pad, sx1 - 1u);
+                int ly_i = int(load_y(y_row_off, lx));
+                int ry_i = int(load_y(y_row_off, rx));
+                bool seam = false;
+                if (int(cy_u8) <= max(ly_i, ry_i) + 8) {
+                    ivec2 dc = dom_exc_at(rcy0, cand_x, cy_u8);
+                    ivec2 dl = dom_exc_at(rcy0, lx, uint(ly_i));
+                    ivec2 dr = dom_exc_at(rcy0, rx, uint(ry_i));
+                    seam = (dc.x <= max(dl.x, dr.x) + 4) && (dc.y <= max(dl.y, dr.y) + 4);
+                }
+                if (!seam && peak_count < 6u) {
+                    if (use_luma_cent) {
+                        uint rv_gate = max(cand_v >> 3, 1u);
+                        uint y_lo = max(a, (f_lo > 2u) ? (f_lo - 2u) : 0u);
+                        uint y_hi = min(b, f_hi + 3u);
+                        bool check_excl_y = (n_excl != 0u) && (y_lo < excl_lo_raw || (y_hi > 0u && (y_hi - 1u) > excl_hi_raw));
+                        uint y_mass = 0u;
+                        uint y_mom = 0u;
+                        for (uint x = y_lo; x < y_hi; ++x) {
+                            uint rv = uint(resp_u16[row_off16 + x]);
+                            if (rv >= rv_gate && (!check_excl_y || !is_excl(x, e0, e1, e2, e3, e4, e5, e6, e7))) {
+                                int yv_i = int(load_y(y_row_off, x));
+                                int y_bg = luma_sh_mid + (((int(x) - luma_sh_cx) * luma_slope_q8) >> 8);
+                                int y_exc = yv_i - y_bg;
+                                if (y_exc > luma_y_ped) {
+                                    uint yw = uint(y_exc - luma_y_ped);
+                                    y_mass += yw;
+                                    y_mom += yw * x;
+                                }
+                            }
+                        }
+                        if (y_mass >= 16u) {
+                            precise float r_pos = (float(w_mom_hi) * 4294967296.0 + float(w_mom_lo)) / float(w_mass);
+                            precise float y_pos = float(y_mom) / float(y_mass);
+                            if (abs(y_pos - r_pos) <= 1.25) {
+                                w_mom_lo = y_mom;
+                                w_mom_hi = 0u;
+                                w_mass = y_mass;
+                            }
+                        }
+                    }
+                    uint p_off = out_base + 1u + peak_count * 5u;
+                    peaks_u32[p_off + 0u] = w_mom_lo;
+                    peaks_u32[p_off + 1u] = w_mom_hi;
+                    peaks_u32[p_off + 2u] = w_mass;
+                    peaks_u32[p_off + 3u] = (cand_v << 16) | (fwhm_u & 0xFFFFu);
+                    peaks_u32[p_off + 4u] = raw_mass;
+                    peak_count++;
+                }
+            }
+        } else {
+            uint dspan_chk = (dirty_hi > dirty_lo) ? (dirty_hi - dirty_lo) : 0u;
+            if (attempt == 7u || best < pc.strong_thresh || n_excl >= 7u || dspan_chk <= pc.min_sep * 2u) {
+                break;
+            }
+            uint flat_floor = max((cand_v > 3584u) ? (cand_v - 3584u) : 0u, pc.low_peak_val);
+            uint fl_stop = max(sx0, excl_lo_raw);
+            while (flat_lo > fl_stop && uint(resp_u16[row_off16 + flat_lo - 1u]) >= flat_floor) {
+                flat_lo--;
+            }
+            uint fh_stop = min(sx1 - 1u, excl_hi_raw);
+            while (flat_hi < fh_stop && uint(resp_u16[row_off16 + flat_hi + 1u]) >= flat_floor) {
+                flat_hi++;
+            }
+        }
+
+        uint elo = (flat_lo > pc.min_sep) ? (flat_lo - pc.min_sep) : 0u;
+        uint ehi = min(flat_hi + pc.min_sep, pc.w);
+        uint epk = (elo & 0xFFFFu) | (ehi << 16);
+        if (n_excl == 0u) e0 = epk;
+        else if (n_excl == 1u) e1 = epk;
+        else if (n_excl == 2u) e2 = epk;
+        else if (n_excl == 3u) e3 = epk;
+        else if (n_excl == 4u) e4 = epk;
+        else if (n_excl == 5u) e5 = epk;
+        else if (n_excl == 6u) e6 = epk;
+        else e7 = epk;
+        n_excl++;
+
+        uint dspan = (dirty_hi > dirty_lo) ? (dirty_hi - dirty_lo) : 0u;
+        if (attempt == 7u || best < pc.strong_thresh || peak_count >= 6u || n_excl >= 8u || dspan <= pc.min_sep * 2u || (elo <= dirty_lo && ehi + 1u >= dirty_hi)) {
+            break;
+        }
+
+        // 4. Compact unified 32-bucket secondary peak search + strongest-first blocked scan.
+        uint best_pk = 0u;
+        uint blocked_mask = 0u;
+        uint best_blk_pk = 0u;
+        uint best_blk_bi = 32u;
+        if (!have_active) {
+            uint bi_lo = dirty_lo >> bucket_shift;
+            uint bi_hi = (dirty_hi - 1u) >> bucket_shift;
+            uint dbi = bi_hi - bi_lo;
+            active_buckets = (dbi >= 31u) ? 0xFFFFFFFFu : (((2u << dbi) - 1u) << bi_lo);
+            have_active = true;
+        }
+        // Bitmask-clear any bucket completely covered by [elo, ehi] in O(1) without DRAM loads.
+        {
+            uint bmask = (1u << bucket_shift) - 1u;
+            uint cov_lo = (elo + bmask) >> bucket_shift;
+            uint cov_hi_p1 = (ehi + 1u) >> bucket_shift;
+            if (cov_lo < cov_hi_p1 && cov_lo < 32u) {
+                uint ce = min(cov_hi_p1 - 1u, 31u);
+                uint cd = ce - cov_lo;
+                uint cov_mask = (cd >= 31u) ? 0xFFFFFFFFu : (((2u << cd) - 1u) << cov_lo);
+                active_buckets &= ~cov_mask;
+            }
+        }
+        if (active_buckets == 0u) break;
+        uint am = active_buckets;
+        while (am != 0u) {
+            uint bi = uint(findLSB(am));
+            am &= am - 1u;
+            uint pk = row_meta_u32[sub_pk_base + bi * pc.rows + ry];
+            if ((pk >> 16) < pc.low_peak_val) {
+                active_buckets &= ~(1u << bi);
+                continue;
+            }
+            uint sx = 0xFFFFu - (pk & 0xFFFFu);
+            if (is_excl(sx, e0, e1, e2, e3, e4, e5, e6, e7)) {
+                blocked_mask |= (1u << bi);
+                if (pk > best_blk_pk) { best_blk_pk = pk; best_blk_bi = bi; }
+            } else if (pk > best_pk) {
+                best_pk = pk;
+            }
+        }
+
+        uint bm = blocked_mask;
+        while (bm != 0u) {
+            uint bi;
+            if (best_blk_bi < 32u) {
+                bi = best_blk_bi;
+                best_blk_bi = 32u;
+                bm &= ~(1u << bi);
+            } else {
+                bi = uint(findLSB(bm));
+                bm &= bm - 1u;
+            }
+            uint sp_idx = sub_pk_base + bi * pc.rows + ry;
+            uint pk = row_meta_u32[sp_idx];
+            if (pk <= best_pk || (pk >> 16) < pc.low_peak_val) continue;
+            uint bx0 = max(dirty_lo, bi << bucket_shift);
+            uint bx1 = min(dirty_hi, (bi + 1u) << bucket_shift);
+            uint sub_best = 0u;
+            uint x = bx0;
+            while (x < bx1) {
+                x = skip_excl(x, e0, e1, e2, e3, e4, e5, e6, e7);
+                if (x >= bx1) break;
+                uint seg_hi = next_excl_lo(x, bx1, e0, e1, e2, e3, e4, e5, e6, e7);
+                for (; x < seg_hi; ++x) {
+                    uint v = uint(resp_u16[row_off16 + x]);
+                    if (v >= pc.low_peak_val) {
+                        sub_best = max(sub_best, (v << 16) | (0xFFFFu - x));
+                    }
+                }
+            }
+            row_meta_u32[sp_idx] = sub_best;
+            if (sub_best == 0u) {
+                active_buckets &= ~(1u << bi);
+            } else if (sub_best > best_pk) {
+                best_pk = sub_best;
+            }
+        }
+
+        uint nv = best_pk >> 16;
+        if (nv < pc.low_peak_val) break;
+        cand_v = nv;
+        cand_x = 0xFFFFu - (best_pk & 0xFFFFu);
+    }
+
+    peaks_u32[out_base] = peak_count;
+    if (run_pb_cnt != 0u) atomicAdd(g_hist[run_pb], 0u - run_pb_cnt);
+    if (run_yv_cnt != 0u) atomicAdd(g_hist[run_yv], run_yv_cnt);
+    if (add_255 != 0u) atomicAdd(g_hist[255], add_255);
+    if (meta_changed) {
+        row_meta_u32[meta_base + 0u] = dirty_lo;
+        row_meta_u32[meta_base + 1u] = dirty_hi;
+        row_meta_u32[meta_base + 2u] = best;
+    }
+}

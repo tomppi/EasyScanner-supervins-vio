@@ -29,7 +29,11 @@ namespace laser_clean {
 
 constexpr int kMinCleanPoints = 200;
 constexpr int kMinSweepBuckets = 3;
+#if defined(__ANDROID__) && !defined(GLOBAL_RACO_BA_HOST_TEST) && !defined(LASER_CLEAN_HOST_TEST)
 constexpr int64_t kMaxGridCells = 8000000LL;
+#else
+constexpr int64_t kMaxGridCells = 64000000LL;
+#endif
 constexpr uint64_t kEmptyVoxelKey = ~0ULL;
 constexpr uint8_t kCleanFlagSolid = 1u;
 constexpr uint8_t kCleanFlagClosed = 2u;
@@ -341,8 +345,10 @@ inline CleanReflectionsStats cleanLaserReflections(
   float minY = sy[loI] - kPadM, maxY = sy[hiI] + kPadM;
   float minZ = sz[loI] - kPadM, maxZ = sz[hiI] + kPadM;
 
-  // Optional locked 3D Scan Box ROI focus: clamps the 8M-voxel hash grid tightly onto the scanned
-  // object (+40 mm pad) for up to 30x denser voxel resolution, guarded against stale/shifted boxes.
+  const bool isFineVox = (voxelMm > 0.0f && voxelMm < 1.30f);
+
+  // Optional locked 3D Scan Box ROI focus: clamps the voxel hash grid tightly onto the scanned
+  // object (+40 mm pad on standard res; +15 mm on 12 MP fine voxel since scan_box already adds +35 mm).
   bool roiActive = false;
   if (roiAabb6M != nullptr &&
       std::isfinite(roiAabb6M[0]) && std::isfinite(roiAabb6M[1]) && std::isfinite(roiAabb6M[2]) &&
@@ -350,7 +356,7 @@ inline CleanReflectionsStats cleanLaserReflections(
       roiAabb6M[3] > roiAabb6M[0] + 0.010f &&
       roiAabb6M[4] > roiAabb6M[1] + 0.010f &&
       roiAabb6M[5] > roiAabb6M[2] + 0.010f) {
-    constexpr float kRoiPadM = 0.040f;
+    const float kRoiPadM = isFineVox ? 0.015f : 0.040f;
     const float rMinX = roiAabb6M[0] - kRoiPadM, rMaxX = roiAabb6M[3] + kRoiPadM;
     const float rMinY = roiAabb6M[1] - kRoiPadM, rMaxY = roiAabb6M[4] + kRoiPadM;
     const float rMinZ = roiAabb6M[2] - kRoiPadM, rMaxZ = roiAabb6M[5] + kRoiPadM;
@@ -382,7 +388,7 @@ inline CleanReflectionsStats cleanLaserReflections(
     return st;
   }
 
-  float voxM = std::clamp(voxelMm * 0.001f, 0.0015f, 0.010f);
+  float voxM = std::clamp(voxelMm * 0.001f, 0.0006f, 0.010f);
   int gx = static_cast<int>(std::ceil(spanX / voxM)) + 2;
   int gy = static_cast<int>(std::ceil(spanY / voxM)) + 2;
   int gz = static_cast<int>(std::ceil(spanZ / voxM)) + 2;
@@ -431,7 +437,10 @@ inline CleanReflectionsStats cleanLaserReflections(
     CleanVoxelSlot& s = grid.data()[si];
     if (s.key == kEmptyVoxelKey) continue;
     s.lastBucket = 0;
-    if ((s.sweepCnt >= 4 && s.ptCnt >= 12) || s.ptCnt >= 28) {
+    const bool isSolidCell = isFineVox
+        ? ((s.sweepCnt >= 4 && s.ptCnt >= 12) || (s.sweepCnt >= 2 && s.ptCnt >= 48))
+        : ((s.sweepCnt >= 4 && s.ptCnt >= 12) || s.ptCnt >= 28);
+    if (isSolidCell) {
       s.flags |= (kCleanFlagSolid | kCleanFlagClosed);
       solidCells++;
       const int32_t ix = static_cast<int32_t>((s.key >> 42) & 0x1FFFFFULL);
@@ -460,13 +469,25 @@ inline CleanReflectionsStats cleanLaserReflections(
     const int32_t iy = solidCoords[k * 3 + 1];
     const int32_t iz = solidCoords[k * 3 + 2];
     if (iy >= 1 && iy < gy - 1 && iz >= 1 && iz < gz - 1 && ix + 2 < gx && isSolidAt(ix + 2, iy, iz)) {
-      bridgedKeys.push_back(packVoxelKey21(ix + 1, iy, iz));
+      if (!isFineVox ||
+          (int(isSolidAt(ix + 1, iy - 1, iz)) + int(isSolidAt(ix + 1, iy + 1, iz)) +
+           int(isSolidAt(ix + 1, iy, iz - 1)) + int(isSolidAt(ix + 1, iy, iz + 1))) >= 2) {
+        bridgedKeys.push_back(packVoxelKey21(ix + 1, iy, iz));
+      }
     }
     if (ix >= 1 && ix < gx - 1 && iz >= 1 && iz < gz - 1 && iy + 2 < gy && isSolidAt(ix, iy + 2, iz)) {
-      bridgedKeys.push_back(packVoxelKey21(ix, iy + 1, iz));
+      if (!isFineVox ||
+          (int(isSolidAt(ix - 1, iy + 1, iz)) + int(isSolidAt(ix + 1, iy + 1, iz)) +
+           int(isSolidAt(ix, iy + 1, iz - 1)) + int(isSolidAt(ix, iy + 1, iz + 1))) >= 2) {
+        bridgedKeys.push_back(packVoxelKey21(ix, iy + 1, iz));
+      }
     }
     if (ix >= 1 && ix < gx - 1 && iy >= 1 && iy < gy - 1 && iz + 2 < gz && isSolidAt(ix, iy, iz + 2)) {
-      bridgedKeys.push_back(packVoxelKey21(ix, iy, iz + 1));
+      if (!isFineVox ||
+          (int(isSolidAt(ix - 1, iy, iz + 1)) + int(isSolidAt(ix + 1, iy, iz + 1)) +
+           int(isSolidAt(ix, iy - 1, iz + 1)) + int(isSolidAt(ix, iy + 1, iz + 1))) >= 2) {
+        bridgedKeys.push_back(packVoxelKey21(ix, iy, iz + 1));
+      }
     }
   }
   for (uint64_t bk : bridgedKeys) {
@@ -483,8 +504,8 @@ inline CleanReflectionsStats cleanLaserReflections(
   std::vector<uint64_t>().swap(ptKeys);
 
   // Pass 2: Parallel dual-ray exit-then-reenter opaque occlusion check.
-  const float stepM = std::max(0.0014f, voxM * 0.64f);
-  const float startM = std::max(0.0020f, voxM * 0.80f);
+  const float stepM = std::max(isFineVox ? 0.00045f : 0.0014f, voxM * 0.64f);
+  const float startM = std::max(isFineVox ? 0.0010f : 0.0020f, voxM * (isFineVox ? 1.15f : 0.80f));
   constexpr float kMaxMarchM = 0.140f;
   constexpr float kEndMarginM = 0.020f;
 
@@ -586,7 +607,7 @@ inline CleanReflectionsStats cleanLaserReflections(
 
   // Pass 3: Free-space carving from up to 100k confirmed unblocked solid-surface rays.
   const float carveStepM = voxM;
-  const float carveStartM = std::max(0.0075f, voxM * 3.0f);
+  const float carveStartM = std::max(isFineVox ? 0.0030f : 0.0075f, voxM * 3.0f);
   constexpr float kCarveMaxM = 0.160f;
   if (solidSurvivingCount >= 50) {
     const int rayStride = std::max(1, solidSurvivingCount / 100000);
@@ -643,8 +664,23 @@ inline CleanReflectionsStats cleanLaserReflections(
       nGhost++;
     } else if (crv >= 5 && crv >= swB * 2 && cntB < 20) {
       nCarved++;
-    } else if (cntB < 5 && swB <= 1) {
-      nSpeck++;
+    } else if (isFineVox ? (cntB <= 2 && swB <= 1) : (cntB < 5 && swB <= 1)) {
+      bool touchesSolid = false;
+      if (isFineVox) {
+        const int32_t sx = static_cast<int32_t>((s.key >> 42) & 0x1FFFFFULL);
+        const int32_t sy = static_cast<int32_t>((s.key >> 21) & 0x1FFFFFULL);
+        const int32_t sz = static_cast<int32_t>(s.key & 0x1FFFFFULL);
+        touchesSolid =
+            (sx > 0 && isSolidAt(sx - 1, sy, sz)) || (sx + 1 < gx && isSolidAt(sx + 1, sy, sz)) ||
+            (sy > 0 && isSolidAt(sx, sy - 1, sz)) || (sy + 1 < gy && isSolidAt(sx, sy + 1, sz)) ||
+            (sz > 0 && isSolidAt(sx, sy, sz - 1)) || (sz + 1 < gz && isSolidAt(sx, sy, sz + 1));
+      }
+      if (touchesSolid) {
+        keep[i] = 1;
+        keptCount++;
+      } else {
+        nSpeck++;
+      }
     } else {
       keep[i] = 1;
       keptCount++;

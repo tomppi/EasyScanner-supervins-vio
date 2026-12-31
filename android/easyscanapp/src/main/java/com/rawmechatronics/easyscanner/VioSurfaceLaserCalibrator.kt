@@ -2201,6 +2201,6 @@ class VioSurfaceLaserCalibrator {
         private const val REFINE_EVERY_FRAMES = 6
         private const val MIN_BASELINE_MM = 20.0
         private const val MAX_BASELINE_MM = 450.0
-        private const val MIN_MAJOR_AXIS_NORMAL = 0.85
+        private const val MIN_MAJOR_AXIS_NORMAL = 0.60
     }
 }

@@ -547,6 +547,50 @@ class LaserAfSpotTrackerTest {
         assertEquals("BOX+TBL", objRes.sourceTag)
         assertEquals(0.2595f, objRes.distanceM, 0.008f)
         assertTrue("Expected finite 3D world anchor for VIO hold", objRes.worldZ.isFinite())
+
+        // Frame 3: Mirrors Fold5 20261230-191211 Episode 1 (fr 678..685):
+        // Bare desk with BOTH -7.0 mm vertical VIO drift AND 1.8 deg pitch tilt across 270 mm desk
+        // (~8.5 mm linear ramp, so upper half of bare desk sits > 5 mm above scalar 35th-pct floor!).
+        // Linear table-tilt baseline MUST cancel the tilt and return null (NEVER lock onto desk!)
+        // both WITH a 3D scan box and in box-free pre-scan table mode.
+        val tiltedBareDesk = FloatArray(120 * 3)
+        for (i in 0 until 120) {
+            val yMm = -135.0 + 270.0 * (i / 119.0)
+            // World z = -7.0 mm + 0.032 * yMm (~1.8 deg tilt -> -11.3 mm .. -2.7 mm; 8.6 mm ramp!)
+            val wzMm = -7.0 + 0.032 * yMm
+            putLaserPoint(tiltedBareDesk, i, yMm = yMm, zMm = 300.0 - wzMm)
+        }
+        val tiltedBoxRes = LaserAfSpotTracker.detectObjectBreak(
+            laserCamMm = tiltedBareDesk, pointCount = 120,
+            fx = fx, fy = fy, cx = cx, cy = cy, frameW = w, frameH = h,
+            worldPose = pose, scanBox = box, preScanTable = table,
+        )
+        assertEquals("Tilted bare desk inside box MUST be rejected (null -> VIO hold)", null, tiltedBoxRes)
+
+        val tiltedBoxFreeRes = LaserAfSpotTracker.detectObjectBreak(
+            laserCamMm = tiltedBareDesk, pointCount = 120,
+            fx = fx, fy = fy, cx = cx, cy = cy, frameW = w, frameH = h,
+            worldPose = pose, scanBox = null, preScanTable = table,
+        )
+        assertEquals("Tilted bare desk in box-free pre-scan mode MUST also be rejected", null, tiltedBoxFreeRes)
+
+        // Frame 4: Same -7 mm + 1.8 deg tilted desk WITH a 45 mm cube in the middle -> locks cleanly!
+        val tiltedWithCube = FloatArray(120 * 3)
+        for (i in 0 until 120) {
+            val yMm = -135.0 + 270.0 * (i / 119.0)
+            val onCube = yMm in -22.0..22.0
+            val wzMm = -7.0 + 0.032 * yMm + (if (onCube) 45.0 else 0.0)
+            putLaserPoint(tiltedWithCube, i, yMm = yMm, zMm = 300.0 - wzMm)
+        }
+        val cubeRes = LaserAfSpotTracker.detectObjectBreak(
+            laserCamMm = tiltedWithCube, pointCount = 120,
+            fx = fx, fy = fy, cx = cx, cy = cy, frameW = w, frameH = h,
+            worldPose = pose, scanBox = null, preScanTable = table,
+        )
+        assertNotNull("Expected cube lock above tilted pre-scan table even without 3D box", cubeRes)
+        cubeRes!!
+        assertEquals("TBL", cubeRes.sourceTag)
+        assertEquals(0.262f, cubeRes.distanceM, 0.010f)
     }
 
     @Test

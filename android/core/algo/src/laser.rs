@@ -412,6 +412,7 @@ fn extract_row_peaks_from_resp(
     min_sep: usize,
     strong_thresh: u16,
     use_band_uv: bool,
+    hi_res_luma: bool,
 ) {
     let yu = y as u32;
     let mut excl_spans = [(0usize, 0usize); MAX_SCAN_ATTEMPTS];
@@ -556,6 +557,8 @@ fn extract_row_peaks_from_resp(
             brce_d2
         };
         let has_both_shoulders = p_lo >= sx0 + brce_d1 && p_hi + brce_d1 < sx1;
+        let mut use_luma_cent = false;
+        let (mut luma_sh_mid, mut luma_sh_cx, mut luma_slope_q8, mut luma_y_ped) = (0i32, 0i32, 0i32, 0i32);
         let (ridge_ok, sh_resp) = if skirt_of_excl {
             (false, 0)
         } else if has_both_shoulders {
@@ -563,7 +566,8 @@ fn extract_row_peaks_from_resp(
             let lx2 = p_lo.saturating_sub(brce_d2_eff).max(sx0);
             let rx1 = p_hi + brce_d1;
             let rx2 = (p_hi + brce_d2_eff).min(sx1 - 1);
-            bidirectional_ridge_check(
+            let (l1y, l2y, r1y, r2y) = (y_row[lx1], y_row[lx2], y_row[rx1], y_row[rx2]);
+            let (ok, sr) = bidirectional_ridge_check(
                 cand_v,
                 center_rgb,
                 center_y,
@@ -571,16 +575,42 @@ fn extract_row_peaks_from_resp(
                 f.rgb_at(lx2, y),
                 f.rgb_at(rx1, y),
                 f.rgb_at(rx2, y),
-                y_row[lx1],
-                y_row[lx2],
-                y_row[rx1],
-                y_row[rx2],
+                l1y,
+                l2y,
+                r1y,
+                r2y,
                 row_out[lx1],
                 row_out[lx2],
                 row_out[rx1],
                 row_out[rx2],
                 color,
-            )
+            );
+            if hi_res_luma && ok {
+                let sh_y_l = (l1y as i32).min(l2y as i32);
+                let sh_y_r = (r1y as i32).min(r2y as i32);
+                let sh_y = sh_y_l.max(sh_y_r);
+                let brce_y = center_y as i32 - sh_y;
+                if center_y < 245
+                    && (p_hi - p_lo) <= 3
+                    && cand_v < 62720
+                    && brce_y >= 20
+                    && (sh_y_l - sh_y_r).abs() <= 18
+                    && (l1y as i32 - l2y as i32).abs() <= 16
+                    && (r1y as i32 - r2y as i32).abs() <= 16
+                {
+                    let bg_l = (l1y as i32 + l2y as i32) >> 1;
+                    let bg_r = (r1y as i32 + r2y as i32) >> 1;
+                    let pos_l = ((lx1 + lx2) >> 1) as i32;
+                    let pos_r = ((rx1 + rx2) >> 1) as i32;
+                    let sh_span = (pos_r - pos_l).max(1);
+                    use_luma_cent = true;
+                    luma_sh_mid = (bg_l + bg_r) >> 1;
+                    luma_sh_cx = (pos_l + pos_r) >> 1;
+                    luma_slope_q8 = ((bg_r - bg_l) * 256) / sh_span;
+                    luma_y_ped = (brce_y >> 2).max(4);
+                }
+            }
+            (ok, sr)
         } else {
             (true, 0)
         };
@@ -635,6 +665,36 @@ fn extract_row_peaks_from_resp(
                     color,
                 );
                 if !seam {
+                    if use_luma_cent {
+                        let rv_gate = (cand_v >> 3).max(1);
+                        let y_lo = a.max(f_lo.saturating_sub(2));
+                        let y_hi = b.min(f_hi + 3);
+                        let mut y_mass = 0u32;
+                        let mut y_mom = 0u32;
+                        for x in y_lo..y_hi {
+                            let rv = row_out[x];
+                            if rv >= rv_gate && !is_excl(x) {
+                                let yv_i = y_row[x] as i32;
+                                let y_bg = luma_sh_mid + (((x as i32 - luma_sh_cx) * luma_slope_q8) >> 8);
+                                let y_exc = yv_i - y_bg;
+                                if y_exc > luma_y_ped {
+                                    let yw = (y_exc - luma_y_ped) as u32;
+                                    y_mass += yw;
+                                    y_mom += yw * x as u32;
+                                }
+                            }
+                        }
+                        if y_mass >= 16 {
+                            let r_pos = (((w_moment >> 32) as u32 as f32) * 4294967296.0
+                                + ((w_moment & 0xFFFF_FFFF) as u32 as f32))
+                                / (w_mass as f32);
+                            let y_pos = (y_mom as f32) / (y_mass as f32);
+                            if (y_pos - r_pos).abs() <= 1.25 {
+                                w_moment = y_mom as u64;
+                                w_mass = y_mass;
+                            }
+                        }
+                    }
                     let pos = pos_from_mom_u64(w_moment, w_mass);
                     line_peaks.push(ScanPeak {
                         pos,
@@ -728,17 +788,32 @@ struct Tolerances {
     dy_step: f32,
     min_chain: usize,
     min_mass: f32,
+    fwhm_scale: f32,
 }
 
 impl Tolerances {
     fn for_frame(w: usize, h: usize, p: &LaserParams) -> Self {
-        let s = (w.max(h) as f32 / 1920.0).max(0.1);
-        Self {
-            peak_win: ((10.0 * s).round() as usize).max(2),
-            max_gap: 28.0 * s,
-            dy_step: 10.0 * s,
-            min_chain: ((15.0 * s).round() as usize).max(p.min_points),
-            min_mass: p.min_mass * s,
+        let max_dim = w.max(h);
+        let s = (max_dim as f32 / 1920.0).max(0.1);
+        if max_dim > HIGH_RES_LASER_OPT_MIN_DIM {
+            Self {
+                peak_win: ((10.0 * s).round() as usize).max(2),
+                max_gap: 28.0 * s,
+                dy_step: 10.0 * s,
+                // Preserve 2-3 mm stepped ledges & small bosses on > 2048 frames (~21 px vs 31 px)
+                min_chain: ((10.0 * s).round() as usize).max(p.min_points),
+                min_mass: p.min_mass * s,
+                fwhm_scale: s,
+            }
+        } else {
+            Self {
+                peak_win: ((10.0 * s).round() as usize).max(2),
+                max_gap: 28.0 * s,
+                dy_step: 10.0 * s,
+                min_chain: ((15.0 * s).round() as usize).max(p.min_points),
+                min_mass: p.min_mass * s,
+                fwhm_scale: 1.0,
+            }
         }
     }
 }
@@ -926,6 +1001,11 @@ pub struct LaserDetector {
     merge_grid: Vec<(u32, u32)>,
     merge_coarse_grid: Vec<(u32, u32)>,
     contour_scratch: ContourScratch,
+    /// Dedicated scratch + persistent `BIG`-pinned helper thread used ONLY on high-res
+    /// (`> 2048`) GPU frames to overlap `col_peaks` unpack + `colC` contour extraction
+    /// directly behind `rowC` (0-ULP bit-exact; `<= 2048` never spawns or touches this).
+    col_contour_scratch: ContourScratch,
+    hi_res_col_worker: Option<HighResColWorker>,
     gpu: Option<crate::gpu_laser::GpuLaserPass1>,
     gpu_init_attempted: bool,
     gpu_mode: GpuLaserMode,
@@ -944,6 +1024,10 @@ pub struct LaserDetector {
     gpu_csat_hw_sum_ms: f64,
     gpu_cpk_hw_sum_ms: f64,
     gpu_stg_hw_sum_ms: f64,
+    gpu_unpk_sum_ms: f64,
+    gpu_rowc_sum_ms: f64,
+    gpu_colc_sum_ms: f64,
+    gpu_mrg_sum_ms: f64,
     gpu_detect_sum_ms: f64,
     pub stats: LaserStats,
 }
@@ -1187,17 +1271,18 @@ impl LaserDetector {
                     self.stats.gpu_used = true;
                     self.stats.peak = peak as u8;
                     if (peak as f32) < (p.thresh as f32).max(1.0) {
-                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, 0.0, 0.0, 0.0, 0.0, readback_cached, readback_coherent);
                         return false;
                     }
                     let level = (p.thresh as f32).max(p.frac * peak as f32);
                     let above: u32 = hist[(level.floor() as usize + 1).min(256)..].iter().sum();
                     self.stats.above_level = above;
                     if (above as usize) < p.min_points {
-                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, 0.0, 0.0, 0.0, 0.0, readback_cached, readback_coherent);
                         return false;
                     }
 
+                    let t_unpk0 = std::time::Instant::now();
                     unpack_gpu_peaks_slice(
                         s1_out.row_peaks_u32,
                         s1_out.row_steger_xy,
@@ -1223,6 +1308,7 @@ impl LaserDetector {
                             }
                         }
                     }
+                    let mut unpk_ms = t_unpk0.elapsed().as_secs_f64() * 1000.0;
 
                     let row_bounds = AxisBounds {
                         lo: 0,
@@ -1230,6 +1316,44 @@ impl LaserDetector {
                         lo_cropped: y0 >= 16,
                         hi_cropped: y1 + 16 <= h,
                     };
+                    let use_high_res_fast = w.max(h) > HIGH_RES_LASER_OPT_MIN_DIM;
+                    let min_strong_cols = (tol.min_chain / 3).max(5).min(tol.min_chain);
+                    let can_speculate_col = use_high_res_fast
+                        && active_col_count >= tol.min_chain
+                        && col_sat_count <= crate::gpu_laser::COL_SAT_CAP as u32
+                        && post_strong_cols >= min_strong_cols;
+
+                    // On high-res (`> 2048`) frames, overlap `col_peaks` unpack + column contour
+                    // extraction on 1 persistent non-PRIME `BIG` helper thread while `rowC` runs
+                    // on `es-proc`. If `should_skip_col_pass` later returns true, we simply clear
+                    // `self.col_pts` for 100% 0-ULP bit-exact parity.
+                    if can_speculate_col {
+                        let col_bounds = AxisBounds::from_roi_cols(roi, y1 - y0, w);
+                        let worker = self.hi_res_col_worker.get_or_insert_with(HighResColWorker::new);
+                        // SAFETY: all referenced slices/vecs remain exclusively borrowed until
+                        // `worker.finish()` returns immediately after `rowC` below.
+                        unsafe {
+                            worker.start(HiResColJob {
+                                col_peaks_u32_ptr: col_peaks_u32.as_ptr(),
+                                col_peaks_u32_len: col_peaks_u32.len(),
+                                col_steger_ptr: s1_out.col_steger_xy.as_ptr(),
+                                col_steger_len: s1_out.col_steger_xy.len(),
+                                col_peaks_ptr: self.col_peaks.as_mut_ptr(),
+                                w,
+                                roi_x0,
+                                roi_x1,
+                                col_bounds,
+                                tol,
+                                params: *p,
+                                strong_val_floor,
+                                scratch_ptr: &mut self.col_contour_scratch as *mut ContourScratch,
+                                out_pts_ptr: &mut self.col_pts as *mut Vec<[f32; 2]>,
+                                out_ref_ptr: &mut self.col_ref_pts as *mut Vec<[f32; 2]>,
+                            });
+                        }
+                    }
+
+                    let t_rowc0 = std::time::Instant::now();
                     let row_score = extract_adaptive_contour(
                         &self.row_peaks[y0..y1],
                         y0,
@@ -1238,11 +1362,23 @@ impl LaserDetector {
                         &tol,
                         p,
                         strong_val_floor,
+                        use_high_res_fast,
                         &mut self.contour_scratch,
                         &mut self.row_pts,
                         &mut self.row_ref_pts,
                     );
+                    let rowc_ms = t_rowc0.elapsed().as_secs_f64() * 1000.0;
                     let b = row_score > 0.0;
+
+                    let mut colc_ms = 0.0f64;
+                    let spec_col_score = if can_speculate_col {
+                        let t_wait0 = std::time::Instant::now();
+                        let s = self.hi_res_col_worker.as_mut().unwrap().finish();
+                        colc_ms = t_wait0.elapsed().as_secs_f64() * 1000.0;
+                        s
+                    } else {
+                        0.0
+                    };
 
                     let skip_col_pass = should_skip_col_pass(
                         b,
@@ -1256,8 +1392,8 @@ impl LaserDetector {
                         min_col_v_without_halo,
                         strong_val_floor,
                         tol.min_chain,
+                        use_high_res_fast,
                     );
-                    let min_strong_cols = (tol.min_chain / 3).max(5).min(tol.min_chain);
 
                     let col_score = 'gpu_col_pass: {
                         if skip_col_pass || active_col_count < tol.min_chain {
@@ -1275,6 +1411,10 @@ impl LaserDetector {
                             self.col_ref_pts.clear();
                             break 'gpu_col_pass 0.0;
                         }
+                        if can_speculate_col {
+                            break 'gpu_col_pass spec_col_score;
+                        }
+                        let t_cunpk0 = std::time::Instant::now();
                         for lp in &mut self.col_peaks[0..roi_x0] {
                             lp.clear();
                         }
@@ -1288,8 +1428,10 @@ impl LaserDetector {
                         for lp in &mut self.col_peaks[roi_x1..w] {
                             lp.clear();
                         }
+                        unpk_ms += t_cunpk0.elapsed().as_secs_f64() * 1000.0;
                         let col_bounds = AxisBounds::from_roi_cols(roi, y1 - y0, w);
-                        extract_adaptive_contour(
+                        let t_colc0 = std::time::Instant::now();
+                        let score = extract_adaptive_contour(
                             &self.col_peaks[0..w],
                             0,
                             false,
@@ -1297,18 +1439,22 @@ impl LaserDetector {
                             &tol,
                             p,
                             strong_val_floor,
+                            use_high_res_fast,
                             &mut self.contour_scratch,
                             &mut self.col_pts,
                             &mut self.col_ref_pts,
-                        )
+                        );
+                        colc_ms = t_colc0.elapsed().as_secs_f64() * 1000.0;
+                        score
                     };
 
                     let merge_scale = (w.max(h) as f32 / 960.0).max(0.6);
                     let min_merge_run = (tol.min_chain / 2).max(6);
                     let a = col_score > 0.0;
+                    let t_mrg0 = std::time::Instant::now();
                     match (a, b) {
                         (false, false) => {
-                            self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
+                            self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, unpk_ms, rowc_ms, colc_ms, 0.0, readback_cached, readback_coherent);
                             return false;
                         }
                         (true, false) => {
@@ -1321,6 +1467,7 @@ impl LaserDetector {
                                 min_merge_run,
                                 tol.max_gap,
                                 merge_scale,
+                                use_high_res_fast,
                                 &mut self.merge_grid,
                                 &mut self.merge_coarse_grid,
                                 &mut self.merged_pts,
@@ -1337,6 +1484,7 @@ impl LaserDetector {
                                 min_merge_run,
                                 tol.max_gap,
                                 merge_scale,
+                                use_high_res_fast,
                                 &mut self.merge_grid,
                                 &mut self.merge_coarse_grid,
                                 &mut self.merged_pts,
@@ -1353,6 +1501,7 @@ impl LaserDetector {
                                 min_merge_run,
                                 tol.max_gap,
                                 merge_scale,
+                                use_high_res_fast,
                                 &mut self.merge_grid,
                                 &mut self.merge_coarse_grid,
                                 &mut self.merged_pts,
@@ -1369,6 +1518,7 @@ impl LaserDetector {
                                 min_merge_run,
                                 tol.max_gap,
                                 merge_scale,
+                                use_high_res_fast,
                                 &mut self.merge_grid,
                                 &mut self.merge_coarse_grid,
                                 &mut self.merged_pts,
@@ -1376,8 +1526,9 @@ impl LaserDetector {
                             );
                         }
                     }
+                    let mrg_ms = t_mrg0.elapsed().as_secs_f64() * 1000.0;
                     if self.merged_pts.len() < p.min_points {
-                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, unpk_ms, rowc_ms, colc_ms, mrg_ms, readback_cached, readback_coherent);
                         return false;
                     }
                     let step = if p.max_points > 0 && self.merged_pts.len() > p.max_points {
@@ -1389,7 +1540,7 @@ impl LaserDetector {
                     for &pt in self.merged_ref_pts.iter().step_by(step) {
                         out.push(pt);
                     }
-                    self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
+                    self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, unpk_ms, rowc_ms, colc_ms, mrg_ms, readback_cached, readback_coherent);
                     return true;
                 }
             }
@@ -1962,6 +2113,7 @@ impl LaserDetector {
                         min_sep,
                         strong_thresh_q8,
                         true,
+                        w.max(h) > HIGH_RES_LASER_OPT_MIN_DIM,
                     );
                     if dirty_lo < dirty_hi {
                         *dirty = (dirty_lo, dirty_hi);
@@ -2016,6 +2168,8 @@ impl LaserDetector {
             (1.25 * (w.max(h) as f32 / 1280.0).sqrt()).clamp(1.0, 2.6 * hi_scale.sqrt());
         refine_peaks_steger_1d(
             &self.resp,
+            f.y,
+            f.y_stride,
             w,
             h,
             y0,
@@ -2032,6 +2186,7 @@ impl LaserDetector {
             lo_cropped: y0 >= 16,
             hi_cropped: y1 + 16 <= h,
         };
+        let use_high_res_fast = w.max(h) > HIGH_RES_LASER_OPT_MIN_DIM;
         let row_score = extract_adaptive_contour(
             &self.row_peaks[y0..y1],
             y0,
@@ -2040,6 +2195,7 @@ impl LaserDetector {
             &tol,
             p,
             strong_val_floor,
+            use_high_res_fast,
             &mut self.contour_scratch,
             &mut self.row_pts,
             &mut self.row_ref_pts,
@@ -2058,6 +2214,7 @@ impl LaserDetector {
             min_col_v_without_halo,
             strong_val_floor,
             tol.min_chain,
+            use_high_res_fast,
         );
 
         // Lossless early skip: if fewer active columns exist than the minimum chain length,
@@ -2257,6 +2414,8 @@ impl LaserDetector {
                             brce_d2
                         };
                         let has_both_shoulders = p_lo >= y0 + brce_d1 && p_hi + brce_d1 < y1;
+                        let mut use_luma_cent = false;
+                        let (mut luma_sh_mid, mut luma_sh_cy, mut luma_slope_q8, mut luma_y_ped) = (0i32, 0i32, 0i32, 0i32);
                         let (ridge_ok, sh_resp) = if skirt_of_excl {
                             (false, 0)
                         } else if has_both_shoulders {
@@ -2264,7 +2423,13 @@ impl LaserDetector {
                             let ly2 = p_lo.saturating_sub(brce_d2_eff).max(y0);
                             let ry1 = p_hi + brce_d1;
                             let ry2 = (p_hi + brce_d2_eff).min(y1 - 1);
-                            bidirectional_ridge_check(
+                            let (l1y, l2y, r1y, r2y) = (
+                                f.y[ly1 * f.y_stride + x],
+                                f.y[ly2 * f.y_stride + x],
+                                f.y[ry1 * f.y_stride + x],
+                                f.y[ry2 * f.y_stride + x],
+                            );
+                            let (ok, sr) = bidirectional_ridge_check(
                                 best_v,
                                 center_rgb,
                                 center_y,
@@ -2272,16 +2437,42 @@ impl LaserDetector {
                                 f.rgb_at(x, ly2),
                                 f.rgb_at(x, ry1),
                                 f.rgb_at(x, ry2),
-                                f.y[ly1 * f.y_stride + x],
-                                f.y[ly2 * f.y_stride + x],
-                                f.y[ry1 * f.y_stride + x],
-                                f.y[ry2 * f.y_stride + x],
+                                l1y,
+                                l2y,
+                                r1y,
+                                r2y,
                                 resp_ref[ly1 * w + x],
                                 resp_ref[ly2 * w + x],
                                 resp_ref[ry1 * w + x],
                                 resp_ref[ry2 * w + x],
                                 color,
-                            )
+                            );
+                            if use_high_res_fast && ok {
+                                let sh_y_l = (l1y as i32).min(l2y as i32);
+                                let sh_y_r = (r1y as i32).min(r2y as i32);
+                                let sh_y = sh_y_l.max(sh_y_r);
+                                let brce_y = center_y as i32 - sh_y;
+                                if center_y < 245
+                                    && (p_hi - p_lo) <= 3
+                                    && best_v < 62720
+                                    && brce_y >= 20
+                                    && (sh_y_l - sh_y_r).abs() <= 18
+                                    && (l1y as i32 - l2y as i32).abs() <= 16
+                                    && (r1y as i32 - r2y as i32).abs() <= 16
+                                {
+                                    let bg_l = (l1y as i32 + l2y as i32) >> 1;
+                                    let bg_r = (r1y as i32 + r2y as i32) >> 1;
+                                    let pos_l = ((ly1 + ly2) >> 1) as i32;
+                                    let pos_r = ((ry1 + ry2) >> 1) as i32;
+                                    let sh_span = (pos_r - pos_l).max(1);
+                                    use_luma_cent = true;
+                                    luma_sh_mid = (bg_l + bg_r) >> 1;
+                                    luma_sh_cy = (pos_l + pos_r) >> 1;
+                                    luma_slope_q8 = ((bg_r - bg_l) * 256) / sh_span;
+                                    luma_y_ped = (brce_y >> 2).max(4);
+                                }
+                            }
+                            (ok, sr)
                         } else {
                             (true, 0)
                         };
@@ -2336,6 +2527,36 @@ impl LaserDetector {
                                     color,
                                 );
                                 if !seam {
+                                    if use_luma_cent {
+                                        let rv_gate = (best_v >> 3).max(1);
+                                        let y_lo = a_row.max(f_lo.saturating_sub(2));
+                                        let y_hi = b_row.min(f_hi + 3);
+                                        let mut y_mass = 0u32;
+                                        let mut y_mom = 0u32;
+                                        for yy in y_lo..y_hi {
+                                            let rv = resp_ref[yy * w + x];
+                                            if rv >= rv_gate && !is_excl(yy) {
+                                                let yv_i = f.y[yy * f.y_stride + x] as i32;
+                                                let y_bg = luma_sh_mid + (((yy as i32 - luma_sh_cy) * luma_slope_q8) >> 8);
+                                                let y_exc = yv_i - y_bg;
+                                                if y_exc > luma_y_ped {
+                                                    let yw = (y_exc - luma_y_ped) as u32;
+                                                    y_mass += yw;
+                                                    y_mom += yw * yy as u32;
+                                                }
+                                            }
+                                        }
+                                        if y_mass >= 16 {
+                                            let r_pos = (((w_moment >> 32) as u32 as f32) * 4294967296.0
+                                                + ((w_moment & 0xFFFF_FFFF) as u32 as f32))
+                                                / (w_mass as f32);
+                                            let y_pos = (y_mom as f32) / (y_mass as f32);
+                                            if (y_pos - r_pos).abs() <= 1.25 {
+                                                w_moment = y_mom as u64;
+                                                w_mass = y_mass;
+                                            }
+                                        }
+                                    }
                                     let pos = pos_from_mom_u64(w_moment, w_mass);
                                     line_peaks.push(ScanPeak {
                                         pos,
@@ -2422,6 +2643,8 @@ impl LaserDetector {
 
             refine_peaks_steger_1d(
                 &self.resp,
+                f.y,
+                f.y_stride,
                 w,
                 h,
                 y0,
@@ -2440,6 +2663,7 @@ impl LaserDetector {
                 &tol,
                 p,
                 strong_val_floor,
+                use_high_res_fast,
                 &mut self.contour_scratch,
                 &mut self.col_pts,
                 &mut self.col_ref_pts,
@@ -2460,6 +2684,7 @@ impl LaserDetector {
                     min_merge_run,
                     tol.max_gap,
                     merge_scale,
+                    use_high_res_fast,
                     &mut self.merge_grid,
                     &mut self.merge_coarse_grid,
                     &mut self.merged_pts,
@@ -2476,6 +2701,7 @@ impl LaserDetector {
                     min_merge_run,
                     tol.max_gap,
                     merge_scale,
+                    use_high_res_fast,
                     &mut self.merge_grid,
                     &mut self.merge_coarse_grid,
                     &mut self.merged_pts,
@@ -2492,6 +2718,7 @@ impl LaserDetector {
                     min_merge_run,
                     tol.max_gap,
                     merge_scale,
+                    use_high_res_fast,
                     &mut self.merge_grid,
                     &mut self.merge_coarse_grid,
                     &mut self.merged_pts,
@@ -2508,6 +2735,7 @@ impl LaserDetector {
                     min_merge_run,
                     tol.max_gap,
                     merge_scale,
+                    use_high_res_fast,
                     &mut self.merge_grid,
                     &mut self.merge_coarse_grid,
                     &mut self.merged_pts,
@@ -2530,6 +2758,7 @@ impl LaserDetector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_gpu_timing(
         &mut self,
         w: usize,
@@ -2537,6 +2766,10 @@ impl LaserDetector {
         roi_area: usize,
         up_ms: f32,
         detect_ms: f64,
+        unpk_ms: f64,
+        rowc_ms: f64,
+        colc_ms: f64,
+        mrg_ms: f64,
         readback_cached: bool,
         readback_coherent: bool,
     ) {
@@ -2561,6 +2794,10 @@ impl LaserDetector {
             self.gpu_cpk_hw_sum_ms += gpu.last_col_pk_gpu_ms as f64;
             self.gpu_stg_hw_sum_ms += gpu.last_steger_gpu_ms as f64;
         }
+        self.gpu_unpk_sum_ms += unpk_ms;
+        self.gpu_rowc_sum_ms += rowc_ms;
+        self.gpu_colc_sum_ms += colc_ms;
+        self.gpu_mrg_sum_ms += mrg_ms;
         self.gpu_detect_sum_ms += detect_ms;
         const LOG_EVERY: u64 = 30;
         if self.gpu_frames == 1 || self.gpu_frames % LOG_EVERY == 0 {
@@ -2581,9 +2818,13 @@ impl LaserDetector {
             let hw_sum = fill_hw + p1_hw + rpk_hw + cred_hw + csf_hw + csat_hw + cpk_hw + stg_hw;
             let det = self.gpu_detect_sum_ms / denom;
             let cpu_rest = (det - up - wall).max(0.0);
+            let unpk_avg = self.gpu_unpk_sum_ms / denom;
+            let rowc_avg = self.gpu_rowc_sum_ms / denom;
+            let colc_avg = self.gpu_colc_sum_ms / denom;
+            let mrg_avg = self.gpu_mrg_sum_ms / denom;
             let stg_pct = ((self.gpu_stg_hits as f64 / denom) * 100.0).round() as u32;
             log::info!(
-                "GpuLaserFull frames={} dev='{}' {}x{} rows={} fullW={} roi={}px up={:.2}ms wallAll={:.2}ms(s1={:.2} stg={:.2}[{}%]) hwAll={:.2}ms(fill={:.2} p1={:.2} rowPk={:.2} colRed={:.2} colSF={:.2} colSA={:.2} colPk={:.2} stg={:.2}) cpuRest={:.2}ms det={:.2}ms (cached={}, coh={})",
+                "GpuLaserFull frames={} dev='{}' {}x{} rows={} fullW={} roi={}px up={:.2}ms wallAll={:.2}ms(s1={:.2} stg={:.2}[{}%]) hwAll={:.2}ms(fill={:.2} p1={:.2} rowPk={:.2} colRed={:.2} colSF={:.2} colSA={:.2} colPk={:.2} stg={:.2}) cpuRest={:.2}ms(u={:.2} r={:.2} c={:.2} m={:.2}) det={:.2}ms (cached={}, coh={})",
                 self.gpu_frames,
                 gpu.device_name,
                 w,
@@ -2606,6 +2847,10 @@ impl LaserDetector {
                 cpk_hw,
                 stg_hw,
                 cpu_rest,
+                unpk_avg,
+                rowc_avg,
+                colc_avg,
+                mrg_avg,
                 det,
                 readback_cached,
                 readback_coherent,
@@ -2624,6 +2869,10 @@ impl LaserDetector {
             self.gpu_csat_hw_sum_ms = 0.0;
             self.gpu_cpk_hw_sum_ms = 0.0;
             self.gpu_stg_hw_sum_ms = 0.0;
+            self.gpu_unpk_sum_ms = 0.0;
+            self.gpu_rowc_sum_ms = 0.0;
+            self.gpu_colc_sum_ms = 0.0;
+            self.gpu_mrg_sum_ms = 0.0;
             self.gpu_detect_sum_ms = 0.0;
         }
     }
@@ -2683,6 +2932,7 @@ fn merge_dual_axis_contours(
     min_run: usize,
     max_gap: f32,
     scale: f32,
+    use_high_res_fast: bool,
     grid: &mut Vec<(u32, u32)>,
     coarse_grid: &mut Vec<(u32, u32)>,
     out_pts: &mut Vec<[f32; 2]>,
@@ -2698,6 +2948,19 @@ fn merge_dual_axis_contours(
     const EMPTY: u32 = u32::MAX;
     let cap = (primary_pts.len() * 4).next_power_of_two().max(64);
     let mask = cap - 1;
+    // Lower-res (`<= 2048`) keeps the exact original multiplicative hash untouched.
+    // High-res (`> 2048`) mixes the upper 16 bits (`cy << 16`) into the low bucket bits
+    // so vertical laser stripes (constant `cx`, 3000 distinct `cy` rows) no longer collide
+    // into a single 3000-entry linear-probe chain (bit-exact across all queries).
+    let hash_slot = |key: u32| -> usize {
+        let mut h = key.wrapping_mul(0x9E37_79B1);
+        if use_high_res_fast {
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x85EB_CA6B);
+            h ^= h >> 13;
+        }
+        (h as usize) & mask
+    };
     grid.clear();
     grid.resize(cap, (EMPTY, 0));
     coarse_grid.clear();
@@ -2706,7 +2969,7 @@ fn merge_dual_axis_contours(
         let cx = (p[0] * 0.5).floor().max(0.0) as u32;
         let cy = (p[1] * 0.5).floor().max(0.0) as u32;
         let key = (cy << 16) | (cx & 0xFFFF);
-        let mut slot = (key.wrapping_mul(0x9E37_79B1) as usize) & mask;
+        let mut slot = hash_slot(key);
         while grid[slot].0 != EMPTY {
             slot = (slot + 1) & mask;
         }
@@ -2715,7 +2978,7 @@ fn merge_dual_axis_contours(
         let ccx = (p[0] * 0.0625).floor().max(0.0) as u32;
         let ccy = (p[1] * 0.0625).floor().max(0.0) as u32;
         let ckey = (ccy << 16) | (ccx & 0xFFFF);
-        let mut cslot = (ckey.wrapping_mul(0x9E37_79B1) as usize) & mask;
+        let mut cslot = hash_slot(ckey);
         while coarse_grid[cslot].0 != EMPTY {
             cslot = (cslot + 1) & mask;
         }
@@ -2756,7 +3019,7 @@ fn merge_dual_axis_contours(
         for ccy in cy0..=cy1 {
             for ccx in cx0..=cx1 {
                 let ckey = (ccy << 16) | (ccx & 0xFFFF);
-                let mut cslot = (ckey.wrapping_mul(0x9E37_79B1) as usize) & mask;
+                let mut cslot = hash_slot(ckey);
                 while coarse_grid[cslot].0 != EMPTY {
                     if coarse_grid[cslot].0 == ckey {
                         let q = primary_pts[coarse_grid[cslot].1 as usize];
@@ -2797,7 +3060,7 @@ fn merge_dual_axis_contours(
         for ccy in cy0..=cy1 {
             for ccx in cx0..=cx1 {
                 let ckey = (ccy << 16) | (ccx & 0xFFFF);
-                let mut cslot = (ckey.wrapping_mul(0x9E37_79B1) as usize) & mask;
+                let mut cslot = hash_slot(ckey);
                 while coarse_grid[cslot].0 != EMPTY {
                     if coarse_grid[cslot].0 == ckey {
                         let idx = coarse_grid[cslot].1 as usize;
@@ -2908,7 +3171,7 @@ fn merge_dual_axis_contours(
                     continue;
                 }
                 let key = ((ny as u32) << 16) | ((nx as u32) & 0xFFFF);
-                let mut slot = (key.wrapping_mul(0x9E37_79B1) as usize) & mask;
+                let mut slot = hash_slot(key);
                 while grid[slot].0 != EMPTY {
                     if grid[slot].0 == key {
                         let q = primary_pts[grid[slot].1 as usize];
@@ -2954,6 +3217,7 @@ fn should_skip_col_pass(
     min_col_v_without_halo: u16,
     strong_val_floor: u16,
     min_chain: usize,
+    hi_res: bool,
 ) -> bool {
     if !has_row_stripe || row_pts.len() < min_points.max(40) {
         return false;
@@ -2970,8 +3234,14 @@ fn should_skip_col_pass(
         return false;
     }
     // Never skip the column pass when `row_pts` jumps horizontally across an internal Z-step
-    // ledge (`|dx| >= min_chain`), so 90-degree step faces inside `[x0..x1]` are always recovered.
-    let step_thresh = (min_chain as f32).max(12.0);
+    // ledge (`|dx| >= step_thresh`), so 90-degree step faces inside `[x0..x1]` are always recovered.
+    // On > 2048 frames, trigger on >= 12 px (~1.15 mm lateral / ~3.5 mm depth step) since col peaks
+    // are already extracted on GPU + speculatively unpacked on the background helper thread.
+    let step_thresh = if hi_res {
+        12.0f32
+    } else {
+        (min_chain as f32).max(12.0)
+    };
     for pair in row_pts.windows(2) {
         if (pair[1][0] - pair[0][0]).abs() >= step_thresh {
             return false;
@@ -3108,6 +3378,8 @@ fn build_steger_params(base_sigma: f32, hi_scale: f32) -> ([StegerKernel; 3], f3
 #[allow(clippy::too_many_arguments)]
 fn refine_peaks_steger_1d(
     resp: &[u16],
+    y_plane: &[u8],
+    y_stride: usize,
     w: usize,
     h: usize,
     y0: usize,
@@ -3117,14 +3389,23 @@ fn refine_peaks_steger_1d(
     base_sigma: f32,
     hi_scale: f32,
 ) {
+    let hi_res = w.max(h) > HIGH_RES_LASER_OPT_MIN_DIM;
     let sc = hi_scale.clamp(1.0, 2.5);
     let max_step = 6.0 * sc;
     let max_step2 = max_step * max_step;
+    let max_shift = if hi_res {
+        (0.65 * (w.max(h) as f32 / 1920.0)).min(1.35)
+    } else {
+        0.65f32
+    };
+    let max_recenter: isize = if hi_res { 2 } else { 1 };
     let (kernels, fw_fine, fw_mid, fw_sat, curv_scale) = build_steger_params(base_sigma, hi_scale);
     let w_i = w as isize;
     let h_i = h as isize;
     let y0_i = y0 as isize;
     let y1_i = y1 as isize;
+    let y_up0_i = y0.saturating_sub(152) as isize;
+    let y_up1_i = (y1 + 152).min(h) as isize;
     let n = lines.len();
 
     let load_px = |x: isize, y: isize| -> u16 {
@@ -3133,6 +3414,37 @@ fn refine_peaks_steger_1d(
         } else {
             resp[y as usize * w + x as usize]
         }
+    };
+
+    let load_y_px = |x: isize, y: isize| -> f32 {
+        let xc = x.clamp(0, w_i - 1) as usize;
+        let yc = y.clamp(y_up0_i, y_up1_i - 1) as usize;
+        y_plane[yc * y_stride + xc] as f32
+    };
+
+    let sample_y_bilinear = |fx: f32, fy: f32| -> f32 {
+        let x0 = fx.floor() as isize;
+        let y0f = fy.floor() as isize;
+        let tx = fx - (x0 as f32);
+        let ty = fy - (y0f as f32);
+        if tx == 0.0 && ty == 0.0 {
+            return load_y_px(x0, y0f);
+        }
+        let v00 = load_y_px(x0, y0f);
+        let v10 = if tx > 0.0 { load_y_px(x0 + 1, y0f) } else { v00 };
+        let v01 = if ty > 0.0 { load_y_px(x0, y0f + 1) } else { v00 };
+        let v11 = if tx > 0.0 && ty > 0.0 {
+            load_y_px(x0 + 1, y0f + 1)
+        } else if tx > 0.0 {
+            v10
+        } else {
+            v01
+        };
+        let omx = 1.0 - tx;
+        let omy = 1.0 - ty;
+        let r0 = (omx * v00) + (tx * v10);
+        let r1 = (omx * v01) + (tx * v11);
+        (omy * r0) + (ty * r1)
     };
 
     let sample_bilinear = |fx: f32, fy: f32| -> f32 {
@@ -3320,12 +3632,77 @@ fn refine_peaks_steger_1d(
                             || (load_px(cx, cy - 1) >= SAT_Q8 && load_px(cx, cy + 1) >= SAT_Q8))
                 };
 
+                let eval_1d_luma_at = |cx: isize, cy: isize| -> Option<(f32, f32)> {
+                    if !hi_res || y_stride == 0 {
+                        return None;
+                    }
+                    let margin = rad_i + 6;
+                    if cx < margin || cx + margin >= w_i || cy - margin < y_up0_i || cy + margin >= y_up1_i {
+                        return None;
+                    }
+                    let rc = load_px(cx, cy);
+                    if rc == 0 || rc >= (245 << 8) {
+                        return None;
+                    }
+                    let fcx = cx as f32;
+                    let fcy = cy as f32;
+                    let yc = load_y_px(cx, cy);
+                    if yc >= 245.0 {
+                        return None;
+                    }
+                    let yn1 = sample_y_bilinear(fcx - nx, fcy - ny);
+                    let yp1 = sample_y_bilinear(fcx + nx, fcy + ny);
+                    let yn2 = sample_y_bilinear(fcx - 2.0 * nx, fcy - 2.0 * ny);
+                    let yp2 = sample_y_bilinear(fcx + 2.0 * nx, fcy + 2.0 * ny);
+                    if yn1.max(yp1).max(yn2.max(yp2)) >= 250.0 {
+                        return None;
+                    }
+                    let d1 = (rad_i + 2) as f32;
+                    let d2 = (rad_i + 6) as f32;
+                    let yl1 = sample_y_bilinear(fcx - d1 * nx, fcy - d1 * ny);
+                    let yl2 = sample_y_bilinear(fcx - d2 * nx, fcy - d2 * ny);
+                    let yr1 = sample_y_bilinear(fcx + d1 * nx, fcy + d1 * ny);
+                    let yr2 = sample_y_bilinear(fcx + d2 * nx, fcy + d2 * ny);
+                    let sh_l = yl1.min(yl2);
+                    let sh_r = yr1.min(yr2);
+                    let sh_max = sh_l.max(sh_r);
+                    if yc < sh_max + 20.0
+                        || (sh_l - sh_r).abs() > 18.0
+                        || (yl1 - yl2).abs() > 16.0
+                        || (yr1 - yr2).abs() > 16.0
+                    {
+                        return None;
+                    }
+                    let bg_l = 0.5 * (yl1 + yl2);
+                    let bg_r = 0.5 * (yr1 + yr2);
+                    let slope = (bg_r - bg_l) / (d1 + d2);
+                    let mut r1 = 0.0f32;
+                    let mut r2 = 0.0f32;
+                    for i in 0..kern.klen {
+                        let s_tap = (i as isize - rad_i) as f32;
+                        let sx = fcx + (s_tap * nx);
+                        let sy = fcy + (s_tap * ny);
+                        let v = sample_y_bilinear(sx, sy) - (slope * s_tap);
+                        r1 += v * kern.g1[i];
+                        r2 += v * kern.g2[i];
+                    }
+                    let y_curv_floor = curv_floor * 0.5;
+                    if r2 >= y_curv_floor || r2 >= -1e-4 {
+                        return None;
+                    }
+                    let t = (-r1) / r2;
+                    Some((t * nx, t * ny))
+                };
+
                 let eval_1d_at = |cx: isize, cy: isize| -> Option<(f32, f32)> {
                     if cx < rad_i || cy < rad_i || cx + rad_i >= w_i || cy + rad_i >= h_i {
                         return None;
                     }
                     if is_sat_plateau(cx, cy) {
                         return None;
+                    }
+                    if let Some(res_y) = eval_1d_luma_at(cx, cy) {
+                        return Some(res_y);
                     }
                     let mut r1 = 0.0f32;
                     let mut r2 = 0.0f32;
@@ -3354,8 +3731,8 @@ fn refine_peaks_steger_1d(
                         let ix2 = cand_x.round() as isize;
                         let iy2 = cand_y.round() as isize;
                         if (ix2 != ix || iy2 != iy)
-                            && (ix2 - ix).abs() <= 1
-                            && (iy2 - iy).abs() <= 1
+                            && (ix2 - ix).abs() <= max_recenter
+                            && (iy2 - iy).abs() <= max_recenter
                         {
                             if let Some((dx2, dy2)) = eval_1d_at(ix2, iy2) {
                                 cand_x = (ix2 as f32) + dx2;
@@ -3365,7 +3742,7 @@ fn refine_peaks_steger_1d(
                             }
                         }
                     }
-                    if step_ok && (cand_x - px).abs() <= 0.65 && (cand_y - py).abs() <= 0.65 {
+                    if step_ok && (cand_x - px).abs() <= max_shift && (cand_y - py).abs() <= max_shift {
                         out_x = cand_x;
                         out_y = cand_y;
                     }
@@ -3673,6 +4050,271 @@ struct LineSlot {
     is_virtual: [bool; MAX_VITERBI_STATES],
 }
 
+/// Compact L2-resident Stage C / Viterbi slot used ONLY for high-resolution (`> 2048`)
+/// frames: `52 bytes` vs `~336 bytes` for `LineSlot` (`6.5x` smaller, `~208 KB` for 4000
+/// scanlines so it fits completely inside a Cortex-A715 L2 cache). `pt_idx == u16::MAX`
+/// encodes a virtual carry-forward gap state.
+#[derive(Clone, Copy)]
+struct CompactLineSlot {
+    count: u8,
+    cids: [u16; MAX_VITERBI_STATES],
+    pt_idx: [u16; MAX_VITERBI_STATES],
+}
+
+impl Default for CompactLineSlot {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            cids: [0; MAX_VITERBI_STATES],
+            pt_idx: [u16::MAX; MAX_VITERBI_STATES],
+        }
+    }
+}
+
+/// Persistent single non-PRIME `BIG` helper thread used ONLY on high-res (`> 2048`) GPU frames
+/// to run `col_peaks` unpack + `extract_adaptive_contour(col)` concurrently with `rowC`.
+struct HiResColJob {
+    col_peaks_u32_ptr: *const u32,
+    col_peaks_u32_len: usize,
+    col_steger_ptr: *const [f32; 2],
+    col_steger_len: usize,
+    col_peaks_ptr: *mut LinePeaks,
+    w: usize,
+    roi_x0: usize,
+    roi_x1: usize,
+    col_bounds: AxisBounds,
+    tol: Tolerances,
+    params: LaserParams,
+    strong_val_floor: u16,
+    scratch_ptr: *mut ContourScratch,
+    out_pts_ptr: *mut Vec<[f32; 2]>,
+    out_ref_ptr: *mut Vec<[f32; 2]>,
+}
+
+// SAFETY: `HiResColJob` is strictly scoped between `start()` and `finish()` on the single
+// caller thread (`es-proc`), and points to disjoint buffers from `rowC`.
+unsafe impl Send for HiResColJob {}
+
+struct HiResColWorkerShared {
+    mu: std::sync::Mutex<(u64, Option<HiResColJob>, bool)>,
+    cv_start: std::sync::Condvar,
+    cv_done: std::sync::Condvar,
+    done_mu: std::sync::Mutex<()>,
+    done: std::sync::atomic::AtomicBool,
+    score_bits: std::sync::atomic::AtomicU32,
+}
+
+struct HighResColWorker {
+    shared: std::sync::Arc<HiResColWorkerShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "android")]
+fn pin_current_thread_to_big_non_prime(name: &str) {
+    unsafe extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        fn pthread_self() -> usize;
+        fn pthread_setname_np(thread: usize, name: *const std::ffi::c_char) -> i32;
+    }
+    let mut caps = [(0usize, 0u32); 16];
+    let mut n_cpu = 0usize;
+    let mut min_cap = u32::MAX;
+    let mut max_cap = 0u32;
+    for cpu in 0..16usize {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+        if let Ok(s) = std::fs::read_to_string(&path) {
+            if let Ok(cap) = s.trim().parse::<u32>() {
+                caps[n_cpu] = (cpu, cap);
+                n_cpu += 1;
+                min_cap = min_cap.min(cap);
+                max_cap = max_cap.max(cap);
+            }
+        }
+    }
+    // Select strictly middle BIG tier (min_cap < cap < max_cap), keeping PRIME idle.
+    let mut mask: u64 = 0;
+    for &(cpu, cap) in &caps[..n_cpu] {
+        if cap > min_cap && cap < max_cap && cpu < 64 {
+            mask |= 1u64 << cpu;
+        }
+    }
+    if mask == 0 {
+        for &(cpu, cap) in &caps[..n_cpu] {
+            if cap > min_cap && cpu < 64 {
+                mask |= 1u64 << cpu;
+            }
+        }
+    }
+    unsafe {
+        if let Ok(cname) = std::ffi::CString::new(name) {
+            let _ = pthread_setname_np(pthread_self(), cname.as_ptr());
+        }
+        if mask != 0 {
+            let _ = sched_setaffinity(0, std::mem::size_of::<u64>(), &mask as *const u64);
+        }
+        let _ = setpriority(0, 0, -4);
+    }
+    log::info!("HighResColWorker [{}]: pinned BIG mask=0x{:x} (non-PRIME, nice=-4)", name, mask);
+}
+
+impl HighResColWorker {
+    fn new() -> Self {
+        let shared = std::sync::Arc::new(HiResColWorkerShared {
+            mu: std::sync::Mutex::new((0u64, None, false)),
+            cv_start: std::sync::Condvar::new(),
+            cv_done: std::sync::Condvar::new(),
+            done_mu: std::sync::Mutex::new(()),
+            done: std::sync::atomic::AtomicBool::new(true),
+            score_bits: std::sync::atomic::AtomicU32::new(0),
+        });
+        let s = std::sync::Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("es-hires-colc".into())
+            .spawn(move || {
+                #[cfg(target_os = "android")]
+                pin_current_thread_to_big_non_prime("es-hires-colc");
+                let mut seen_gen = 0u64;
+                loop {
+                    let job = {
+                        let mut g = s.mu.lock().unwrap();
+                        while g.0 == seen_gen && !g.2 {
+                            g = s.cv_start.wait(g).unwrap();
+                        }
+                        if g.2 {
+                            return;
+                        }
+                        seen_gen = g.0;
+                        g.1.take()
+                    };
+                    if let Some(job) = job {
+                        let score = unsafe {
+                            let col_peaks_u32 = std::slice::from_raw_parts(
+                                job.col_peaks_u32_ptr,
+                                job.col_peaks_u32_len,
+                            );
+                            let col_steger = std::slice::from_raw_parts(
+                                job.col_steger_ptr,
+                                job.col_steger_len,
+                            );
+                            let col_peaks = std::slice::from_raw_parts_mut(job.col_peaks_ptr, job.w);
+                            let stride = crate::gpu_laser::PEAKS_STRIDE_U32;
+                            for lp in &mut col_peaks[0..job.roi_x0] {
+                                lp.clear();
+                            }
+                            if job.roi_x0 < job.roi_x1 {
+                                unpack_gpu_peaks_slice(
+                                    &col_peaks_u32[job.roi_x0 * stride..job.roi_x1 * stride],
+                                    &col_steger[job.roi_x0 * MAX_PEAKS_PER_LINE..job.roi_x1 * MAX_PEAKS_PER_LINE],
+                                    &mut col_peaks[job.roi_x0..job.roi_x1],
+                                );
+                            }
+                            for lp in &mut col_peaks[job.roi_x1..job.w] {
+                                lp.clear();
+                            }
+                            extract_adaptive_contour(
+                                col_peaks,
+                                0,
+                                false,
+                                job.col_bounds,
+                                &job.tol,
+                                &job.params,
+                                job.strong_val_floor,
+                                true,
+                                &mut *job.scratch_ptr,
+                                &mut *job.out_pts_ptr,
+                                &mut *job.out_ref_ptr,
+                            )
+                        };
+                        s.score_bits.store(score.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        s.done.store(true, std::sync::atomic::Ordering::Release);
+                        let _d = s.done_mu.lock().unwrap();
+                        s.cv_done.notify_one();
+                    }
+                }
+            })
+            .ok();
+        Self { shared, handle }
+    }
+
+    unsafe fn start(&mut self, job: HiResColJob) {
+        if self.handle.is_none() {
+            // Thread spawn fallback (unreachable on Linux/Android): run inline.
+            let score = unsafe {
+                let col_peaks_u32 = std::slice::from_raw_parts(job.col_peaks_u32_ptr, job.col_peaks_u32_len);
+                let col_steger = std::slice::from_raw_parts(job.col_steger_ptr, job.col_steger_len);
+                let col_peaks = std::slice::from_raw_parts_mut(job.col_peaks_ptr, job.w);
+                let stride = crate::gpu_laser::PEAKS_STRIDE_U32;
+                for lp in &mut col_peaks[0..job.roi_x0] {
+                    lp.clear();
+                }
+                if job.roi_x0 < job.roi_x1 {
+                    unpack_gpu_peaks_slice(
+                        &col_peaks_u32[job.roi_x0 * stride..job.roi_x1 * stride],
+                        &col_steger[job.roi_x0 * MAX_PEAKS_PER_LINE..job.roi_x1 * MAX_PEAKS_PER_LINE],
+                        &mut col_peaks[job.roi_x0..job.roi_x1],
+                    );
+                }
+                for lp in &mut col_peaks[job.roi_x1..job.w] {
+                    lp.clear();
+                }
+                extract_adaptive_contour(
+                    col_peaks,
+                    0,
+                    false,
+                    job.col_bounds,
+                    &job.tol,
+                    &job.params,
+                    job.strong_val_floor,
+                    true,
+                    &mut *job.scratch_ptr,
+                    &mut *job.out_pts_ptr,
+                    &mut *job.out_ref_ptr,
+                )
+            };
+            self.shared.score_bits.store(score.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            self.shared.done.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        self.shared.done.store(false, std::sync::atomic::Ordering::Release);
+        {
+            let mut g = self.shared.mu.lock().unwrap();
+            g.0 = g.0.wrapping_add(1);
+            g.1 = Some(job);
+        }
+        self.shared.cv_start.notify_one();
+    }
+
+    fn finish(&mut self) -> f32 {
+        let mut spins = 0u32;
+        while !self.shared.done.load(std::sync::atomic::Ordering::Acquire) {
+            if spins >= 4000 {
+                let mut d = self.shared.done_mu.lock().unwrap();
+                while !self.shared.done.load(std::sync::atomic::Ordering::Acquire) {
+                    d = self.shared.cv_done.wait(d).unwrap();
+                }
+                break;
+            }
+            spins += 1;
+            std::hint::spin_loop();
+        }
+        f32::from_bits(self.shared.score_bits.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for HighResColWorker {
+    fn drop(&mut self) {
+        {
+            let mut g = self.shared.mu.lock().unwrap();
+            g.2 = true;
+        }
+        self.shared.cv_start.notify_one();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[derive(Default)]
 struct CandidateChain {
     points: Vec<(usize, ScanPeak)>,
@@ -3683,6 +4325,13 @@ struct CandidateChain {
     last_pos: f32,
 }
 
+/// Resolution gate separating the confirmed `<= 2048` (`1920x1440` and below) laser code path
+/// from the bit-exact high-resolution (`4000x3000` / `4080x3060`) optimized code path.
+const HIGH_RES_LASER_OPT_MIN_DIM: usize = 2048;
+
+const STAGE_A_BINS: usize = 512;
+const STAGE_A_NONE: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Default)]
 struct OpenChain {
     cid: u32,
@@ -3691,14 +4340,29 @@ struct OpenChain {
     limit: f32,
 }
 
+/// Contiguous L1-friendly open-chain record stored inside each 1D spatial bin for high-res
+/// (`max(w, h) > 2048`) Stage A matching.
+#[derive(Clone, Copy, Default)]
+struct BinOpenEntry {
+    cid: u32,
+    last_line: u32,
+    last_pos: f32,
+}
+
 /// Zero-allocation reusable scratch owned by `LaserDetector` for `extract_adaptive_contour`
 /// (eliminates ~920 KB/frame of `LineSlot`, `CandidateChain`, Viterbi `backptr`, and Stage D
 /// temporary heap allocations).
 #[derive(Default)]
 struct ContourScratch {
     chain_pool: Vec<CandidateChain>,
+    // Confirmed lower-res (`<= 2048`) Stage A buffers:
     open_chains: Vec<OpenChain>,
     chain_used: Vec<bool>,
+    // High-res (`> 2048`) contiguous 1D spatial-bin Stage A & compact Stage C buffers:
+    stage_a_bins: Vec<Vec<BinOpenEntry>>,
+    stage_a_max_bin: usize,
+    compact_slots: Vec<CompactLineSlot>,
+    chain_norm: Vec<f32>,
     valid_ids: Vec<usize>,
     chain_scores: Vec<f32>,
     slots: Vec<LineSlot>,
@@ -3787,6 +4451,7 @@ fn extract_adaptive_contour(
     tol: &Tolerances,
     p: &LaserParams,
     strong_val_floor: u16,
+    use_high_res_fast: bool,
     scratch: &mut ContourScratch,
     out_pts: &mut Vec<[f32; 2]>,
     out_ref_pts: &mut Vec<[f32; 2]>,
@@ -3800,113 +4465,328 @@ fn extract_adaptive_contour(
 
     let max_gap_u = tol.max_gap.ceil().max(1.0) as usize;
     let mut n_chains = 0usize;
-    scratch.open_chains.clear();
 
-    // Stage A: Link Top-6 peaks per scanline into continuous 1-to-1 spatial chains.
-    // Hot chain metadata `(cid, last_line, last_pos, limit)` is packed inline into contiguous
-    // 16-byte `OpenChain` records so inner matching stays L1-resident with zero `chain_pool` chases.
-    for (local_s, lp) in lines.iter().enumerate() {
-        let pks = lp.slice();
-        if pks.is_empty() {
-            continue;
-        }
-        let local_s_u = local_s as u32;
-        let mut write_oi = 0usize;
-        for read_oi in 0..scratch.open_chains.len() {
-            let mut oc = scratch.open_chains[read_oi];
-            let gap_u = local_s.saturating_sub(oc.last_line as usize);
-            if gap_u <= max_gap_u {
-                oc.limit = tol.dy_step + 0.6 * (gap_u as f32);
-                scratch.open_chains[write_oi] = oc;
-                write_oi += 1;
-            }
-        }
-        scratch.open_chains.truncate(write_oi);
-
-        let mut pk_assigned = [false; MAX_PEAKS_PER_LINE];
-        let n_open = scratch.open_chains.len();
-        scratch.chain_used.clear();
-        scratch.chain_used.resize(n_open, false);
-
-        // Greedy closest-distance 1-to-1 matching between <= 6 peaks and nearby open chains.
-        if n_open > 0 {
-            loop {
-                let mut best_dist = f32::INFINITY;
-                let mut best_pi = usize::MAX;
-                let mut best_oi = usize::MAX;
-                for (pi, pk) in pks.iter().enumerate() {
-                    if pk_assigned[pi] {
-                        continue;
-                    }
-                    let pos = pk.pos;
-                    for oi in 0..n_open {
-                        if scratch.chain_used[oi] {
-                            continue;
-                        }
-                        let oc = scratch.open_chains[oi];
-                        let d = (pos - oc.last_pos).abs();
-                        if d <= oc.limit && d < best_dist {
-                            best_dist = d;
-                            best_pi = pi;
-                            best_oi = oi;
-                        }
-                    }
-                }
-                if best_pi == usize::MAX {
-                    break;
-                }
-                pk_assigned[best_pi] = true;
-                scratch.chain_used[best_oi] = true;
-                let pk = pks[best_pi];
-                let cid = scratch.open_chains[best_oi].cid as usize;
-                scratch.open_chains[best_oi].last_line = local_s_u;
-                scratch.open_chains[best_oi].last_pos = pk.pos;
-                let ch = &mut scratch.chain_pool[cid];
-                let is_strong = pk.mass > tol.min_mass && pk.val >= strong_val_floor;
-                ch.points.push((local_s, pk));
-                if is_strong {
-                    ch.strong_count += 1;
-                }
-                ch.sum_val += pk.val as f32 * (1.0 / 256.0);
-                ch.sum_fwhm += pk.fwhm;
-                ch.last_line = local_s;
-                ch.last_pos = pk.pos;
-            }
-        }
-
-        // Unmatched peaks start new candidate chains (reusing pooled point vectors).
-        for (pi, &pk) in pks.iter().enumerate() {
-            if pk_assigned[pi] {
+    if !use_high_res_fast {
+        // Confirmed lower-resolution (`<= 2048`) Stage A: exact original open-chain matcher.
+        scratch.open_chains.clear();
+        for (local_s, lp) in lines.iter().enumerate() {
+            let pks = lp.slice();
+            if pks.is_empty() {
                 continue;
             }
-            let cid = n_chains;
-            n_chains += 1;
-            let is_strong = pk.mass > tol.min_mass && pk.val >= strong_val_floor;
-            if cid < scratch.chain_pool.len() {
-                let ch = &mut scratch.chain_pool[cid];
-                ch.points.clear();
-                ch.points.push((local_s, pk));
-                ch.strong_count = usize::from(is_strong);
-                ch.sum_val = pk.val as f32 * (1.0 / 256.0);
-                ch.sum_fwhm = pk.fwhm;
-                ch.last_line = local_s;
-                ch.last_pos = pk.pos;
+            let local_s_u = local_s as u32;
+            let mut write_oi = 0usize;
+            for read_oi in 0..scratch.open_chains.len() {
+                let mut oc = scratch.open_chains[read_oi];
+                let gap_u = local_s.saturating_sub(oc.last_line as usize);
+                if gap_u <= max_gap_u {
+                    oc.limit = tol.dy_step + 0.6 * (gap_u as f32);
+                    scratch.open_chains[write_oi] = oc;
+                    write_oi += 1;
+                }
+            }
+            scratch.open_chains.truncate(write_oi);
+
+            let mut pk_assigned = [false; MAX_PEAKS_PER_LINE];
+            let n_open = scratch.open_chains.len();
+            scratch.chain_used.clear();
+            scratch.chain_used.resize(n_open, false);
+
+            if n_open > 0 {
+                loop {
+                    let mut best_dist = f32::INFINITY;
+                    let mut best_pi = usize::MAX;
+                    let mut best_oi = usize::MAX;
+                    for (pi, pk) in pks.iter().enumerate() {
+                        if pk_assigned[pi] {
+                            continue;
+                        }
+                        let pos = pk.pos;
+                        for oi in 0..n_open {
+                            if scratch.chain_used[oi] {
+                                continue;
+                            }
+                            let oc = scratch.open_chains[oi];
+                            let d = (pos - oc.last_pos).abs();
+                            if d <= oc.limit && d < best_dist {
+                                best_dist = d;
+                                best_pi = pi;
+                                best_oi = oi;
+                            }
+                        }
+                    }
+                    if best_pi == usize::MAX {
+                        break;
+                    }
+                    pk_assigned[best_pi] = true;
+                    scratch.chain_used[best_oi] = true;
+                    let pk = pks[best_pi];
+                    let cid = scratch.open_chains[best_oi].cid as usize;
+                    scratch.open_chains[best_oi].last_line = local_s_u;
+                    scratch.open_chains[best_oi].last_pos = pk.pos;
+                    let ch = &mut scratch.chain_pool[cid];
+                    let is_strong = pk.mass > tol.min_mass && pk.val >= strong_val_floor;
+                    ch.points.push((local_s, pk));
+                    if is_strong {
+                        ch.strong_count += 1;
+                    }
+                    ch.sum_val += pk.val as f32 * (1.0 / 256.0);
+                    ch.sum_fwhm += pk.fwhm;
+                    ch.last_line = local_s;
+                    ch.last_pos = pk.pos;
+                }
+            }
+
+            for (pi, &pk) in pks.iter().enumerate() {
+                if pk_assigned[pi] {
+                    continue;
+                }
+                let cid = n_chains;
+                n_chains += 1;
+                let is_strong = pk.mass > tol.min_mass && pk.val >= strong_val_floor;
+                if cid < scratch.chain_pool.len() {
+                    let ch = &mut scratch.chain_pool[cid];
+                    ch.points.clear();
+                    ch.points.push((local_s, pk));
+                    ch.strong_count = usize::from(is_strong);
+                    ch.sum_val = pk.val as f32 * (1.0 / 256.0);
+                    ch.sum_fwhm = pk.fwhm;
+                    ch.last_line = local_s;
+                    ch.last_pos = pk.pos;
+                } else {
+                    scratch.chain_pool.push(CandidateChain {
+                        points: vec![(local_s, pk)],
+                        strong_count: usize::from(is_strong),
+                        sum_val: pk.val as f32 * (1.0 / 256.0),
+                        sum_fwhm: pk.fwhm,
+                        last_line: local_s,
+                        last_pos: pk.pos,
+                    });
+                }
+                scratch.open_chains.push(OpenChain {
+                    cid: cid as u32,
+                    last_line: local_s_u,
+                    last_pos: pk.pos,
+                    limit: 0.0,
+                });
+            }
+        }
+    } else {
+        // High-resolution (`max(w, h) > 2048`) bit-exact Stage A: contiguous 1D spatial bins
+        // (`bin_w = max_limit + 1.0`, zero pointer-chasing, O(1) swap-remove expiry, per-peak
+        // 3-bin search + lazy conflict-only re-query, exact `(d, pi, cid)` tie-breaking).
+        let max_limit = tol.dy_step + 0.6 * (max_gap_u as f32);
+        let bin_w = (max_limit + 1.0).max(1.0);
+        let inv_bin_w = 1.0 / bin_w;
+        if scratch.stage_a_bins.len() != STAGE_A_BINS {
+            scratch.stage_a_bins.resize_with(STAGE_A_BINS, Vec::new);
+            scratch.stage_a_max_bin = STAGE_A_BINS - 1;
+        }
+        let clear_hi = scratch.stage_a_max_bin.min(STAGE_A_BINS - 1);
+        for b in &mut scratch.stage_a_bins[..=clear_hi] {
+            b.clear();
+        }
+        scratch.stage_a_max_bin = 0;
+
+        let pos_to_bin = |pos: f32| -> usize {
+            if pos <= 0.0 || !pos.is_finite() {
+                0
             } else {
-                scratch.chain_pool.push(CandidateChain {
-                    points: vec![(local_s, pk)],
-                    strong_count: usize::from(is_strong),
-                    sum_val: pk.val as f32 * (1.0 / 256.0),
-                    sum_fwhm: pk.fwhm,
-                    last_line: local_s,
+                ((pos * inv_bin_w) as usize).min(STAGE_A_BINS - 1)
+            }
+        };
+
+        let find_best_for_peak = |pos: f32,
+                                  local_s: usize,
+                                  local_s_u: u32,
+                                  min_valid_line: u32,
+                                  bins: &mut [Vec<BinOpenEntry>]|
+         -> (f32, u32, u16, u16) {
+            let b = pos_to_bin(pos);
+            let lo = b.saturating_sub(1);
+            let hi = (b + 1).min(STAGE_A_BINS - 1);
+            let mut best_d = f32::INFINITY;
+            let mut best_cid = STAGE_A_NONE;
+            let mut best_bin = 0u16;
+            let mut best_idx = 0u16;
+            for bb in lo..=hi {
+                let vec = &mut bins[bb];
+                let mut i = 0usize;
+                while i < vec.len() {
+                    let e = vec[i];
+                    if e.last_line == local_s_u {
+                        i += 1;
+                        continue;
+                    }
+                    if e.last_line < min_valid_line {
+                        vec.swap_remove(i);
+                        continue;
+                    }
+                    let d = (pos - e.last_pos).abs();
+                    if d <= max_limit {
+                        let gap_u = local_s - (e.last_line as usize);
+                        let limit = tol.dy_step + 0.6 * (gap_u as f32);
+                        if d <= limit && (d < best_d || (d == best_d && e.cid < best_cid)) {
+                            best_d = d;
+                            best_cid = e.cid;
+                            best_bin = bb as u16;
+                            best_idx = i as u16;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            (best_d, best_cid, best_bin, best_idx)
+        };
+
+        for (local_s, lp) in lines.iter().enumerate() {
+            let pks = lp.slice();
+            if pks.is_empty() {
+                continue;
+            }
+            let local_s_u = local_s as u32;
+            let min_valid_line = local_s_u.saturating_sub(max_gap_u as u32);
+            let n_pks = pks.len();
+            let mut pk_assigned = [false; MAX_PEAKS_PER_LINE];
+            let mut pk_best_d = [f32::INFINITY; MAX_PEAKS_PER_LINE];
+            let mut pk_best_cid = [STAGE_A_NONE; MAX_PEAKS_PER_LINE];
+            let mut pk_best_bin = [0u16; MAX_PEAKS_PER_LINE];
+            let mut pk_best_idx = [0u16; MAX_PEAKS_PER_LINE];
+
+            if n_chains > 0 {
+                let mut any_match = false;
+                for pi in 0..n_pks {
+                    let (bd, bc, bb, bi) = find_best_for_peak(
+                        pks[pi].pos,
+                        local_s,
+                        local_s_u,
+                        min_valid_line,
+                        &mut scratch.stage_a_bins,
+                    );
+                    pk_best_d[pi] = bd;
+                    pk_best_cid[pi] = bc;
+                    pk_best_bin[pi] = bb;
+                    pk_best_idx[pi] = bi;
+                    if bc != STAGE_A_NONE {
+                        any_match = true;
+                    }
+                }
+                if any_match {
+                    loop {
+                        let mut best_dist = f32::INFINITY;
+                        let mut best_pi = usize::MAX;
+                        let mut best_cid = STAGE_A_NONE;
+                        for pi in 0..n_pks {
+                            if pk_assigned[pi] || pk_best_cid[pi] == STAGE_A_NONE {
+                                continue;
+                            }
+                            if pk_best_d[pi] < best_dist {
+                                best_dist = pk_best_d[pi];
+                                best_pi = pi;
+                                best_cid = pk_best_cid[pi];
+                            }
+                        }
+                        if best_pi == usize::MAX {
+                            break;
+                        }
+                        pk_assigned[best_pi] = true;
+                        let pk = pks[best_pi];
+                        let cid = best_cid as usize;
+                        let old_b = pk_best_bin[best_pi] as usize;
+                        let old_idx = pk_best_idx[best_pi] as usize;
+                        let new_b = pos_to_bin(pk.pos);
+                        let mut moved_bin = false;
+                        let vec = &mut scratch.stage_a_bins[old_b];
+                        let actual_idx = if old_idx < vec.len() && vec[old_idx].cid == best_cid {
+                            old_idx
+                        } else {
+                            vec.iter().position(|e| e.cid == best_cid).unwrap()
+                        };
+                        if new_b == old_b {
+                            vec[actual_idx].last_line = local_s_u;
+                            vec[actual_idx].last_pos = pk.pos;
+                        } else {
+                            vec.swap_remove(actual_idx);
+                            if new_b > scratch.stage_a_max_bin {
+                                scratch.stage_a_max_bin = new_b;
+                            }
+                            scratch.stage_a_bins[new_b].push(BinOpenEntry {
+                                cid: best_cid,
+                                last_line: local_s_u,
+                                last_pos: pk.pos,
+                            });
+                            moved_bin = true;
+                        }
+                        let ch = &mut scratch.chain_pool[cid];
+                        let is_strong = pk.mass > tol.min_mass && pk.val >= strong_val_floor;
+                        ch.points.push((local_s, pk));
+                        if is_strong {
+                            ch.strong_count += 1;
+                        }
+                        ch.sum_val += pk.val as f32 * (1.0 / 256.0);
+                        ch.sum_fwhm += pk.fwhm;
+                        ch.last_line = local_s;
+                        ch.last_pos = pk.pos;
+
+                        // Re-query ONLY unmatched peaks whose best chain was claimed or whose bin mutated.
+                        for pi in 0..n_pks {
+                            if !pk_assigned[pi]
+                                && (pk_best_cid[pi] == best_cid
+                                    || (moved_bin && pk_best_bin[pi] as usize == old_b))
+                            {
+                                let (bd, bc, bb, bi) = find_best_for_peak(
+                                    pks[pi].pos,
+                                    local_s,
+                                    local_s_u,
+                                    min_valid_line,
+                                    &mut scratch.stage_a_bins,
+                                );
+                                pk_best_d[pi] = bd;
+                                pk_best_cid[pi] = bc;
+                                pk_best_bin[pi] = bb;
+                                pk_best_idx[pi] = bi;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (pi, &pk) in pks.iter().enumerate() {
+                if pk_assigned[pi] {
+                    continue;
+                }
+                let cid = n_chains;
+                n_chains += 1;
+                let is_strong = pk.mass > tol.min_mass && pk.val >= strong_val_floor;
+                if cid < scratch.chain_pool.len() {
+                    let ch = &mut scratch.chain_pool[cid];
+                    ch.points.clear();
+                    ch.points.push((local_s, pk));
+                    ch.strong_count = usize::from(is_strong);
+                    ch.sum_val = pk.val as f32 * (1.0 / 256.0);
+                    ch.sum_fwhm = pk.fwhm;
+                    ch.last_line = local_s;
+                    ch.last_pos = pk.pos;
+                } else {
+                    scratch.chain_pool.push(CandidateChain {
+                        points: vec![(local_s, pk)],
+                        strong_count: usize::from(is_strong),
+                        sum_val: pk.val as f32 * (1.0 / 256.0),
+                        sum_fwhm: pk.fwhm,
+                        last_line: local_s,
+                        last_pos: pk.pos,
+                    });
+                }
+                let b = pos_to_bin(pk.pos);
+                if b > scratch.stage_a_max_bin {
+                    scratch.stage_a_max_bin = b;
+                }
+                scratch.stage_a_bins[b].push(BinOpenEntry {
+                    cid: cid as u32,
+                    last_line: local_s_u,
                     last_pos: pk.pos,
                 });
             }
-            scratch.open_chains.push(OpenChain {
-                cid: cid as u32,
-                last_line: local_s_u,
-                last_pos: pk.pos,
-                limit: 0.0,
-            });
         }
     }
 
@@ -3928,7 +4808,7 @@ fn extract_adaptive_contour(
         let len_f = len as f32;
         let len_term = len_f.powf(1.20);
         let mean_fwhm = (ch.sum_fwhm / len_f).max(1.0);
-        let sharp_factor = (4.5 / mean_fwhm.max(2.5)).clamp(0.45, 1.15);
+        let sharp_factor = (4.5 * tol.fwhm_scale / mean_fwhm.max(2.5 * tol.fwhm_scale)).clamp(0.45, 1.15);
         let mean_val = ch.sum_val / len_f;
         let val_factor = (mean_val / 80.0).powf(0.85).clamp(0.40, 2.20);
         let score = len_term * sharp_factor * val_factor;
@@ -3942,6 +4822,222 @@ fn extract_adaptive_contour(
         return 0.0;
     }
 
+    let push_point = |local_s: usize,
+                      pk: ScanPeak,
+                      pts: &mut Vec<[f32; 2]>,
+                      ref_pts: &mut Vec<[f32; 2]>| {
+        let s_abs = (line_offset + local_s) as f32;
+        if rows {
+            pts.push([pk.pos, s_abs]);
+        } else {
+            pts.push([s_abs, pk.pos]);
+        }
+        ref_pts.push([pk.steger_x, pk.steger_y]);
+    };
+
+    if use_high_res_fast {
+        // High-res (`> 2048`) compact L2-resident Stage C + hoisted-invariant Viterbi DP
+        // (52 B `CompactLineSlot` vs 336 B `LineSlot` = 6.5x smaller; 0-ULP bit-exact).
+        if scratch.compact_slots.len() < n_lines {
+            scratch.compact_slots.resize(n_lines, CompactLineSlot::default());
+        }
+        for &ds in &scratch.dirty_slots {
+            if ds < scratch.compact_slots.len() {
+                scratch.compact_slots[ds].count = 0;
+            }
+        }
+        scratch.dirty_slots.clear();
+
+        let mut has_overlap = false;
+        let mut min_dirty = n_lines;
+        let mut max_dirty = 0usize;
+        for (vid_idx, &cid) in scratch.valid_ids.iter().enumerate() {
+            let slot_cid = vid_idx as u16;
+            for (pi, &(local_s, _pk)) in chains[cid].points.iter().enumerate() {
+                let sl = &mut scratch.compact_slots[local_s];
+                let k = sl.count as usize;
+                if k == 0 {
+                    scratch.dirty_slots.push(local_s);
+                    if local_s < min_dirty { min_dirty = local_s; }
+                    if local_s > max_dirty { max_dirty = local_s; }
+                }
+                if k < MAX_VITERBI_STATES {
+                    sl.cids[k] = slot_cid;
+                    sl.pt_idx[k] = pi as u16;
+                    sl.count = (k + 1) as u8;
+                    if k >= 1 {
+                        has_overlap = true;
+                    }
+                }
+            }
+        }
+
+        scratch.order.clear();
+        scratch.order.extend(0..scratch.valid_ids.len());
+        let chain_scores = &scratch.chain_scores;
+        scratch.order.sort_by(|&a, &b| chain_scores[b].total_cmp(&chain_scores[a]));
+        for &vid_idx in &scratch.order {
+            let slot_cid = vid_idx as u16;
+            let pts = &chains[scratch.valid_ids[vid_idx]].points;
+            for pair in pts.windows(2) {
+                let s_prev = pair[0].0;
+                let s_next = pair[1].0;
+                if s_next > s_prev + 1 && s_next - s_prev <= max_gap_u {
+                    for g in (s_prev + 1)..s_next {
+                        let sl = &mut scratch.compact_slots[g];
+                        if sl.count == 0 {
+                            continue;
+                        }
+                        let k = sl.count as usize;
+                        if k < MAX_VITERBI_STATES && !sl.cids[..k].contains(&slot_cid) {
+                            sl.cids[k] = slot_cid;
+                            sl.pt_idx[k] = u16::MAX;
+                            sl.count = (k + 1) as u8;
+                            has_overlap = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let cslots = &scratch.compact_slots[..n_lines];
+        let valid_ids = &scratch.valid_ids;
+        if !has_overlap {
+            let mut sum_val = 0.0f32;
+            if min_dirty < n_lines {
+                for local_s in min_dirty..=max_dirty {
+                    let sl = &cslots[local_s];
+                    if sl.count > 0 && sl.pt_idx[0] != u16::MAX {
+                        let pk = chains[valid_ids[sl.cids[0] as usize]].points[sl.pt_idx[0] as usize].1;
+                        sum_val += pk.val as f32 * (1.0 / 256.0);
+                        push_point(local_s, pk, out_pts, out_ref_pts);
+                    }
+                }
+            }
+            if out_pts.len() >= p.min_points {
+                let mean_v = (sum_val / out_pts.len() as f32).max(1.0);
+                return (out_pts.len() as f32) * mean_v.powf(0.85);
+            }
+            return 0.0;
+        }
+
+        scratch.occ_lines.clear();
+        if min_dirty < n_lines {
+            for local_s in min_dirty..=max_dirty {
+                if cslots[local_s].count > 0 {
+                    scratch.occ_lines.push(local_s);
+                }
+            }
+        }
+        let m = scratch.occ_lines.len();
+        if m < p.min_points {
+            return 0.0;
+        }
+
+        scratch.chain_norm.clear();
+        scratch.chain_norm.extend(
+            scratch.chain_scores.iter().map(|&sc| 0.65 * (sc / max_score)),
+        );
+        let chain_norm = &scratch.chain_norm;
+
+        if scratch.backptr.len() < m {
+            scratch.backptr.resize(m, [0; MAX_VITERBI_STATES]);
+        }
+        let mut prev_dp = [0.0f32; MAX_VITERBI_STATES];
+        let mut cur_dp = [0.0f32; MAX_VITERBI_STATES];
+        let mut prev_still_active = [false; MAX_VITERBI_STATES];
+
+        for t in 0..m {
+            let sl = &cslots[scratch.occ_lines[t]];
+            let cnt = sl.count as usize;
+            if t == 0 {
+                for j in 0..cnt {
+                    let pi = sl.pt_idx[j];
+                    if pi == u16::MAX {
+                        prev_dp[j] = 0.0;
+                    } else {
+                        let cid = sl.cids[j] as usize;
+                        let pk = chains[valid_ids[cid]].points[pi as usize].1;
+                        prev_dp[j] = 1.0
+                            + chain_norm[cid]
+                            + 0.15 * (pk.val as f32 / (255.0 * 256.0))
+                            - 0.08 * (pk.fwhm / 6.0).min(1.0);
+                    }
+                }
+                continue;
+            }
+            let prev_sl = &cslots[scratch.occ_lines[t - 1]];
+            let prev_cnt = prev_sl.count as usize;
+            for i in 0..prev_cnt {
+                prev_still_active[i] = sl.cids[..cnt].contains(&prev_sl.cids[i]);
+            }
+            for j in 0..cnt {
+                let pi = sl.pt_idx[j];
+                let emit = if pi == u16::MAX {
+                    0.0
+                } else {
+                    let cid = sl.cids[j] as usize;
+                    let pk = chains[valid_ids[cid]].points[pi as usize].1;
+                    1.0 + chain_norm[cid]
+                        + 0.15 * (pk.val as f32 / (255.0 * 256.0))
+                        - 0.08 * (pk.fwhm / 6.0).min(1.0)
+                };
+                let cur_cid = sl.cids[j];
+                let mut best_val = f32::NEG_INFINITY;
+                let mut best_i = 0usize;
+                for i in 0..prev_cnt {
+                    let trans = if prev_sl.cids[i] == cur_cid {
+                        0.0
+                    } else if prev_still_active[i] {
+                        -25.0
+                    } else {
+                        -2.0
+                    };
+                    let score = prev_dp[i] + trans + emit;
+                    if score > best_val {
+                        best_val = score;
+                        best_i = i;
+                    }
+                }
+                cur_dp[j] = best_val;
+                scratch.backptr[t][j] = best_i as u8;
+            }
+            prev_dp = cur_dp;
+        }
+
+        let last_cnt = cslots[scratch.occ_lines[m - 1]].count as usize;
+        let mut best_state = 0usize;
+        let mut best_end = f32::NEG_INFINITY;
+        for j in 0..last_cnt {
+            if prev_dp[j] > best_end {
+                best_end = prev_dp[j];
+                best_state = j;
+            }
+        }
+        if scratch.chosen.len() < m {
+            scratch.chosen.resize(m, 0);
+        }
+        scratch.chosen[m - 1] = best_state as u8;
+        for t in (1..m).rev() {
+            scratch.chosen[t - 1] = scratch.backptr[t][scratch.chosen[t] as usize];
+        }
+
+        scratch.prim_lines.clear();
+        for t in 0..m {
+            let local_s = scratch.occ_lines[t];
+            let st = scratch.chosen[t] as usize;
+            let pi = cslots[local_s].pt_idx[st];
+            if pi == u16::MAX {
+                continue;
+            }
+            let vid = cslots[local_s].cids[st];
+            let pk = chains[valid_ids[vid as usize]].points[pi as usize].1;
+            scratch.prim_lines.push((local_s, vid, pk));
+        }
+        if scratch.prim_lines.len() < p.min_points {
+            return 0.0;
+        }
+    } else {
     // Stage C: Place surviving chain points into reusable per-scanline slots and detect overlap.
     // Virtual carry-forward gap states let an active chain bridge short internal dropouts
     // (<= max_gap_u) during overlap without paying a forced switch onto a ghost reflection.
@@ -4006,19 +5102,6 @@ fn extract_adaptive_contour(
             }
         }
     }
-
-    let push_point = |local_s: usize,
-                      pk: ScanPeak,
-                      pts: &mut Vec<[f32; 2]>,
-                      ref_pts: &mut Vec<[f32; 2]>| {
-        let s_abs = (line_offset + local_s) as f32;
-        if rows {
-            pts.push([pk.pos, s_abs]);
-        } else {
-            pts.push([s_abs, pk.pos]);
-        }
-        ref_pts.push([pk.steger_x, pk.steger_y]);
-    };
 
     let slots = &scratch.slots[..n_lines];
     if !has_overlap {
@@ -4143,6 +5226,7 @@ fn extract_adaptive_contour(
     }
     if scratch.prim_lines.len() < p.min_points {
         return 0.0;
+    }
     }
 
     // Prune tiny orphan segments (< tol.min_chain) from the primary Viterbi contour.
@@ -5351,6 +6435,7 @@ mod tests {
             &tol,
             &p,
             40 << 8,
+            false,
             &mut scratch,
             &mut out_pts,
             &mut out_ref_pts,
@@ -5536,6 +6621,7 @@ mod tests {
             &tol,
             &p,
             40 << 8,
+            false,
             &mut scratch,
             &mut out_pts,
             &mut out_ref_pts,
@@ -7073,5 +8159,694 @@ mod tests {
             assert!(ok_g);
             assert_eq!(out_c, out_g, "horiz sat GPU vs CPU mismatch");
         }
+    }
+
+    #[test]
+    fn stage_a_spatial_bins_bit_exact_with_bruteforce_4k_clutter() {
+        // Exact original O(n_lines * 36 * n_open) reference implementation for Stage A
+        // to prove 0.000000 px / 100% bit-exact parity across 4000-line heavy-clutter cases,
+        // boundary ties, exact-distance ties, expirations, and bin crossings.
+        fn stage_a_reference(
+            lines: &[LinePeaks],
+            tol: &Tolerances,
+            strong_val_floor: u16,
+        ) -> Vec<Vec<(usize, f32, u16)>> {
+            #[derive(Clone, Copy)]
+            struct RefOc {
+                cid: usize,
+                last_line: usize,
+                last_pos: f32,
+                limit: f32,
+            }
+            let max_gap_u = tol.max_gap.ceil().max(1.0) as usize;
+            let mut chains: Vec<Vec<(usize, f32, u16)>> = Vec::new();
+            let mut open: Vec<RefOc> = Vec::new();
+            let _ = strong_val_floor;
+            for (local_s, lp) in lines.iter().enumerate() {
+                let pks = lp.slice();
+                if pks.is_empty() {
+                    continue;
+                }
+                open.retain_mut(|oc| {
+                    let gap_u = local_s.saturating_sub(oc.last_line);
+                    if gap_u <= max_gap_u {
+                        oc.limit = tol.dy_step + 0.6 * (gap_u as f32);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let mut pk_assigned = [false; MAX_PEAKS_PER_LINE];
+                let mut chain_used = vec![false; open.len()];
+                if !open.is_empty() {
+                    loop {
+                        let mut best_dist = f32::INFINITY;
+                        let mut best_pi = usize::MAX;
+                        let mut best_oi = usize::MAX;
+                        for (pi, pk) in pks.iter().enumerate() {
+                            if pk_assigned[pi] {
+                                continue;
+                            }
+                            for (oi, oc) in open.iter().enumerate() {
+                                if chain_used[oi] {
+                                    continue;
+                                }
+                                let d = (pk.pos - oc.last_pos).abs();
+                                if d <= oc.limit && d < best_dist {
+                                    best_dist = d;
+                                    best_pi = pi;
+                                    best_oi = oi;
+                                }
+                            }
+                        }
+                        if best_pi == usize::MAX {
+                            break;
+                        }
+                        pk_assigned[best_pi] = true;
+                        chain_used[best_oi] = true;
+                        let pk = pks[best_pi];
+                        let cid = open[best_oi].cid;
+                        open[best_oi].last_line = local_s;
+                        open[best_oi].last_pos = pk.pos;
+                        chains[cid].push((local_s, pk.pos, pk.val));
+                    }
+                }
+                for (pi, &pk) in pks.iter().enumerate() {
+                    if pk_assigned[pi] {
+                        continue;
+                    }
+                    let cid = chains.len();
+                    chains.push(vec![(local_s, pk.pos, pk.val)]);
+                    open.push(RefOc {
+                        cid,
+                        last_line: local_s,
+                        last_pos: pk.pos,
+                        limit: 0.0,
+                    });
+                }
+            }
+            chains
+        }
+
+        let p = LaserParams::default();
+        let tol = Tolerances::for_frame(4000, 3000, &p);
+        let strong_floor: u16 = 80 << 8;
+
+        // Deterministic PRNG producing heavy 4K clutter: 2 sinuous stripes + 4 random background
+        // peaks per scanline + forced exact distance ties + bin-boundary crossings.
+        let mut seed: u64 = 0x5EED_4000_1234_5678;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+
+        let mut lines = vec![LinePeaks::default(); 4000];
+        for (s, lp) in lines.iter_mut().enumerate() {
+            // Primary stripe + parallel reflection + exact tie pairs + random clutter
+            let main_pos = 1800.0 + 350.0 * ((s as f32) * 0.004).sin();
+            let refl_pos = main_pos + 18.0 + 8.0 * ((s as f32) * 0.01).cos();
+            let add = |lp: &mut LinePeaks, pos: f32, val: u16| {
+                let c = lp.count as usize;
+                if c < MAX_PEAKS_PER_LINE {
+                    lp.peaks[c] = ScanPeak {
+                        pos,
+                        val,
+                        mass: 12000.0,
+                        fwhm: 3.0,
+                        steger_x: pos,
+                        steger_y: s as f32,
+                    };
+                    lp.count = (c + 1) as u8;
+                }
+            };
+            if s % 17 != 0 {
+                add(lp, main_pos, 220 << 8);
+            }
+            if s % 5 != 0 {
+                add(lp, refl_pos, 140 << 8);
+            }
+            // Inject deliberate exact ties every 50 lines
+            if s % 50 == 25 {
+                add(lp, main_pos - 4.0, 120 << 8);
+                add(lp, main_pos + 4.0, 120 << 8);
+            }
+            while (lp.count as usize) < MAX_PEAKS_PER_LINE {
+                let r = (next_u32() % 4000) as f32 + ((next_u32() & 7) as f32) * 0.125;
+                add(lp, r, ((40 + (next_u32() % 180)) as u16) << 8);
+            }
+        }
+
+        let ref_chains = stage_a_reference(&lines, &tol, strong_floor);
+
+        let mut scratch_ref = ContourScratch::default();
+        let mut out_pts_ref = Vec::new();
+        let mut out_ref_ref = Vec::new();
+        // Warm & time confirmed lower-res brute-force path (`use_high_res_fast = false`).
+        let _ = extract_adaptive_contour(
+            &lines, 0, true, AxisBounds::full(4000), &tol, &p, strong_floor, false,
+            &mut scratch_ref, &mut out_pts_ref, &mut out_ref_ref,
+        );
+        let t_ref = std::time::Instant::now();
+        let score_ref = extract_adaptive_contour(
+            &lines, 0, true, AxisBounds::full(4000), &tol, &p, strong_floor, false,
+            &mut scratch_ref, &mut out_pts_ref, &mut out_ref_ref,
+        );
+        let ref_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+
+        let mut scratch = ContourScratch::default();
+        let mut out_pts = Vec::new();
+        let mut out_ref = Vec::new();
+        // Warm & time high-res contiguous spatial-bin path (`use_high_res_fast = true`).
+        let _ = extract_adaptive_contour(
+            &lines, 0, true, AxisBounds::full(4000), &tol, &p, strong_floor, true,
+            &mut scratch, &mut out_pts, &mut out_ref,
+        );
+        let t_fast = std::time::Instant::now();
+        let score_fast = extract_adaptive_contour(
+            &lines, 0, true, AxisBounds::full(4000), &tol, &p, strong_floor, true,
+            &mut scratch, &mut out_pts, &mut out_ref,
+        );
+        let fast_ms = t_fast.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(score_fast.to_bits(), score_ref.to_bits(), "contour score bit mismatch");
+        assert_eq!(out_pts, out_pts_ref, "emitted contour points mismatch");
+        assert_eq!(out_ref, out_ref_ref, "emitted steger ref points mismatch");
+        assert!(scratch.chain_pool.len() >= ref_chains.len());
+        for (cid, rc) in ref_chains.iter().enumerate() {
+            let fc: Vec<(usize, f32, u16)> = scratch.chain_pool[cid]
+                .points
+                .iter()
+                .map(|&(s, pk)| (s, pk.pos, pk.val))
+                .collect();
+            assert_eq!(fc.len(), rc.len(), "chain {cid} length mismatch");
+            for (k, (&(fs, fp, fv), &(rs, rp, rv))) in fc.iter().zip(rc.iter()).enumerate() {
+                assert_eq!(fs, rs, "chain {cid} pt {k} line mismatch");
+                assert_eq!(fp.to_bits(), rp.to_bits(), "chain {cid} pt {k} pos bits mismatch");
+                assert_eq!(fv, rv, "chain {cid} pt {k} val mismatch");
+            }
+        }
+        eprintln!(
+            "Stage A 4K heavy-clutter parity PASS ({} chains, {} pts): confirmed-path={:.2}ms vs highres-bins={:.2}ms ({:.1}x faster)",
+            ref_chains.len(),
+            out_pts.len(),
+            ref_ms,
+            fast_ms,
+            ref_ms / fast_ms.max(0.01)
+        );
+    }
+
+    #[test]
+    fn high_res_12mp_gpu_shaders_are_bit_exact_with_cpu_on_bloom_clutter_and_curved_roi() {
+        let mut probe = LaserDetector::default();
+        probe.set_gpu_mode(GpuLaserMode::ForceGpu);
+        if !probe.ensure_gpu_ready() {
+            eprintln!("Skipping 12 MP GPU shader parity test (no Vulkan device)");
+            return;
+        }
+        let (w, h) = (4000usize, 3000usize);
+        let (cw, ch) = (w / 2, h / 2);
+
+        // Build a 4000x3000 green NV12 frame with BOTH a vertical blooming white-hot stripe
+        // + 4 vertical distractors + wide flat green patch (exercises `laser_row_peaks_hi.comp`
+        // sat-fill shared hist, flat walk, blocked buckets, exclusions) AND a horizontal blooming
+        // stripe + 3 horizontal distractors + flat green patch (exercises `laser_col_peaks_hi.comp`).
+        let mut y_buf = vec![65u8; w * h];
+        let mut uv_buf = vec![128u8; cw * ch * 2]; // interleaved NV12 [U, V, ...]
+        let paint_rgb = |y_buf: &mut [u8], uv_buf: &mut [u8], x: usize, y: usize, r: f64, g: f64, b: f64| {
+            y_buf[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+            if (x & 1) == 0 && (y & 1) == 0 {
+                let ci = ((y / 2) * cw + (x / 2)) * 2;
+                uv_buf[ci] = (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b).round().clamp(0.0, 255.0) as u8;
+                uv_buf[ci + 1] = (128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b).round().clamp(0.0, 255.0) as u8;
+            }
+        };
+
+        // Case 1: Vertical blooming green stripe + distractors + flat rejected patch + curved ROI
+        for y in 200..2800 {
+            let cx = 2000.35 + 45.0 * ((y as f64) * 0.003).sin();
+            // Wide flat green reflection patch at x=1350..1580 (triggers !ridge_ok + flat_lo/flat_hi walk)
+            if (500..2100).contains(&y) {
+                for x in 1350..1580 {
+                    paint_rgb(&mut y_buf, &mut uv_buf, x, y, 40.0, 210.0, 45.0);
+                }
+            }
+            // 3 vertical distractors (forces multiple attempts, exclusions, blocked buckets)
+            for &dx0 in &[1680.0f64, 1790.0, 2260.0] {
+                let x0 = (dx0 as usize).saturating_sub(14);
+                let x1 = (dx0 as usize + 14).min(w - 1);
+                for x in x0..=x1 {
+                    let d = (x as f64 - dx0).abs();
+                    let k = (-d * d / (2.0 * 3.5 * 3.5)).exp();
+                    paint_rgb(&mut y_buf, &mut uv_buf, x, y, 65.0 * (1.0 - 0.6 * k), 65.0 + 185.0 * k, 65.0 * (1.0 - 0.6 * k));
+                }
+            }
+            // Main blooming white-hot green laser stripe (width ~24 px white core + halo)
+            let x0 = (cx as usize).saturating_sub(45);
+            let x1 = (cx as usize + 45).min(w - 1);
+            for x in x0..=x1 {
+                let d = (x as f64 - cx).abs();
+                let (r, g, b) = if d <= 12.0 {
+                    (255.0, 255.0, 255.0)
+                } else if d <= 32.0 {
+                    let t = 1.0 - (d - 12.0) / 20.0;
+                    (40.0 + 40.0 * (1.0 - t), 255.0, 45.0 + 35.0 * (1.0 - t))
+                } else {
+                    (65.0, 68.0, 65.0)
+                };
+                paint_rgb(&mut y_buf, &mut uv_buf, x, y, r, g, b);
+            }
+        }
+        let curved_roi = Roi {
+            y0: 200,
+            spans: (200..2800)
+                .map(|y| {
+                    let shift = ((y as f32 * 0.004).sin() * 120.0) as i32;
+                    let a = (1200 + shift).clamp(0, w as i32 - 1) as u32;
+                    let b = (2500 + shift).clamp(a as i32 + 100, w as i32) as u32;
+                    (a, b)
+                })
+                .collect(),
+        };
+        let frame_v = YuvFrame {
+            width: w,
+            height: h,
+            y: &y_buf,
+            y_stride: w,
+            u: &uv_buf[..uv_buf.len() - 1],
+            v: &uv_buf[1..],
+            uv_stride: cw * 2,
+            uv_pixel_stride: 2,
+        };
+        let p_green = LaserParams { color: LaserColor::Green, ..LaserParams::default() };
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+
+        let mut out_c = Vec::new();
+        let mut out_g = Vec::new();
+        assert!(cpu.detect(&frame_v, &curved_roi, &p_green, &mut out_c));
+        assert!(gpu.detect(&frame_v, &curved_roi, &p_green, &mut out_g));
+        assert!(gpu.stats.gpu_used);
+        assert!(out_c.len() >= 2200, "expected >=2200 vertical 12MP pts, got {}", out_c.len());
+        assert_eq!(out_c.len(), out_g.len(), "12MP vertical curved-ROI count mismatch");
+        let max_diff_v = out_c
+            .iter()
+            .zip(out_g.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        let vert_pts = out_g.len();
+        assert!(
+            max_diff_v <= 1e-4,
+            "12MP vertical curved-ROI GPU vs CPU max_diff={max_diff_v:.6} px"
+        );
+
+        // Case 2: Horizontal blooming green stripe + distractors + flat patch + curved ROI
+        // (exercises `laser_col_peaks_hi.comp` heavily!)
+        y_buf.fill(65u8);
+        uv_buf.fill(128u8);
+        for x in 400..3600 {
+            let cy_line = 1500.4 + 40.0 * ((x as f64) * 0.0025).sin();
+            if (800..2600).contains(&x) {
+                for y in 980..1180 {
+                    paint_rgb(&mut y_buf, &mut uv_buf, x, y, 40.0, 210.0, 45.0);
+                }
+            }
+            for &dy0 in &[1250.0f64, 1340.0, 1740.0] {
+                let y0_d = (dy0 as usize).saturating_sub(14);
+                let y1_d = (dy0 as usize + 14).min(h - 1);
+                for y in y0_d..=y1_d {
+                    let d = (y as f64 - dy0).abs();
+                    let k = (-d * d / (2.0 * 3.5 * 3.5)).exp();
+                    paint_rgb(&mut y_buf, &mut uv_buf, x, y, 65.0 * (1.0 - 0.6 * k), 65.0 + 185.0 * k, 65.0 * (1.0 - 0.6 * k));
+                }
+            }
+            let y0_s = (cy_line as usize).saturating_sub(42);
+            let y1_s = (cy_line as usize + 42).min(h - 1);
+            for y in y0_s..=y1_s {
+                let d = (y as f64 - cy_line).abs();
+                let (r, g, b) = if d <= 10.0 {
+                    (255.0, 255.0, 255.0)
+                } else if d <= 28.0 {
+                    let t = 1.0 - (d - 10.0) / 18.0;
+                    (40.0 + 40.0 * (1.0 - t), 255.0, 45.0 + 35.0 * (1.0 - t))
+                } else {
+                    (65.0, 68.0, 65.0)
+                };
+                paint_rgb(&mut y_buf, &mut uv_buf, x, y, r, g, b);
+            }
+        }
+        let curved_roi_h = Roi {
+            y0: 900,
+            spans: (900..1950)
+                .map(|y| {
+                    let shift = ((y as f32 * 0.005).cos() * 90.0) as i32;
+                    let a = (350 + shift).clamp(0, w as i32 - 1) as u32;
+                    let b = (3650 + shift).clamp(a as i32 + 100, w as i32) as u32;
+                    (a, b)
+                })
+                .collect(),
+        };
+        let frame_h = YuvFrame {
+            width: w,
+            height: h,
+            y: &y_buf,
+            y_stride: w,
+            u: &uv_buf[..uv_buf.len() - 1],
+            v: &uv_buf[1..],
+            uv_stride: cw * 2,
+            uv_pixel_stride: 2,
+        };
+        out_c.clear();
+        out_g.clear();
+        assert!(cpu.detect(&frame_h, &curved_roi_h, &p_green, &mut out_c));
+        assert!(gpu.detect(&frame_h, &curved_roi_h, &p_green, &mut out_g));
+        assert!(gpu.stats.gpu_used);
+        assert!(out_c.len() >= 2800, "expected >=2800 horizontal 12MP pts, got {}", out_c.len());
+        assert_eq!(out_c.len(), out_g.len(), "12MP horizontal curved-ROI count mismatch");
+        let max_diff_h = out_c
+            .iter()
+            .zip(out_g.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_h <= 1e-4,
+            "12MP horizontal curved-ROI GPU vs CPU max_diff={max_diff_h:.6} px"
+        );
+        eprintln!(
+            "12MP GPU hi-res shader parity PASS: vert={} pts (max_diff={max_diff_v:.6}px), horiz={} pts (max_diff={max_diff_h:.6}px)",
+            vert_pts,
+            out_g.len()
+        );
+    }
+
+    #[test]
+    fn multi_scene_4k_cpu_rest_parity_and_profile() {
+        let p = LaserParams::default();
+        let tol = Tolerances::for_frame(4000, 3000, &p);
+        let strong_floor: u16 = 80 << 8;
+        let merge_scale = (4000.0f32 / 960.0).max(0.6);
+        let min_merge_run = (tol.min_chain / 2).max(6);
+
+        let add = |lp: &mut LinePeaks, pos: f32, val: u16, fwhm: f32, s: usize, rows: bool| {
+            let c = lp.count as usize;
+            if c < MAX_PEAKS_PER_LINE {
+                lp.peaks[c] = ScanPeak {
+                    pos,
+                    val,
+                    mass: 14000.0,
+                    fwhm,
+                    steger_x: if rows { pos } else { s as f32 },
+                    steger_y: if rows { s as f32 } else { pos },
+                };
+                lp.count = (c + 1) as u8;
+            }
+        };
+
+        let build_scene = |kind: usize| -> (&'static str, Vec<LinePeaks>, Vec<LinePeaks>) {
+            let mut rlines = vec![LinePeaks::default(); 3000];
+            let mut clines = vec![LinePeaks::default(); 4000];
+            let mut seed: u64 = 0x1234_5678_9ABC_DEF0 ^ (kind as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next_u32 = || -> u32 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 32) as u32
+            };
+            match kind {
+                0 => {
+                    // Clean vertical stripe across 3000 rows + sparse col hits
+                    for (y, lp) in rlines.iter_mut().enumerate() {
+                        let x = 2100.0 + 40.0 * (y as f32 * 0.002).sin();
+                        add(lp, x, 240 << 8, 4.0, y, true);
+                    }
+                    ("clean_vertical", rlines, clines)
+                }
+                1 => {
+                    // 90-deg stepped cube ledges (both row + col contours active)
+                    for (y, lp) in rlines.iter_mut().enumerate() {
+                        let x = if (900..1800).contains(&y) { 1750.0 } else { 2250.0 };
+                        add(lp, x, 250 << 8, 5.0, y, true);
+                        if (850..1850).contains(&y) {
+                            add(lp, 2250.0 + 18.0, 140 << 8, 7.0, y, true);
+                        }
+                    }
+                    for x in 1750..2250 {
+                        add(&mut clines[x], 900.0, 245 << 8, 5.0, x, false);
+                        add(&mut clines[x], 1800.0, 245 << 8, 5.0, x, false);
+                    }
+                    ("stepped_cube_ledges", rlines, clines)
+                }
+                2 => {
+                    // Saturated bright green stripe + multi-shoulder glow/reflections (3000 rows + 1500 cols)
+                    for (y, lp) in rlines.iter_mut().enumerate() {
+                        let x = 2050.0 + 120.0 * (y as f32 * 0.003).sin();
+                        add(lp, x, 255 << 8, 12.0, y, true);
+                        add(lp, x - 38.0, 160 << 8, 8.0, y, true);
+                        add(lp, x + 42.0, 155 << 8, 8.0, y, true);
+                        if y % 3 == 0 {
+                            add(lp, x + 180.0 + (next_u32() % 60) as f32, 95 << 8, 6.0, y, true);
+                        }
+                    }
+                    for x in 1400..2900 {
+                        let y = 1500.0 + 300.0 * ((x as f32 - 1400.0) * 0.004).cos();
+                        add(&mut clines[x], y, 220 << 8, 9.0, x, false);
+                        add(&mut clines[x], (y + 35.0).min(2990.0), 130 << 8, 7.0, x, false);
+                        if x % 2 == 0 {
+                            add(&mut clines[x], (next_u32() % 2990) as f32, 90 << 8, 5.0, x, false);
+                        }
+                    }
+                    ("saturated_green_refl", rlines, clines)
+                }
+                3 => {
+                    // Heavy cluttered workshop background (6 peaks/line on both axes)
+                    for (y, lp) in rlines.iter_mut().enumerate() {
+                        let x = 1900.0 + 250.0 * (y as f32 * 0.004).sin();
+                        if y % 13 != 0 {
+                            add(lp, x, 230 << 8, 4.0, y, true);
+                        }
+                        if y % 4 != 0 {
+                            add(lp, x + 22.0, 145 << 8, 6.0, y, true);
+                        }
+                        while (lp.count as usize) < MAX_PEAKS_PER_LINE {
+                            let rx = (next_u32() % 4000) as f32;
+                            add(lp, rx, ((40 + next_u32() % 180) as u16) << 8, 4.0, y, true);
+                        }
+                    }
+                    for (x, lp) in clines.iter_mut().enumerate() {
+                        let y = 1400.0 + 200.0 * (x as f32 * 0.003).cos();
+                        if x % 11 != 0 {
+                            add(lp, y, 210 << 8, 4.0, x, false);
+                        }
+                        while (lp.count as usize) < MAX_PEAKS_PER_LINE {
+                            let ry = (next_u32() % 3000) as f32;
+                            add(lp, ry, ((40 + next_u32() % 180) as u16) << 8, 4.0, x, false);
+                        }
+                    }
+                    ("heavy_clutter_4k", rlines, clines)
+                }
+                _ => {
+                    // Faint broken dark-surface segments with wide gaps
+                    for (y, lp) in rlines.iter_mut().enumerate() {
+                        if (y % 45) < 28 {
+                            let x = 2000.0 + 90.0 * (y as f32 * 0.005).sin();
+                            add(lp, x, 95 << 8, 3.0, y, true);
+                        }
+                    }
+                    for x in 1600..2400 {
+                        if (x % 35) < 22 {
+                            add(&mut clines[x], 1500.0 + 20.0 * (x as f32 * 0.01).sin(), 90 << 8, 3.0, x, false);
+                        }
+                    }
+                    ("faint_broken_dark", rlines, clines)
+                }
+            }
+        };
+
+        for kind in 0..5 {
+            let (name, rlines, clines) = build_scene(kind);
+            let mut sc_ref = ContourScratch::default();
+            let mut sc_hi = ContourScratch::default();
+            let (mut rpts_ref, mut rref_ref, mut cpts_ref, mut cref_ref) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut rpts_hi, mut rref_hi, mut cpts_hi, mut cref_hi) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut g1, mut g2, mut mpts_ref, mut mref_ref) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut g3, mut g4, mut mpts_hi, mut mref_hi) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+            // Warm both paths (both axes, matching steady-state live frame buffers)
+            let _ = extract_adaptive_contour(&rlines, 0, true, AxisBounds::full(3000), &tol, &p, strong_floor, false, &mut sc_ref, &mut rpts_ref, &mut rref_ref);
+            let _ = extract_adaptive_contour(&clines, 0, false, AxisBounds::full(4000), &tol, &p, strong_floor, false, &mut sc_ref, &mut cpts_ref, &mut cref_ref);
+            let _ = extract_adaptive_contour(&rlines, 0, true, AxisBounds::full(3000), &tol, &p, strong_floor, true, &mut sc_hi, &mut rpts_hi, &mut rref_hi);
+            let _ = extract_adaptive_contour(&clines, 0, false, AxisBounds::full(4000), &tol, &p, strong_floor, true, &mut sc_hi, &mut cpts_hi, &mut cref_hi);
+
+            let t0 = std::time::Instant::now();
+            let rs_ref = extract_adaptive_contour(&rlines, 0, true, AxisBounds::full(3000), &tol, &p, strong_floor, false, &mut sc_ref, &mut rpts_ref, &mut rref_ref);
+            let t1 = std::time::Instant::now();
+            let cs_ref = extract_adaptive_contour(&clines, 0, false, AxisBounds::full(4000), &tol, &p, strong_floor, false, &mut sc_ref, &mut cpts_ref, &mut cref_ref);
+            let t2 = std::time::Instant::now();
+            merge_dual_axis_contours(&rpts_ref, &rref_ref, &cpts_ref, &cref_ref, true, min_merge_run, tol.max_gap, merge_scale, false, &mut g1, &mut g2, &mut mpts_ref, &mut mref_ref);
+            let t3 = std::time::Instant::now();
+
+            let h0 = std::time::Instant::now();
+            let rs_hi = extract_adaptive_contour(&rlines, 0, true, AxisBounds::full(3000), &tol, &p, strong_floor, true, &mut sc_hi, &mut rpts_hi, &mut rref_hi);
+            let h1 = std::time::Instant::now();
+            let cs_hi = extract_adaptive_contour(&clines, 0, false, AxisBounds::full(4000), &tol, &p, strong_floor, true, &mut sc_hi, &mut cpts_hi, &mut cref_hi);
+            let h2 = std::time::Instant::now();
+            merge_dual_axis_contours(&rpts_hi, &rref_hi, &cpts_hi, &cref_hi, true, min_merge_run, tol.max_gap, merge_scale, true, &mut g3, &mut g4, &mut mpts_hi, &mut mref_hi);
+            let h3 = std::time::Instant::now();
+
+            assert_eq!(rs_hi.to_bits(), rs_ref.to_bits(), "{name} row score mismatch");
+            assert_eq!(cs_hi.to_bits(), cs_ref.to_bits(), "{name} col score mismatch");
+            assert_eq!(rpts_hi, rpts_ref, "{name} row pts mismatch");
+            assert_eq!(cpts_hi, cpts_ref, "{name} col pts mismatch");
+            assert_eq!(mpts_hi, mpts_ref, "{name} merged pts mismatch");
+            assert_eq!(mref_hi, mref_ref, "{name} merged ref mismatch");
+
+            eprintln!(
+                "4K scene {:22}: REF(row={:.2} col={:.2} mrg={:.2} tot={:.2}ms) | HI(row={:.2} col={:.2} mrg={:.2} tot={:.2}ms) pts(r={} c={} m={})",
+                name,
+                (t1 - t0).as_secs_f64() * 1e3,
+                (t2 - t1).as_secs_f64() * 1e3,
+                (t3 - t2).as_secs_f64() * 1e3,
+                (t3 - t0).as_secs_f64() * 1e3,
+                (h1 - h0).as_secs_f64() * 1e3,
+                (h2 - h1).as_secs_f64() * 1e3,
+                (h3 - h2).as_secs_f64() * 1e3,
+                (h3 - h0).as_secs_f64() * 1e3,
+                rpts_hi.len(),
+                cpts_hi.len(),
+                mpts_hi.len(),
+            );
+        }
+    }
+
+    #[test]
+    fn high_res_12mp_full_res_y_luma_precision_albedo_guard_and_lowres_invariance() {
+        let p = LaserParams { color: LaserColor::Green, ..LaserParams::default() };
+        // 1. Verify <= 2048 tolerances remain 100% unchanged while > 2048 enables 12 MP detail tuning.
+        let tol_2k = Tolerances::for_frame(1920, 1440, &p);
+        assert_eq!(tol_2k.peak_win, 10);
+        assert_eq!(tol_2k.min_chain, 15);
+        assert_eq!(tol_2k.fwhm_scale, 1.0);
+        let tol_4k = Tolerances::for_frame(4000, 3000, &p);
+        assert_eq!(tol_4k.peak_win, 21);
+        assert_eq!(tol_4k.min_chain, 21);
+        assert!((tol_4k.fwhm_scale - (4000.0 / 1920.0)).abs() < 1e-5);
+
+        let mut probe = LaserDetector::default();
+        probe.set_gpu_mode(GpuLaserMode::ForceGpu);
+        if !probe.ensure_gpu_ready() {
+            eprintln!("Skipping 12 MP full-res Y GPU precision test (no Vulkan device)");
+            return;
+        }
+
+        let (w, h) = (4000usize, 3000usize);
+        let (cw, ch) = (w / 2, h / 2);
+
+        // Helper: render exact RGB into 4000x3000 NV12 with proper 2x2 box-averaged chroma subsampling.
+        let build_nv12 = |rgb_fn: &dyn Fn(usize, usize) -> (f64, f64, f64)| -> (Vec<u8>, Vec<u8>) {
+            let mut y_buf = vec![0u8; w * h];
+            let mut uv_buf = vec![128u8; cw * ch * 2];
+            for cy in 0..ch {
+                let y0 = cy * 2;
+                for cx in 0..cw {
+                    let x0 = cx * 2;
+                    let (r00, g00, b00) = rgb_fn(x0, y0);
+                    let (r10, g10, b10) = rgb_fn(x0 + 1, y0);
+                    let (r01, g01, b01) = rgb_fn(x0, y0 + 1);
+                    let (r11, g11, b11) = rgb_fn(x0 + 1, y0 + 1);
+                    y_buf[y0 * w + x0] = (0.299 * r00 + 0.587 * g00 + 0.114 * b00).round().clamp(0.0, 255.0) as u8;
+                    y_buf[y0 * w + x0 + 1] = (0.299 * r10 + 0.587 * g10 + 0.114 * b10).round().clamp(0.0, 255.0) as u8;
+                    y_buf[(y0 + 1) * w + x0] = (0.299 * r01 + 0.587 * g01 + 0.114 * b01).round().clamp(0.0, 255.0) as u8;
+                    y_buf[(y0 + 1) * w + x0 + 1] = (0.299 * r11 + 0.587 * g11 + 0.114 * b11).round().clamp(0.0, 255.0) as u8;
+                    let rm = 0.25 * (r00 + r10 + r01 + r11);
+                    let gm = 0.25 * (g00 + g10 + g01 + g11);
+                    let bm = 0.25 * (b00 + b10 + b01 + b11);
+                    let ci = (cy * cw + cx) * 2;
+                    uv_buf[ci] = (128.0 - 0.168736 * rm - 0.331264 * gm + 0.5 * bm).round().clamp(0.0, 255.0) as u8;
+                    uv_buf[ci + 1] = (128.0 + 0.5 * rm - 0.418688 * gm - 0.081312 * bm).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            (y_buf, uv_buf)
+        };
+
+        // 2. Crisp thin unsaturated vertical green stripe (sigma=1.5 px) on a shaded background:
+        //    Tests full-res 4000x3000 Y centroid + Y Steger + linear shading slope cancellation.
+        let true_cx = |y: f64| -> f64 { 2000.13 + 35.0 * (y * 0.015).sin() };
+        let (y_v, uv_v) = build_nv12(&|x, y| {
+            let bg = (80.0 + 0.04 * (x as f64 - 2000.0)).clamp(40.0, 140.0);
+            let d = x as f64 - true_cx(y as f64);
+            let dg = if d.abs() <= 12.0 { 155.0 * (-d * d / (2.0 * 1.5 * 1.5)).exp() } else { 0.0 };
+            (bg, (bg + dg).min(255.0), bg)
+        });
+        let roi_v = Roi { y0: 400, spans: vec![(1700, 2300); 2200] };
+        let frame_v = YuvFrame {
+            width: w, height: h, y: &y_v, y_stride: w,
+            u: &uv_v[..uv_v.len() - 1], v: &uv_v[1..], uv_stride: cw * 2, uv_pixel_stride: 2,
+        };
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let (mut out_c, mut out_g) = (Vec::new(), Vec::new());
+        assert!(cpu.detect(&frame_v, &roi_v, &p, &mut out_c));
+        assert!(gpu.detect(&frame_v, &roi_v, &p, &mut out_g));
+        assert_eq!(out_c.len(), out_g.len(), "12MP full-res Y vertical count mismatch");
+        let max_gpu_diff_v = out_c.iter().zip(out_g.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_gpu_diff_v <= 1e-4, "12MP full-res Y vertical GPU vs CPU diff={max_gpu_diff_v}");
+        let mut sum_sq = 0.0f64;
+        let mut max_err_v = 0.0f64;
+        let mut n_mid = 0usize;
+        for pt in &out_g {
+            if pt[1] >= 440.0 && pt[1] <= 2560.0 {
+                let err = (pt[0] as f64 - true_cx(pt[1] as f64)).abs();
+                sum_sq += err * err;
+                max_err_v = max_err_v.max(err);
+                n_mid += 1;
+            }
+        }
+        let rms_v = (sum_sq / n_mid.max(1) as f64).sqrt();
+        assert!(n_mid >= 2000 && rms_v < 0.04, "12MP full-res Y vertical RMS={rms_v:.5} px (max={max_err_v:.5}, n={n_mid})");
+
+        // 3. Sharp black-Sharpie-to-white-PLA albedo step (Y=185 -> Y=35 at x = cx + 3):
+        //    Verifies albedo-step guard falls back cleanly to chroma with zero bright-side pull!
+        let step_cx = 2000.30f64;
+        let (y_s, uv_s) = build_nv12(&|x, _y| {
+            let bg = if (x as f64) < step_cx + 3.0 { 185.0 } else { 35.0 };
+            let d = x as f64 - step_cx;
+            let dg = if d.abs() <= 14.0 { 135.0 * (-d * d / (2.0 * 2.0 * 2.0)).exp() } else { 0.0 };
+            (bg, (bg + dg).min(255.0), bg)
+        });
+        let roi_s = Roi { y0: 900, spans: vec![(1700, 2300); 1200] };
+        let frame_s = YuvFrame {
+            width: w, height: h, y: &y_s, y_stride: w,
+            u: &uv_s[..uv_s.len() - 1], v: &uv_s[1..], uv_stride: cw * 2, uv_pixel_stride: 2,
+        };
+        out_c.clear();
+        out_g.clear();
+        assert!(cpu.detect(&frame_s, &roi_s, &p, &mut out_c));
+        assert!(gpu.detect(&frame_s, &roi_s, &p, &mut out_g));
+        assert_eq!(out_c.len(), out_g.len(), "12MP albedo-step count mismatch");
+        let max_gpu_diff_s = out_c.iter().zip(out_g.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_gpu_diff_s <= 1e-4, "12MP albedo-step GPU vs CPU diff={max_gpu_diff_s}");
+        let mut mean_x = 0.0f64;
+        let mut ns = 0usize;
+        for pt in &out_g {
+            if pt[1] >= 940.0 && pt[1] <= 2060.0 {
+                mean_x += pt[0] as f64;
+                ns += 1;
+            }
+        }
+        let step_bias = (mean_x / ns.max(1) as f64) - step_cx;
+        assert!(ns >= 1000 && step_bias.abs() < 0.55, "12MP albedo-step bias={step_bias:.4} px (should not pull onto bright Y=185 side)");
+
+        eprintln!(
+            "12MP Phase-2 Full-Res Y PASS: thin-stripe RMS={rms_v:.4}px (max={max_err_v:.4}px, gpu_diff={max_gpu_diff_v:.6}px), albedo-step bias={step_bias:+.4}px (gpu_diff={max_gpu_diff_s:.6}px)"
+        );
     }
 }

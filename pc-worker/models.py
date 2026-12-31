@@ -205,7 +205,8 @@ class RaCoNet(nn.Module):
     def forward_with_rank(
         self, x_nchw: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        # x_nchw: [1, 3, H, W] in [0, 1]
+        # x_nchw: [1, 3, H, W] in [0, 1] (H, W multiples of 32)
+        H, W = int(x_nchw.shape[2]), int(x_nchw.shape[3])
         x = (x_nchw - self.mean) / self.std
         x1 = self.block1(x)
         x2 = self.block2(self.pool2(x1))
@@ -216,17 +217,21 @@ class RaCoNet(nn.Module):
         f2 = F.selu(self.conv2(x2))
         f3 = F.selu(self.conv3(x3))
         f4 = F.selu(self.conv4(x4))
+        del x1, x2, x3, x4
 
-        f2_up = F.interpolate(f2, size=(self.H, self.W), mode="bilinear", align_corners=True)
-        f3_up = F.interpolate(f3, size=(self.H, self.W), mode="bilinear", align_corners=True)
-        f4_up = F.interpolate(f4, size=(self.H, self.W), mode="bilinear", align_corners=True)
+        f2_up = F.interpolate(f2, size=(H, W), mode="bilinear", align_corners=True)
+        f3_up = F.interpolate(f3, size=(H, W), mode="bilinear", align_corners=True)
+        f4_up = F.interpolate(f4, size=(H, W), mode="bilinear", align_corners=True)
         x1234 = torch.cat([f1, f2_up, f3_up, f4_up], dim=1)
+        del f1, f2, f3, f4, f2_up, f3_up, f4_up
 
         raw_score = self.score_head(x1234)  # [1, 1, H, W]
         c = F.leaky_relu(self.cov_c0(x1234), 0.01)
+        del x1234
         c = F.leaky_relu(self.cov_c1(c), 0.01)
         c = F.leaky_relu(self.cov_c2(c), 0.01)
         chol_raw = self.cov_c3(c)
+        del c
         l11 = F.softplus(chol_raw[:, 0:1])
         l21 = chol_raw[:, 1:2]
         l22 = F.softplus(chol_raw[:, 2:3])
@@ -242,7 +247,8 @@ class RaCoNet(nn.Module):
         return raw_score, chol, rank_map
 
     def forward(self, x_nchw: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        # x_nchw: [1, 3, H, W] in [0, 1]
+        # x_nchw: [1, 3, H, W] in [0, 1] (H, W multiples of 32)
+        H, W = int(x_nchw.shape[2]), int(x_nchw.shape[3])
         x = (x_nchw - self.mean) / self.std
         x1 = self.block1(x)
         x2 = self.block2(self.pool2(x1))
@@ -253,14 +259,17 @@ class RaCoNet(nn.Module):
         f2 = F.selu(self.conv2(x2))
         f3 = F.selu(self.conv3(x3))
         f4 = F.selu(self.conv4(x4))
+        del x1, x2, x3, x4
 
-        f2_up = F.interpolate(f2, size=(self.H, self.W), mode="bilinear", align_corners=True)
-        f3_up = F.interpolate(f3, size=(self.H, self.W), mode="bilinear", align_corners=True)
-        f4_up = F.interpolate(f4, size=(self.H, self.W), mode="bilinear", align_corners=True)
+        f2_up = F.interpolate(f2, size=(H, W), mode="bilinear", align_corners=True)
+        f3_up = F.interpolate(f3, size=(H, W), mode="bilinear", align_corners=True)
+        f4_up = F.interpolate(f4, size=(H, W), mode="bilinear", align_corners=True)
         x1234 = torch.cat([f1, f2_up, f3_up, f4_up], dim=1)
+        del f1, f2, f3, f4, f2_up, f3_up, f4_up
 
         raw_score = self.score_head(x1234)  # [1, 1, H, W]
         c = F.leaky_relu(self.cov_c0(x1234), 0.01)
+        del x1234
         c = F.leaky_relu(self.cov_c1(c), 0.01)
         c = F.leaky_relu(self.cov_c2(c), 0.01)
         chol_raw = self.cov_c3(c)
@@ -309,14 +318,24 @@ class DeformConv3x3(nn.Module):
         self.regular_bias.data.copy_((b_reg - mean) * scale + beta)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        off = self.offset_conv(x).clamp(-self.max_offset, self.max_offset)
+        H_cur, W_cur = int(x.shape[2]), int(x.shape[3])
+        max_off = max(H_cur, W_cur) / 4.0
+        off = self.offset_conv(x).clamp(-max_off, max_off)
         if HAS_TV_DEFORM:
             return tv_ops.deform_conv2d(x, off, self.regular_weight, self.regular_bias, padding=1)
-        dy = off[:, 0::2].reshape(1, 9 * self.H * self.W)
-        dx = off[:, 1::2].reshape(1, 9 * self.H * self.W)
-        sampled = bilinear_sample_zero_border_nchw(x, self.base_x + dx, self.base_y + dy)
-        sampled = sampled.reshape(1, 9, self.H, self.W, self.in_c).permute(0, 1, 4, 2, 3).reshape(
-            1, 9 * self.in_c, self.H, self.W
+        if H_cur == self.H and W_cur == self.W:
+            base_x, base_y = self.base_x, self.base_y
+        else:
+            ys = torch.arange(H_cur, dtype=torch.float32, device=x.device)
+            xs = torch.arange(W_cur, dtype=torch.float32, device=x.device)
+            gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+            base_y = torch.stack([gy + float(ky) for ky in (-1, 0, 1) for kx in (-1, 0, 1)], dim=0).reshape(1, 9 * H_cur * W_cur)
+            base_x = torch.stack([gx + float(kx) for ky in (-1, 0, 1) for kx in (-1, 0, 1)], dim=0).reshape(1, 9 * H_cur * W_cur)
+        dy = off[:, 0::2].reshape(1, 9 * H_cur * W_cur)
+        dx = off[:, 1::2].reshape(1, 9 * H_cur * W_cur)
+        sampled = bilinear_sample_zero_border_nchw(x, base_x + dx, base_y + dy)
+        sampled = sampled.reshape(1, 9, H_cur, W_cur, self.in_c).permute(0, 1, 4, 2, 3).reshape(
+            1, 9 * self.in_c, H_cur, W_cur
         )
         w1 = self.regular_weight.reshape(self.out_c, self.in_c, 9).permute(0, 2, 1).reshape(
             self.out_c, 9 * self.in_c, 1, 1
@@ -409,10 +428,13 @@ class AlikedDescNet(nn.Module):
         self.sddh_agg.weight.data.copy_(agg.permute(2, 0, 1).reshape(128, 16 * 128))
 
     def forward(self, x_nchw: torch.Tensor, kpts_xy: torch.Tensor) -> torch.Tensor:
-        # x_nchw: [1, 3, H, W] in [0, 1], kpts_xy: [K, 2]
+        # x_nchw: [1, 3, H, W] in [0, 1] (H, W multiples of 32), kpts_xy: [K, 2]
         K = kpts_xy.shape[0]
         if K == 0:
             return torch.empty((0, self.dim), device=x_nchw.device, dtype=torch.float32)
+
+        H, W = int(x_nchw.shape[2]), int(x_nchw.shape[3])
+        max_off = max(H, W) / 4.0
 
         x1 = self.block1(x_nchw)
         x2 = self.block2(self.pool2(x1))
@@ -423,26 +445,30 @@ class AlikedDescNet(nn.Module):
         f2 = F.selu(self.conv2(x2))
         f3 = F.selu(self.conv3(x3))
         f4 = F.selu(self.conv4(x4))
+        del x1, x2, x3, x4
 
-        f2_up = F.interpolate(f2, size=(self.H, self.W), mode="bilinear", align_corners=True)
-        f3_up = F.interpolate(f3, size=(self.H, self.W), mode="bilinear", align_corners=True)
-        f4_up = F.interpolate(f4, size=(self.H, self.W), mode="bilinear", align_corners=True)
+        f2_up = F.interpolate(f2, size=(H, W), mode="bilinear", align_corners=True)
+        f3_up = F.interpolate(f3, size=(H, W), mode="bilinear", align_corners=True)
+        f4_up = F.interpolate(f4, size=(H, W), mode="bilinear", align_corners=True)
         x1234 = torch.cat([f1, f2_up, f3_up, f4_up], dim=1)
+        del f1, f2, f3, f4, f2_up, f3_up, f4_up
         feat_map = x1234 / torch.sqrt(torch.sum(x1234 * x1234, dim=1, keepdim=True) + 1e-12)
+        del x1234
 
         kx_int = torch.floor(kpts_xy[:, 0]).to(torch.long)
         ky_int = torch.floor(kpts_xy[:, 1]).to(torch.long)
-        cx = torch.clamp(kx_int - 1, 0, self.W - 4).unsqueeze(1)
-        cy = torch.clamp(ky_int - 1, 0, self.H - 4).unsqueeze(1)
-        idx_3x3 = ((cy + self.patch_dy) * self.W + (cx + self.patch_dx)).reshape(K * 9)
+        cx = torch.clamp(kx_int - 1, 0, W - 4).unsqueeze(1)
+        cy = torch.clamp(ky_int - 1, 0, H - 4).unsqueeze(1)
+        idx_3x3 = ((cy + self.patch_dy) * W + (cx + self.patch_dx)).reshape(K * 9)
 
-        fm_flat = feat_map[0].permute(1, 2, 0).reshape(self.H * self.W, self.dim)
+        fm_flat = feat_map[0].permute(1, 2, 0).reshape(H * W, self.dim)
         patches = fm_flat.index_select(0, idx_3x3).reshape(K, 9 * self.dim)
 
-        off = torch.clamp(self.sddh_off2(F.selu(self.sddh_off1(patches))), -self.max_offset, self.max_offset)
+        off = torch.clamp(self.sddh_off2(F.selu(self.sddh_off1(patches))), -max_off, max_off)
         sample_x = (kpts_xy[:, 0:1] + off[:, 0:16]).reshape(1, K * 16)
         sample_y = (kpts_xy[:, 1:2] + off[:, 16:32]).reshape(1, K * 16)
         sampled = bilinear_sample_zero_border_nchw(feat_map, sample_x, sample_y).reshape(K, 16, self.dim)
+        del feat_map, fm_flat
 
         sf = F.selu(self.sddh_sf(sampled))
         descs = self.sddh_agg(sf.reshape(K, 16 * self.dim))
@@ -807,38 +833,57 @@ class CudaOfflineBaModels:
         border: int = 4,
         return_ranks: bool = False,
         ranker_pool: Optional[int] = None,
+        target_wh: Optional[Tuple[int, int]] = None,
+        reflect_pad_exact: bool = False,
     ) -> Union[
         Tuple[np.ndarray, np.ndarray, np.ndarray],
         Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     ]:
         """
         Extracts up to `max_kp` RaCo keypoints + 2x2 covariances + 128-D ALIKED descriptors
-        at 896x672 FP32, re-ranked with RaCo's `ranker_head` (when present in checkpoint),
-        mapped cleanly to canonical 640x480 coordinates matching EasyScanner's C++ BA.
-        Returns:
-          - if return_ranks=False: (kp_640 [N,2] f32, cov_640 [N,3] f32, desc_128 [N,128] f32)
-          - if return_ranks=True:  (kp_640 [N,2] f32, cov_640 [N,3] f32, desc_128 [N,128] f32, ranks [N] f32)
+        at `target_wh` (default 896x672 FP32; supports exact-4:3 1536x1152 for 1920x1440 Wide KFs
+        and zero-resample reflect-padded 960x720->960x736 for UW KFs on hi-res >2048 scans),
+        re-ranked with RaCo's `ranker_head` (when present in checkpoint), mapped cleanly to
+        canonical 640x480 coordinates matching EasyScanner's C++ BA.
         """
         self.ensure_loaded()
         assert self.raco is not None and self.aliked is not None
 
-        # Upload Y8 -> float32 [1, 1, Hsrc, Wsrc] -> bilinear resize to 896x672 -> repeat 3ch RGB.
+        # Upload Y8 -> float32 [1, 1, Hsrc, Wsrc].
         t_gray = torch.from_numpy(luma_u8).to(self.device, dtype=torch.float32) * (1.0 / 255.0)
         t_gray = t_gray.unsqueeze(0).unsqueeze(0)
-        if t_gray.shape[2] != self.IMG_H or t_gray.shape[3] != self.IMG_W:
-            t_gray = F.interpolate(t_gray, size=(self.IMG_H, self.IMG_W), mode="bilinear", align_corners=False)
-        x_rgb = t_gray.expand(1, 3, self.IMG_H, self.IMG_W).contiguous()
+        H_src, W_src = int(t_gray.shape[2]), int(t_gray.shape[3])
 
-        score_map, chol_map, rank_map = self.raco.forward_with_rank(x_rgb)  # [1,1,H,W], [1,3,H,W], opt [1,1,H,W]
+        if target_wh is not None:
+            W_eff, H_eff = int(target_wh[0]), int(target_wh[1])
+        else:
+            W_eff, H_eff = self.IMG_W, self.IMG_H
+
+        if reflect_pad_exact and H_src == H_eff and W_src == W_eff:
+            # Zero-resample native pixel grid: reflect-pad bottom/right only to next multiple of 32.
+            W_net = ((W_eff + 31) // 32) * 32
+            H_net = ((H_eff + 31) // 32) * 32
+            if W_net != W_eff or H_net != H_eff:
+                t_gray = F.pad(t_gray, (0, W_net - W_eff, 0, H_net - H_eff), mode="reflect")
+        else:
+            W_net = max(32, ((W_eff + 16) // 32) * 32)
+            H_net = max(32, ((H_eff + 16) // 32) * 32)
+            W_eff, H_eff = W_net, H_net
+            if H_src != H_net or W_src != W_net:
+                t_gray = F.interpolate(t_gray, size=(H_net, W_net), mode="bilinear", align_corners=False)
+
+        x_rgb = t_gray.expand(1, 3, H_net, W_net).contiguous()
+
+        score_map, chol_map, rank_map = self.raco.forward_with_rank(x_rgb)  # [1,1,Hn,Wn], [1,3,Hn,Wn], opt [1,1,Hn,Wn]
 
         # Vectorized GPU 3x3 NMS + optional ranker_head 2-stage selection + 3x3 temp=0.5 softmax sub-pixel!
-        H, W = self.IMG_H, self.IMG_W
+        eff_border = max(int(border), int(round(border * W_eff / 896.0)))
         mx = F.max_pool2d(score_map, kernel_size=3, stride=1, padding=1)
         is_peak = (score_map == mx)[0, 0]
-        is_peak[:border, :] = False
-        is_peak[H - border:, :] = False
-        is_peak[:, :border] = False
-        is_peak[:, W - border:] = False
+        is_peak[:eff_border, :] = False
+        is_peak[H_eff - eff_border:, :] = False
+        is_peak[:, :eff_border] = False
+        is_peak[:, W_eff - eff_border:] = False
 
         ys, xs = torch.nonzero(is_peak, as_tuple=True)
         n_peaks = ys.numel()
@@ -906,9 +951,9 @@ class CudaOfflineBaModels:
         # Exact ALIKED-n16 descriptors at (fx, fy) in 896x672!
         descs = self.aliked(x_rgb, kpts_hi)  # [N, 128]
 
-        # Pixel-center map 896x672 -> canonical 640x480 (exact match to OfflineRacoAlikedLg).
-        sx = 640.0 / float(self.IMG_W)
-        sy = 480.0 / float(self.IMG_H)
+        # Pixel-center map (W_eff x H_eff) -> canonical 640x480 (exact match to OfflineRacoAlikedLg).
+        sx = 640.0 / float(W_eff)
+        sy = 480.0 / float(H_eff)
         kp_640 = torch.stack([(fx + 0.5) * sx - 0.5, (fy + 0.5) * sy - 0.5], dim=1)
         cov_640 = torch.stack([sxx * (sx * sx), sxy * (sx * sy), syy * (sy * sy)], dim=1)
 
@@ -934,9 +979,18 @@ class CudaOfflineBaModels:
         luma_u8: np.ndarray,
         max_kp: int = 1536,
         border: int = 4,
+        target_wh: Optional[Tuple[int, int]] = None,
+        reflect_pad_exact: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Extracts keypoints, covariances, ALIKED descriptors, and RaCo stability weights (`sigmoid(rank)`)."""
-        res = self.extract_keyframe(luma_u8, max_kp=max_kp, border=border, return_ranks=True)
+        res = self.extract_keyframe(
+            luma_u8,
+            max_kp=max_kp,
+            border=border,
+            return_ranks=True,
+            target_wh=target_wh,
+            reflect_pad_exact=reflect_pad_exact,
+        )
         return res  # type: ignore[return-value]
 
     @torch.inference_mode()

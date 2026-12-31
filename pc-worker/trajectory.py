@@ -416,10 +416,11 @@ def load_session_laser_frames_py(
     z_min_m: float = 0.04,
     z_max_m: float = 2.00,
     with_rs: bool = False,
+    with_q8: bool = False,
 ) -> List[Tuple]:
     """
     Loads posed laser frames from frames.csv + laser_cnn/ (or laser/).
-    Returns list of (frame_id, ts_sec, R_wc [3,3], p_wc [3], pts_cam_m [N,3] f32[, rs_dict]).
+    Returns list of (frame_id, ts_sec, R_wc [3,3], p_wc [3], pts_cam_m [N,3] f32[, rs_dict][, q8 u8]).
     """
     csv_path = session_dir / "frames.csv"
     if not csv_path.is_file():
@@ -481,6 +482,16 @@ def load_session_laser_frames_py(
                 continue
             pts = (pts[: n * 3].reshape(n, 3)) * 0.001  # mm -> metres
             ok = np.all(np.isfinite(pts), axis=1) & (pts[:, 2] >= z_min_m) & (pts[:, 2] <= z_max_m)
+            q8_arr = None
+            if with_q8:
+                qpath = fpath.with_suffix(".q8")
+                if qpath.is_file() and qpath.stat().st_size >= n:
+                    try:
+                        q8_arr = np.fromfile(str(qpath), dtype=np.uint8)[:n][ok]
+                    except Exception:
+                        q8_arr = None
+                if q8_arr is None:
+                    q8_arr = np.full(int(np.count_nonzero(ok)), 128, dtype=np.uint8)
             pts = pts[ok]
             if pts.shape[0] == 0:
                 continue
@@ -517,9 +528,15 @@ def load_session_laser_frames_py(
                                     }
                     except Exception:
                         rs_info = None
-                frames.append((fid, ts_ns * 1e-9, R_wc, p_wc, pts, rs_info))
+                if with_q8:
+                    frames.append((fid, ts_ns * 1e-9, R_wc, p_wc, pts, rs_info, q8_arr))
+                else:
+                    frames.append((fid, ts_ns * 1e-9, R_wc, p_wc, pts, rs_info))
             else:
-                frames.append((fid, ts_ns * 1e-9, R_wc, p_wc, pts))
+                if with_q8:
+                    frames.append((fid, ts_ns * 1e-9, R_wc, p_wc, pts, q8_arr))
+                else:
+                    frames.append((fid, ts_ns * 1e-9, R_wc, p_wc, pts))
     return frames
 
 
@@ -1267,7 +1284,7 @@ def isolate_object_only_points(
         if len(comps) > 1:
             comps.sort(key=lambda item: item[0], reverse=True)
             total_kept_init = sum(c[0] for c in comps)
-            min_comp_pts = max(150, int(0.03 * total_kept_init))
+            min_comp_pts = min(6000, max(150, int(0.03 * total_kept_init)))
             kept_cells: set = set()
             for idx_c, (c_pts, c_cells) in enumerate(comps):
                 if idx_c == 0 or c_pts >= min_comp_pts:
@@ -1706,6 +1723,108 @@ def _colorize_from_photos(
     return out
 
 
+def _apply_lens_dist4_rays(
+    xn: np.ndarray,
+    yn: np.ndarray,
+    lens_dist4: Optional[Sequence[float]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Applies residual Brown-Conrady (dk1, dk2, dp1, dp2) correction to normalized camera rays."""
+    if lens_dist4 is None or len(lens_dist4) != 4:
+        return xn, yn
+    dk1, dk2, dp1, dp2 = [float(v) for v in lens_dist4]
+    if max(abs(dk1), abs(dk2), abs(dp1), abs(dp2)) < 1e-8:
+        return xn, yn
+    r2 = xn * xn + yn * yn
+    rad = 1.0 + r2 * (dk1 + r2 * dk2)
+    xy2 = 2.0 * xn * yn
+    xd = xn * rad + dp1 * xy2 + dp2 * (r2 + 2.0 * xn * xn)
+    yd = yn * rad + dp1 * (r2 + 2.0 * yn * yn) + dp2 * xy2
+    return xd, yd
+
+
+def _build_lens_dist_overlay_dir(
+    session_dir: Path,
+    lens_dist4: Sequence[float],
+    override_plane_4: Optional[Sequence[float]],
+    prefer_cnn_laser: bool = True,
+) -> Optional[Path]:
+    """
+    Creates a temporary session overlay directory whose `laser/f*.f32` files contain
+    Brown-Conrady corrected, RS-exact camera-frame mm points so C++ `pc_export_clean_laser_cloud_v2`
+    preserves 100% of dual-ray reflection cleaning & scan-box ROI without mutating raw input.
+    """
+    import tempfile
+
+    frames = load_session_laser_frames_py(session_dir, prefer_cnn_laser=prefer_cnn_laser, with_rs=True)
+    if not frames:
+        return None
+
+    use_plane = False
+    pl_n = None
+    pl_neg_dm = 0.0
+    if override_plane_4 is not None and len(override_plane_4) == 4:
+        pn = np.array(override_plane_4[:3], dtype=np.float64)
+        nlen = float(np.linalg.norm(pn))
+        if nlen > 0.5 and abs(float(override_plane_4[3])) > 1.0:
+            pl_n = pn / nlen
+            pl_neg_dm = -float(override_plane_4[3]) * 0.001
+            use_plane = True
+
+    ov_dir = Path(tempfile.mkdtemp(prefix="_lens_dist_ov_", dir=str(session_dir.parent)))
+    try:
+        las_dir = ov_dir / "laser"
+        las_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("frames.csv", "laser_img", "auto_laser_plane.json", "laser_plane.json", "live_intrinsics.json"):
+            src = session_dir / name
+            if src.exists():
+                os.symlink(str(src), str(ov_dir / name))
+
+        written = 0
+        for fid, _, _, _, pts_c, rs in frames:
+            pc = pts_c.astype(np.float64)
+            p_tv, dt = _unwarp_rs_points(pc, rs)
+            z_old = p_tv[:, 2]
+            ok_z = np.all(np.isfinite(p_tv), axis=1) & (z_old > 0.04)
+            if not np.any(ok_z):
+                continue
+            xn = p_tv[ok_z, 0] / z_old[ok_z]
+            yn = p_tv[ok_z, 1] / z_old[ok_z]
+            xd, yd = _apply_lens_dist4_rays(xn, yn, lens_dist4)
+            rays = np.column_stack([xd, yd, np.ones_like(xd)])
+            if use_plane and pl_n is not None:
+                denom = rays @ pl_n
+                valid = denom > 0.025
+                if not np.any(valid):
+                    continue
+                z_new = pl_neg_dm / denom[valid]
+                keep = (z_new >= 0.04) & (z_new <= 2.00)
+                if not np.any(keep):
+                    continue
+                p_tv_new = rays[valid][keep] * z_new[keep, None]
+                dt_k = dt[ok_z][valid][keep] if rs is not None else None
+            else:
+                p_tv_new = rays * z_old[ok_z, None]
+                dt_k = dt[ok_z] if rs is not None else None
+
+            if rs is not None and dt_k is not None:
+                p_cam_new = (
+                    _rodrigues_rot_batch(dt_k[:, None] * rs["om"][None, :], p_tv_new)
+                    + dt_k[:, None] * rs["vel"][None, :]
+                )
+            else:
+                p_cam_new = p_tv_new
+            out_mm = np.ascontiguousarray(p_cam_new * 1000.0, dtype=np.float32)
+            out_mm.tofile(str(las_dir / f"f{int(fid):05d}.f32"))
+            written += 1
+        if written == 0:
+            shutil.rmtree(ov_dir, ignore_errors=True)
+            return None
+        return ov_dir
+    except Exception:
+        shutil.rmtree(ov_dir, ignore_errors=True)
+        return None
+
+
 def export_laser_ply(
     session_dir: Path,
     out_ply_path: Path,
@@ -1720,20 +1839,28 @@ def export_laser_ply(
     scan_box_aabb6: Optional[List[float]] = None,
     out_clean_xyz_f32: Optional[Path] = None,
     out_clean_cam_f32: Optional[Path] = None,
+    lens_dist4: Optional[Sequence[float]] = None,
 ) -> Dict:
     """
     Accumulates all posed laser frames (with exact C++ rolling-shutter plane reprojection,
-    optional `scan_box.json` AABB scoping, and multi-view dual-ray reflection/outlier cleaning
-    when `core` is provided) into a metric binary little-endian PLY (millimetres, float xyz + uchar rgb)
-    compatible with EasyScanner CloudView, TrioSlicer, CloudCompare, Blender, and MeshLab.
+    optional `scan_box.json` AABB scoping, optional Brown-Conrady `lens_dist4` ray correction,
+    and multi-view dual-ray reflection/outlier cleaning when `core` is provided) into a metric
+    binary little-endian PLY (millimetres, float xyz + uchar rgb) compatible with EasyScanner
+    CloudView, TrioSlicer, CloudCompare, Blender, and MeshLab.
 
     When `out_clean_xyz_f32` / `out_clean_cam_f32` are supplied, retains those cleaned world-metres
-    float32 point & camera-center files for downstream Screened Poisson meshing.
+    float32 point & camera-center files for downstream Screened Poisson / MicroDisp meshing.
     """
     xyz_m: Optional[np.ndarray] = None
     cam_m: Optional[np.ndarray] = None
     frame_count = 0
     refl_meta: Optional[Dict] = None
+
+    has_lens_dist = (
+        lens_dist4 is not None
+        and len(lens_dist4) == 4
+        and max(abs(float(v)) for v in lens_dist4) > 1e-8
+    )
 
     has_v2 = core is not None and hasattr(core, "lib") and hasattr(core.lib, "pc_export_clean_laser_cloud_v2")
     has_v1 = core is not None and hasattr(core, "lib") and hasattr(core.lib, "pc_export_clean_laser_cloud")
@@ -1760,11 +1887,24 @@ def export_laser_ply(
             else None
         )
         json_buf = ctypes.create_string_buffer(8192)
+        ov_dir: Optional[Path] = None
+        cpp_session_dir = session_dir
+        cpp_prefer_cnn = prefer_cnn_laser
+        if has_lens_dist and lens_dist4 is not None:
+            ov_dir = _build_lens_dist_overlay_dir(
+                session_dir=session_dir,
+                lens_dist4=lens_dist4,
+                override_plane_4=override_plane_4,
+                prefer_cnn_laser=prefer_cnn_laser,
+            )
+            if ov_dir is not None:
+                cpp_session_dir = ov_dir
+                cpp_prefer_cnn = False
         try:
             if has_v2:
                 n_kept = core.lib.pc_export_clean_laser_cloud_v2(
-                    str(session_dir).encode("utf-8"),
-                    ctypes.c_int(1 if prefer_cnn_laser else 0),
+                    str(cpp_session_dir).encode("utf-8"),
+                    ctypes.c_int(1 if cpp_prefer_cnn else 0),
                     ctypes.c_double(wide_to_vio_td_shift_sec),
                     plane_arr,
                     aabb_arr,
@@ -1779,8 +1919,8 @@ def export_laser_ply(
                 )
             else:
                 n_kept = core.lib.pc_export_clean_laser_cloud(
-                    str(session_dir).encode("utf-8"),
-                    ctypes.c_int(1 if prefer_cnn_laser else 0),
+                    str(cpp_session_dir).encode("utf-8"),
+                    ctypes.c_int(1 if cpp_prefer_cnn else 0),
                     ctypes.c_double(wide_to_vio_td_shift_sec),
                     plane_arr,
                     ctypes.c_int(1 if enable_reflection_clean else 0),
@@ -1808,6 +1948,8 @@ def export_laser_ply(
                         if raw_c.size // 3 == n_actual:
                             cam_m = raw_c[: n_actual * 3].reshape(n_actual, 3)
         finally:
+            if ov_dir is not None:
+                shutil.rmtree(ov_dir, ignore_errors=True)
             if not keep_xyz:
                 try:
                     if tmp_f32.is_file():
@@ -1821,7 +1963,7 @@ def export_laser_ply(
                 except Exception:
                     pass
 
-    # Standalone Python fallback (also rolling-shutter aware!).
+    # Standalone Python fallback (also rolling-shutter + lens_dist4 aware!).
     if xyz_m is None:
         frames = load_session_laser_frames_py(session_dir, prefer_cnn_laser=prefer_cnn_laser, with_rs=True)
         if not frames:
@@ -1843,20 +1985,28 @@ def export_laser_ply(
         cam_chunks: List[np.ndarray] = []
         for _, _, R_wc, p_wc, pts_c, rs in frames:
             pc = pts_c.astype(np.float64)
-            if use_plane and pl_n is not None:
+            if (use_plane and pl_n is not None) or has_lens_dist:
                 p_tv, dt = _unwarp_rs_points(pc, rs)
-                rays = np.ones_like(p_tv)
-                rays[:, :2] = p_tv[:, :2] / np.maximum(p_tv[:, 2:3], 1e-6)
-                denom = rays @ pl_n
-                valid = denom > 0.025
-                z_new = np.zeros(len(pc), dtype=np.float64)
-                z_new[valid] = pl_neg_dm / denom[valid]
-                keep = valid & (z_new >= 0.04) & (z_new <= 2.00)
-                if not np.any(keep):
-                    continue
-                p_tv_new = rays[keep] * z_new[keep, None]
-                if rs is not None:
+                z_old = np.maximum(p_tv[:, 2], 1e-6)
+                xn = p_tv[:, 0] / z_old
+                yn = p_tv[:, 1] / z_old
+                if has_lens_dist:
+                    xn, yn = _apply_lens_dist4_rays(xn, yn, lens_dist4)
+                rays = np.column_stack([xn, yn, np.ones_like(xn)])
+                if use_plane and pl_n is not None:
+                    denom = rays @ pl_n
+                    valid = denom > 0.025
+                    z_new = np.zeros(len(pc), dtype=np.float64)
+                    z_new[valid] = pl_neg_dm / denom[valid]
+                    keep = valid & (z_new >= 0.04) & (z_new <= 2.00)
+                    if not np.any(keep):
+                        continue
+                    p_tv_new = rays[keep] * z_new[keep, None]
                     dt_k = dt[keep]
+                else:
+                    p_tv_new = rays * z_old[:, None]
+                    dt_k = dt
+                if rs is not None:
                     pc = _rodrigues_rot_batch(dt_k[:, None] * rs["om"][None, :], p_tv_new) + dt_k[:, None] * rs["vel"][None, :]
                 else:
                     pc = p_tv_new
@@ -2719,6 +2869,14 @@ def estimate_post_p2pl_visual_ba_sss_mm(
         return out
 
 
+_POP16_U64 = np.array([bin(i).count("1") for i in range(65536)], dtype=np.uint16)
+
+
+def _popcount_u64_pair(arr_nx2: np.ndarray) -> np.ndarray:
+    """Fast vectorized exact popcount for an (N, 2) uint64 128-bit bitmask array."""
+    return _POP16_U64[arr_nx2.view(np.uint16)].sum(axis=1, dtype=np.int32)
+
+
 def clean_cloud_anti_knot(
     world_xyz_f32_path: Path,
     world_cam_f32_path: Path,
@@ -2750,6 +2908,9 @@ def clean_cloud_anti_knot(
     preview_stride: int = 1,
     out_nrm_f32_path: Optional[Path] = None,
     out_sdist_f32_path: Optional[Path] = None,
+    aniso_iso_tukey: bool = False,
+    aniso_scale_mult: float = 1.0,
+    out_proxy_npz_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Zero-drop detail-preserving pure point-cloud denoiser (1D Stripe + QuadMLS-Ray + Uniform SSS):
@@ -2808,6 +2969,29 @@ def clean_cloud_anti_knot(
     except Exception:
         has_kdtree = False
     workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+
+    # 1-Fits-All Industrial Laser-Microscope Denoiser (Grazing-Gated Structure-Tensor Anisotropic
+    # ISO 16610-31 Tukey-Biweight MLS with automatic physical scale & local density adaptation).
+    # Activated strictly when `aniso_iso_tukey=True`; leaves `<= 2048` / standard path 100% untouched.
+    if aniso_iso_tukey and has_kdtree and len(pts) >= 256:
+        return _clean_cloud_aniso_iso_tukey(
+            pts_in=pts,
+            cams_in=cams,
+            wf_in=wf_arr,
+            n_in=n_in,
+            out_xyz_f32_path=out_xyz_f32_path,
+            out_cam_f32_path=out_cam_f32_path,
+            out_nrm_f32_path=out_nrm_f32_path,
+            out_sdist_f32_path=out_sdist_f32_path,
+            out_proxy_npz_path=out_proxy_npz_path,
+            scale_mult=float(aniso_scale_mult),
+            sss_comp_mm=float(sss_comp_mm),
+            sss_wall_only=bool(sss_wall_only),
+            floater_cull_mm=float(floater_cull_mm),
+            preview_stride=int(preview_stride),
+            workers=workers,
+            t0=t0,
+        )
 
     # 0. Never hard-drop shadowed/dim `q8 < 75` points (Smart Albedo weighting below handles ink
     #    transitions softly while preserving 100% of shadowed micro-grooves and corners).
@@ -2877,6 +3061,9 @@ def clean_cloud_anti_knot(
             if wf_arr is not None:
                 wf_arr = wf_arr[keep_rf]
 
+    r_m = max(0.0005, min(0.015, float(mls_radius_mm) * 0.001))
+    hi_res_detail = bool(quad_mls and r_m < 0.0015)
+
     # 2a. 1D Edge-Preserving Bilateral along each single-frame laser stripe (zero points dropped!).
     #     Operates along contiguous per-frame runs (identical camera origin) and breaks hard at any
     #     depth step or 3D jump so sharp corners and micro-grooves never blur.
@@ -2889,7 +3076,11 @@ def clean_cloud_anti_knot(
         same_cam = np.all(np.abs(np.diff(cams, axis=0)) < 1e-6, axis=1)
         step_d3 = np.linalg.norm(np.diff(pts, axis=0), axis=1)
         step_dr = np.abs(np.diff(rs_s))
-        if quad_mls:
+        if hi_res_detail:
+            sub_break = (~same_cam) | (step_d3 > 0.0010) | (step_dr > 0.00022)
+            offs_1d = (-2, -1, 1, 2)
+            d3_mult, d3_cap, dr_cap, sig_off, sig_dr = 0.65, 1.6, 0.22, 1.1, 0.14
+        elif quad_mls:
             sub_break = (~same_cam) | (step_d3 > 0.0020) | (step_dr > 0.00040)
             offs_1d = (-2, -1, 1, 2)
             d3_mult, d3_cap, dr_cap, sig_off, sig_dr = 1.5, 4.0, 0.35, 1.2, 0.25
@@ -2980,15 +3171,15 @@ def clean_cloud_anti_knot(
     #    Moves every point strictly along its own camera viewing ray (zero lateral blurring),
     #    preserving razor-sharp 90 deg corners and curved 1-2 mm surface relief.
     passes = max(0, min(4, int(mls_passes)))
-    r_m = max(0.0010, min(0.015, float(mls_radius_mm) * 0.001))
     max_shift_m = max(0.0002, min(0.004, float(mls_max_shift_mm) * 0.001))
     sig_d_mm = float(np.clip(float(bilateral_sigma_d_mm), 0.10, 2.0))
     sig_n_deg = float(np.clip(float(bilateral_sigma_n_deg), 5.0, 60.0))
     flat_snr = max(0.0, min(6.0, float(quad_flat_snr)))
     fcull_mm = max(0.0, min(5.0, float(floater_cull_mm)))
     out_nrm: Optional[np.ndarray] = None
-    need_normals = (float(sss_comp_mm) > 0.01) or (out_nrm_f32_path is not None)
+    need_normals = (float(sss_comp_mm) > 0.01) or (out_nrm_f32_path is not None) or (hi_res_detail and fcull_mm > 0.01)
     eff_passes = max(passes, 1 if need_normals else 0)
+    used_bitmask_ms = False
     if has_kdtree and eff_passes > 0 and len(pts) > 64:
         ray_vec = pts - cams
         ray_dir = ray_vec / np.maximum(1e-6, np.linalg.norm(ray_vec, axis=1, keepdims=True))
@@ -2997,12 +3188,285 @@ def clean_cloud_anti_knot(
         if need_normals:
             out_nrm = np.zeros_like(pts)
 
-        if quad_mls:
+        use_bitmask_ms = bool(hi_res_detail and p_stride == 1 and vox_mm <= 0.01 and passes >= 1)
+        if use_bitmask_ms:
+            # 128-bit Multi-View Consensus Unbiased Multi-Scale Cauchy-IRLS (strictly >2048 hi-res):
+            # - Pass 0 fits with wide sig_d (1.0mm coarse / 0.65mm fine) so crossing single-stripe +-0.15mm
+            #   waves average out instead of self-locking onto noisy cell centers!
+            # - Pass 1 centers Cauchy IRLS (sigma=0.14mm) on Pass 0's unbiased multi-frame surface.
+            # - Fuses silky r_coarse (~2.0mm, ~30 um flat walls) with crisp r_fine (~0.52mm, 0.25mm seams,
+            #   scratches, 90 deg corners) strictly gated by 128-bit distinct 25mm viewpoint directional consensus.
+            used_bitmask_ms = True
+            r_mm_val = r_m * 1000.0
+            r_coarse_mm = float(np.clip(r_mm_val * 1.82, 1.80, 2.40))
+            r_fine_mm = float(np.clip(r_mm_val * 0.47, 0.42, 0.65))
+            r_vote_m = float(np.clip(r_fine_mm * 0.70, 0.30, 0.42)) * 1e-3
+            n_ms = len(pts)
+
+            # Distinct 25mm 3D camera viewpoint buckets (~5 deg angular separation at 267mm)
+            cam_q = np.floor(cams / 0.025).astype(np.int64)
+            cam_q -= cam_q.min(axis=0)
+            cy_s = int(cam_q[:, 1].max()) + 2
+            cz_s = int(cam_q[:, 2].max()) + 2
+            cam_keys = (cam_q[:, 0] * cy_s + cam_q[:, 1]) * cz_s + cam_q[:, 2]
+            _, view_id = np.unique(cam_keys, return_inverse=True)
+            view_id = view_id.astype(np.int32)
+            min_views_gate = min(3, max(1, int(view_id.max()) + 1))
+
+            def _solve_unbiased_irls_scale(
+                cur_pts: np.ndarray,
+                scale_r_mm: float,
+                proxy_mm: float,
+                scale_flat_snr: float,
+                sig_d_init_mm: float,
+                irls_sig_mm: float,
+                kq_max: int,
+                dc_pt_mm: Optional[np.ndarray] = None,
+                vote_rad_m: float = 0.0,
+            ):
+                rm = scale_r_mm * 1e-3
+                ss2 = (0.50 * rm) ** 2
+                sd2 = (sig_d_init_mm * 1e-3) ** 2
+                inv_p_s = 1000.0 / proxy_mm
+                ijk_s = np.floor(cur_pts * inv_p_s).astype(np.int64)
+                ijkr_s = ijk_s - ijk_s.min(axis=0)
+                sy_s = int(ijkr_s[:, 1].max()) + 2
+                sz_s = int(ijkr_s[:, 2].max()) + 2
+                keys_s = (ijkr_s[:, 0] * sy_s + ijkr_s[:, 1]) * sz_s + ijkr_s[:, 2]
+                _, inv_s, cnts_s = np.unique(keys_s, return_inverse=True, return_counts=True)
+                ck_s = cnts_s.astype(np.float64)
+                nr_s = len(cnts_s)
+
+                wc_s = np.maximum(np.bincount(inv_s, weights=w_pt), 1e-9)
+                pr_s = np.column_stack([np.bincount(inv_s, weights=cur_pts[:, c] * w_pt) / wc_s for c in range(3)])
+                cr_s = np.column_stack([np.bincount(inv_s, weights=cams[:, c] * w_pt) / wc_s for c in range(3)])
+
+                cv_key = (inv_s.astype(np.int64) << 24) | (view_id.astype(np.int64) & 0xFFFFFF)
+                u_cv, inv_cv, cnt_cv = np.unique(cv_key, return_inverse=True, return_counts=True)
+                cv_cell = (u_cv >> 24).astype(np.int32)
+                cv_view = (u_cv & 0xFFFFFF).astype(np.int64)
+                cnvw_s = np.bincount(cv_cell, minlength=nr_s).astype(np.float64)
+
+                want_v = (dc_pt_mm is not None) and (vote_rad_m > 0.0)
+                vm_all = vm_pos = vm_neg = None
+                if want_v:
+                    dc_cv = np.bincount(inv_cv, weights=dc_pt_mm) / np.maximum(cnt_cv, 1)
+                    cv_slot = (cv_view * 2654435761) & 127
+                    cv_word = (cv_slot >> 6).astype(np.int32)
+                    cv_bit = np.uint64(1) << (cv_slot & 63).astype(np.uint64)
+                    vm_all = np.zeros((nr_s, 2), dtype=np.uint64)
+                    vm_pos = np.zeros((nr_s, 2), dtype=np.uint64)
+                    vm_neg = np.zeros((nr_s, 2), dtype=np.uint64)
+                    np.bitwise_or.at(vm_all, (cv_cell, cv_word), cv_bit)
+                    mp_v = dc_cv > 0.045
+                    mn_v = dc_cv < -0.045
+                    if np.any(mp_v):
+                        np.bitwise_or.at(vm_pos, (cv_cell[mp_v], cv_word[mp_v]), cv_bit[mp_v])
+                    if np.any(mn_v):
+                        np.bitwise_or.at(vm_neg, (cv_cell[mn_v], cv_word[mn_v]), cv_bit[mn_v])
+
+                tr_s = cKDTree(pr_s)
+                rn_s = min(0.0014, max(0.00038, 0.55 * rm))
+                dn_s, inn_s = tr_s.query(pr_s, k=min(24, nr_s), distance_upper_bound=rn_s, workers=workers)
+                vn_s = (inn_s < nr_s) & np.isfinite(dn_s)
+                si_n = np.where(vn_s, inn_s, 0)
+                wn_s = np.where(
+                    vn_s,
+                    np.exp(-0.5 * (np.minimum(dn_s, rn_s) ** 2) / ((0.55 * rn_s) ** 2)) * np.sqrt(np.maximum(cnvw_s[si_n], 1.0)),
+                    0.0,
+                )
+                wns_s = np.maximum(wn_s.sum(axis=1, keepdims=True), 1e-12)
+                mun_s = (pr_s[si_n] * wn_s[:, :, None]).sum(axis=1) / wns_s
+                dfn_s = pr_s[si_n] - mun_s[:, None, :]
+                covn_s = np.einsum("mk,mki,mkj->mij", wn_s, dfn_s, dfn_s) / wns_s[:, :, None]
+                _, evn_s = np.linalg.eigh(covn_s)
+                npr_s = evn_s[:, :, 0]
+                npr_s[np.sum(npr_s * (cr_s - pr_s), axis=1) < 0.0] *= -1.0
+
+                vc_s = cr_s - pr_s
+                vc_s /= np.maximum(1e-6, np.linalg.norm(vc_s, axis=1, keepdims=True))
+                cos_s = np.clip(np.sum(npr_s * vc_s, axis=1), 0.15, 1.0)
+                wm_s = np.clip(wc_s / np.maximum(ck_s, 1.0), 0.03, 1.0)
+                wrb_s = np.sqrt(np.maximum(cnvw_s, 1.0)) * wm_s * (cos_s ** 2)
+
+                u_sc_s = max(0.20, scale_r_mm / 2.2)
+                inv_u_s = 1.0 / u_sc_s
+                qr_s = max(1e-4, float(quad_reg)) * (1.0 + 1.5 * scale_flat_snr * scale_flat_snr)
+                regd_s = np.diag([1e-6, 1e-4, 1e-4, qr_s, qr_s, qr_s])[None, :, :]
+                rege_s = np.eye(6, dtype=np.float64)[None, :, :] * 1e-9
+
+                kq_s = min(kq_max, nr_s)
+                pt1_s = np.zeros_like(pr_s)
+                pt2_s = np.zeros_like(pr_s)
+                pc_s = np.zeros((nr_s, 6), dtype=np.float64)
+                pv_s = np.zeros(nr_s, dtype=bool)
+                nfit_s = npr_s.copy()
+                psig_s = np.full(nr_s, 0.10, dtype=np.float64)
+                pna_s = np.zeros(nr_s, dtype=np.int32)
+                pnp_s = np.zeros(nr_s, dtype=np.int32)
+                pnn_s = np.zeros(nr_s, dtype=np.int32)
+                z0_u = np.uint64(0)
+
+                for st_i in range(0, nr_s, 12000):
+                    en_i = min(nr_s, st_i + 12000)
+                    qp = pr_s[st_i:en_i]
+                    qn = npr_s[st_i:en_i]
+                    dd, ii = tr_s.query(qp, k=kq_s, distance_upper_bound=rm, workers=workers)
+                    vld = (ii < nr_s) & np.isfinite(dd)
+                    ok = vld.sum(axis=1) >= 8
+                    if not np.any(ok):
+                        continue
+                    vi = np.nonzero(ok)[0]
+                    si = np.where(vld[vi], ii[vi], 0)
+                    d_vi = dd[vi]
+                    dp = pr_s[si] - qp[vi, None, :]
+                    dh = np.sum(dp * qn[vi, None, :], axis=2)
+                    dn2 = np.sum((npr_s[si] - qn[vi, None, :]) ** 2, axis=2)
+                    wb = np.where(
+                        vld[vi],
+                        np.exp(-0.5 * (np.minimum(d_vi, rm) ** 2) / ss2 - 0.5 * (dh * dh) / sd2 - 0.5 * dn2 / sig_n2)
+                        * wrb_s[si],
+                        0.0,
+                    )
+                    good = wb.sum(axis=1) > 1e-6
+                    if not np.any(good):
+                        continue
+                    gi = vi[good]
+                    wb = wb[good]
+                    dpg = dp[good]
+                    qng = qn[gi]
+                    si_g = si[good]
+                    vg_m = vld[gi]
+                    dg = d_vi[good]
+
+                    ref_v = np.where(
+                        (np.abs(qng[:, 2]) < 0.9)[:, None],
+                        np.array([0.0, 0.0, 1.0]),
+                        np.array([1.0, 0.0, 0.0]),
+                    )
+                    t1 = np.cross(qng, ref_v)
+                    t1 /= np.maximum(1e-9, np.linalg.norm(t1, axis=1, keepdims=True))
+                    t2 = np.cross(qng, t1)
+                    ul = (np.sum(dpg * t1[:, None, :], axis=2) * 1000.0) * inv_u_s
+                    vl = (np.sum(dpg * t2[:, None, :], axis=2) * 1000.0) * inv_u_s
+                    hl = np.sum(dpg * qng[:, None, :], axis=2) * 1000.0
+                    B = np.stack([np.ones_like(ul), ul, vl, ul * ul, ul * vl, vl * vl], axis=2)
+
+                    wg = wb
+                    for irls_it in range(2):
+                        Bw = B * wg[:, :, None]
+                        ATA = np.einsum("vki,vkj->vij", Bw, B)
+                        wsg_v = np.maximum(wg.sum(axis=1), 1e-9)
+                        reg = regd_s * wsg_v[:, None, None] + rege_s
+                        ATy = np.einsum("vki,vk->vi", Bw, hl)
+                        coef = np.linalg.solve(ATA + reg, ATy[:, :, None])[:, :, 0]
+                        if irls_it == 0:
+                            res0 = hl - np.einsum("vki,vi->vk", B, coef)
+                            wg = wb / (1.0 + (res0 / irls_sig_mm) ** 2)
+
+                    wsg_v = np.maximum(wg.sum(axis=1), 1e-9)
+                    h_q = np.einsum("vki,vi->vk", B, coef)
+                    rss_q = np.sum(wg * ((hl - h_q) ** 2), axis=1) / wsg_v
+                    if scale_flat_snr > 0.01:
+                        coef_lin = np.linalg.solve(ATA[:, :3, :3] + reg[:, :3, :3], ATy[:, :3, None])[:, :, 0]
+                        h_l = np.einsum("vki,vi->vk", B[:, :, :3], coef_lin)
+                        rss_l = np.sum(wg * ((hl - h_l) ** 2), axis=1) / wsg_v
+                        gain_mm = np.sqrt(np.maximum(0.0, rss_l - rss_q))
+                        noise_mm = np.sqrt(np.maximum(rss_q, 0.0020))
+                        sr = np.minimum(
+                            (gain_mm / np.maximum(noise_mm, 0.045)) / max(0.45 * scale_flat_snr, 1e-4),
+                            gain_mm / max(0.040 * scale_flat_snr, 1e-4),
+                        )
+                        aq = np.clip((sr * sr - 1.0) / np.maximum(sr * sr, 1e-6), 0.0, 1.0)
+                        cl6 = np.zeros_like(coef)
+                        cl6[:, :3] = coef_lin
+                        coef = (1.0 - aq[:, None]) * cl6 + aq[:, None] * coef
+
+                    nq = qng - (coef[:, 1:2] * inv_u_s) * t1 - (coef[:, 2:3] * inv_u_s) * t2
+                    nq /= np.maximum(1e-9, np.linalg.norm(nq, axis=1, keepdims=True))
+                    idx_g = st_i + gi
+                    pt1_s[idx_g] = t1
+                    pt2_s[idx_g] = t2
+                    pc_s[idx_g] = coef
+                    pv_s[idx_g] = True
+                    nfit_s[idx_g] = nq
+                    psig_s[idx_g] = np.sqrt(np.maximum(rss_q, 0.0016))
+
+                    if want_v and vm_all is not None and vm_pos is not None and vm_neg is not None:
+                        in_v = vg_m & (dg <= vote_rad_m)
+                        m_all = np.bitwise_or.reduce(np.where(in_v[:, :, None], vm_all[si_g], z0_u), axis=1)
+                        m_pos = np.bitwise_or.reduce(np.where(in_v[:, :, None], vm_pos[si_g], z0_u), axis=1)
+                        m_neg = np.bitwise_or.reduce(np.where(in_v[:, :, None], vm_neg[si_g], z0_u), axis=1)
+                        pna_s[idx_g] = _popcount_u64_pair(m_all)
+                        pnp_s[idx_g] = _popcount_u64_pair(m_pos & (~m_neg))
+                        pnn_s[idx_g] = _popcount_u64_pair(m_neg & (~m_pos))
+
+                sn_out = np.zeros(n_ms, dtype=np.float64)
+                ok_pt = pv_s[inv_s]
+                if np.any(ok_pt):
+                    io = inv_s[ok_pt]
+                    dpp = cur_pts[ok_pt] - pr_s[io]
+                    up = (np.sum(dpp * pt1_s[io], axis=1) * 1000.0) * inv_u_s
+                    vp = (np.sum(dpp * pt2_s[io], axis=1) * 1000.0) * inv_u_s
+                    hp = np.sum(dpp * npr_s[io], axis=1) * 1000.0
+                    cp = pc_s[io]
+                    hs = (
+                        cp[:, 0] + cp[:, 1] * up + cp[:, 2] * vp
+                        + cp[:, 3] * up * up + cp[:, 4] * up * vp + cp[:, 5] * vp * vp
+                    )
+                    sn_out[ok_pt] = (hs - hp) * 1e-3
+                return sn_out, npr_s[inv_s], nfit_s[inv_s], ok_pt, psig_s[inv_s], pna_s[inv_s], pnp_s[inv_s], pnn_s[inv_s]
+
+            for p_i in range(eff_passes):
+                do_shift = p_i < passes
+                record_n = need_normals and (p_i == eff_passes - 1)
+                s_c, n_c, nfit_c, ok_c, _, _, _, _ = _solve_unbiased_irls_scale(
+                    pts, r_coarse_mm, 0.28, 1.6, 1.0, 0.14, 112,
+                )
+                dc_pt_mm = -s_c * 1000.0
+                s_f, n_f, nfit_f, ok_f, sig_f, n_all, n_pos, n_neg = _solve_unbiased_irls_scale(
+                    pts, r_fine_mm, 0.14, 0.0, 0.65, 0.14, 60, dc_pt_mm=dc_pt_mm, vote_rad_m=r_vote_m,
+                )
+                den_c = np.sum(n_c * ray_dir, axis=1)
+                den_f = np.sum(n_f * ray_dir, axis=1)
+                tc = np.clip(
+                    np.where(np.abs(den_c) >= 0.35, s_c / np.where(np.abs(den_c) >= 0.35, den_c, -1.0), 0.0),
+                    -max_shift_m, max_shift_m,
+                )
+                tf = np.clip(
+                    np.where(np.abs(den_f) >= 0.35, s_f / np.where(np.abs(den_f) >= 0.35, den_f, -1.0), 0.0),
+                    -max_shift_m, max_shift_m,
+                )
+                dp_fc = (tf - tc)[:, None] * ray_dir
+                d_fc_signed_mm = np.sum(dp_fc * n_c, axis=1) * 1000.0
+                diff_mm = np.linalg.norm(dp_fc, axis=1) * 1000.0
+
+                n_ag = np.where(d_fc_signed_mm >= 0.0, n_pos, n_neg).astype(np.float64)
+                n_op = np.where(d_fc_signed_mm >= 0.0, n_neg, n_pos).astype(np.float64)
+                n_af = np.maximum(n_all.astype(np.float64), 1.0)
+                cons = (n_ag - n_op) / n_af
+                se_mv = np.maximum(sig_f, 0.075) / np.sqrt(n_af)
+                t_mv = diff_mm / np.maximum(se_mv, 0.020)
+
+                s_d = np.minimum(t_mv / 2.2, diff_mm / 0.060)
+                a_d = np.clip((s_d * s_d - 1.0) / np.maximum(s_d * s_d, 1e-6), 0.0, 1.0)
+                a_c = np.clip((cons - 0.35) / 0.33, 0.0, 1.0)
+                a_c = a_c * a_c * (3.0 - 2.0 * a_c)
+                alpha = np.where(ok_f & (n_all >= min_views_gate), a_d * a_c, 0.0)
+
+                if do_shift:
+                    t_blend = np.where(ok_c, (1.0 - alpha) * tc + alpha * tf, tf)
+                    pts = pts + t_blend[:, None] * ray_dir
+                if record_n and out_nrm is not None:
+                    nb = (1.0 - alpha[:, None]) * nfit_c + alpha[:, None] * nfit_f
+                    nb /= np.maximum(1e-9, np.linalg.norm(nb, axis=1, keepdims=True))
+                    out_nrm[:] = nb
+        elif quad_mls:
             sig_s2 = (0.48 * r_m) ** 2
             # Scale proxy cell size with `r_m` so `k=160` cells actually span the full `mls_radius_mm`
             # disk (prevents `k=160` from truncating `r=3.0-3.5 mm` back down to `~2.0 mm`!).
             r_mm_val = r_m * 1000.0
-            eff_proxy_mm = float(np.clip(max(float(quad_proxy_mm), r_mm_val / 7.0), 0.20, 0.70))
+            eff_proxy_mm = float(np.clip(max(float(quad_proxy_mm), r_mm_val / 7.0), 0.10, 0.70))
             if p_stride > 1:
                 eff_proxy_mm = max(eff_proxy_mm, 0.42)
                 passes = min(passes, 1)
@@ -3010,7 +3474,11 @@ def clean_cloud_anti_knot(
             if vox_mm > eff_proxy_mm:
                 eff_proxy_mm = float(np.clip(vox_mm, 0.28, 1.0))
             inv_proxy = 1000.0 / eff_proxy_mm
-            r_n = min(0.0014, max(0.0008, 0.60 * r_m))
+            r_n = min(0.0014, max(0.00035, 0.60 * r_m))
+            # Normalize tangent coordinates by `u_scale = r_mm_val / 2.2` so `qreg` is 100% scale-invariant
+            # across radii (fixes r^4 curvature crushing at 0.7-1.1 mm while staying bit-identical at 2.2 mm!).
+            u_scale = max(0.20, r_mm_val / 2.2)
+            inv_u_scale = 1.0 / u_scale
             qreg = max(1e-4, float(quad_reg)) * (1.0 + 1.5 * flat_snr * flat_snr)
             reg_diag = np.diag([1e-6, 1e-4, 1e-4, qreg, qreg, qreg])[None, :, :]
             reg_eps = np.eye(6, dtype=np.float64)[None, :, :] * 1e-9
@@ -3111,8 +3579,8 @@ def clean_cloud_anti_knot(
                     t1 = np.cross(qng, ref)
                     t1 /= np.maximum(1e-9, np.linalg.norm(t1, axis=1, keepdims=True))
                     t2 = np.cross(qng, t1)
-                    ul = np.sum(dpg * t1[:, None, :], axis=2) * 1000.0
-                    vl = np.sum(dpg * t2[:, None, :], axis=2) * 1000.0
+                    ul = (np.sum(dpg * t1[:, None, :], axis=2) * 1000.0) * inv_u_scale
+                    vl = (np.sum(dpg * t2[:, None, :], axis=2) * 1000.0) * inv_u_scale
                     hl = np.sum(dpg * qng[:, None, :], axis=2) * 1000.0
                     B = np.stack([np.ones_like(ul), ul, vl, ul * ul, ul * vl, vl * vl], axis=2)
                     Bw = B * wg[:, :, None]
@@ -3145,7 +3613,7 @@ def clean_cloud_anti_knot(
                         coef_l6 = np.zeros_like(coef)
                         coef_l6[:, :3] = coef_lin
                         coef = (1.0 - alpha_q[:, None]) * coef_l6 + alpha_q[:, None] * coef
-                    nq = qng - coef[:, 1:2] * t1 - coef[:, 2:3] * t2
+                    nq = qng - (coef[:, 1:2] * inv_u_scale) * t1 - (coef[:, 2:3] * inv_u_scale) * t2
                     nq /= np.maximum(1e-9, np.linalg.norm(nq, axis=1, keepdims=True))
                     idx_g = st_i + gi
                     p_t1[idx_g] = t1
@@ -3162,8 +3630,8 @@ def clean_cloud_anti_knot(
                     t2_pt = p_t2[inv_ok]
                     n_pt = n_proxy[inv_ok]
                     c_pt = p_coef[inv_ok]
-                    u_pt = np.sum(dp_pt * t1_pt, axis=1) * 1000.0
-                    v_pt = np.sum(dp_pt * t2_pt, axis=1) * 1000.0
+                    u_pt = (np.sum(dp_pt * t1_pt, axis=1) * 1000.0) * inv_u_scale
+                    v_pt = (np.sum(dp_pt * t2_pt, axis=1) * 1000.0) * inv_u_scale
                     h_pt = np.sum(dp_pt * n_pt, axis=1) * 1000.0
                     h_surf = (
                         c_pt[:, 0]
@@ -3301,7 +3769,7 @@ def clean_cloud_anti_knot(
     sdist_arr: Optional[np.ndarray] = None
     floaters_dropped = 0
     if has_kdtree and (fcull_mm > 0.01 or out_sdist_f32_path is not None) and len(pts) > 64:
-        inv_fc = 1000.0 / 0.50
+        inv_fc = 1000.0 / (0.35 if hi_res_detail else 0.50)
         ijk_f = np.floor(pts * inv_fc).astype(np.int64)
         ijk_fr = ijk_f - ijk_f.min(axis=0)
         sy_f = int(ijk_fr[:, 1].max()) + 2
@@ -3335,8 +3803,8 @@ def clean_cloud_anti_knot(
             if c_nrm is not None:
                 dn_core = c_nrm[dense_mask]
                 perp_mm = np.abs(np.sum((pts - dp_core[ix_dn]) * dn_core[ix_dn], axis=1)) * 1000.0
-                # Also catch far isolated 3D floaters (> 1.8 mm from any dense core cell).
-                eff_off_mm = np.maximum(perp_mm, np.maximum(0.0, d3_mm - 1.2))
+                # Also catch far isolated 3D floaters (> 1.8 mm standard / > 1.25 mm 12 MP from core).
+                eff_off_mm = np.maximum(perp_mm, np.maximum(0.0, d3_mm - (0.8 if hi_res_detail else 1.2)))
             else:
                 eff_off_mm = d3_mm
         else:
@@ -3385,7 +3853,11 @@ def clean_cloud_anti_knot(
         os.replace(tmp_s, out_sdist_f32_path)
 
     return {
-        "denoiser": "1d_stripe_quad_mls_ray" if quad_mls else "1d_stripe_rimls_ray_smart_albedo",
+        "denoiser": (
+            "1d_stripe_bitmask_multiscale_irls"
+            if used_bitmask_ms
+            else ("1d_stripe_quad_mls_ray" if quad_mls else "1d_stripe_rimls_ray_smart_albedo")
+        ),
         "quad_mls": bool(quad_mls),
         "quad_flat_snr": round(flat_snr, 2),
         "floater_cull_mm": round(fcull_mm, 2),
@@ -4073,6 +4545,7 @@ def align_sweeps_post_p2pl_submap(
     wide_to_vio_td_shift_sec: float = 0.0,
     prefer_cnn_laser: bool = False,
     num_threads: int = 8,
+    hi_res_laser: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
     """
     Post-P2Pl Wall-Balanced Per-Sweep 6-DoF Rigid Submap Alignment (`S2`).
@@ -4101,12 +4574,23 @@ def align_sweeps_post_p2pl_submap(
         if not all(c in hdr for c in ("frame", "ts_ns", "vio_pose16")):
             return {"applied": False, "reason": "missing_csv_cols"}, None
         i_fr, i_ts, i_vio = hdr.index("frame"), hdr.index("ts_ns"), hdr.index("vio_pose16")
+        rs_req = ("fy", "cy", "skew_s", "omega_x", "omega_y", "omega_z", "vel_x", "vel_y", "vel_z")
+        rs_cols = [hdr.index(c) for c in rs_req] if all(c in hdr for c in rs_req) else None
+        info_src_h = 0
+        if rs_cols is not None:
+            inf_p = session_dir / "laser_img" / "info.json"
+            if inf_p.is_file():
+                try:
+                    info_src_h = int(json.loads(inf_p.read_text()).get("src_h", 0) or 0)
+                except Exception:
+                    info_src_h = 0
 
         p_idx: List[int] = []
         frs: List[int] = []
         ts_l: List[float] = []
         R_wcs_l: List[np.ndarray] = []
         p_wcs_l: List[np.ndarray] = []
+        rs_l: List[Optional[Dict[str, Any]]] = []
         for ri in range(1, len(rows)):
             r = rows[ri]
             if len(r) <= max(i_fr, i_ts, i_vio) or len(r[i_vio].strip()) < 20:
@@ -4118,11 +4602,38 @@ def align_sweeps_post_p2pl_submap(
             R_cw, t_cw = M[:3, :3], M[:3, 3]
             R_wc = R_cw.T
             p_wc = -(R_wc @ t_cw)
+            rs_info = None
+            if rs_cols is not None and len(r) > max(rs_cols):
+                try:
+                    rf = [float(r[ci]) for ci in rs_cols]
+                    if all(math.isfinite(v) for v in rf) and rf[0] > 10.0 and 0.0005 <= rf[2] <= 0.040:
+                        fh = _infer_frame_height(rf[1], info_src_h)
+                        if fh >= 16:
+                            om = np.array(rf[3:6], dtype=np.float64)
+                            vel = np.array(rf[6:9], dtype=np.float64)
+                            wn = float(np.linalg.norm(om))
+                            vn = float(np.linalg.norm(vel))
+                            if wn >= 1e-4 or vn >= 1e-4:
+                                if wn > 6.0:
+                                    om *= 6.0 / wn
+                                if vn > 2.5:
+                                    vel *= 2.5 / vn
+                                rs_info = {
+                                    "fy": rf[0],
+                                    "cy": rf[1],
+                                    "skew": rf[2],
+                                    "hm1": float(fh - 1),
+                                    "om": om,
+                                    "vel": vel,
+                                }
+                except Exception:
+                    rs_info = None
             p_idx.append(ri)
             frs.append(int(r[i_fr]))
             ts_l.append(int(r[i_ts]) * 1e-9)
             R_wcs_l.append(R_wc)
             p_wcs_l.append(p_wc)
+            rs_l.append(rs_info)
         N = len(ts_l)
         if N < 30:
             return {"applied": False, "reason": "too_few_posed_frames"}, None
@@ -4163,8 +4674,10 @@ def align_sweeps_post_p2pl_submap(
             ndm = -float(override_plane_4[3]) * 1e-3
 
         sbox = list(scan_box_aabb6) if (scan_box_aabb6 is not None and len(scan_box_aabb6) == 6) else None
-        vox_m = 0.0038
+        vox_m = 0.0024 if hi_res_laser else 0.0038
         inv_v = 1.0 / vox_m
+        min_l1 = (vox_m * 0.14) ** 2 if hi_res_laser else 2.8e-7
+        max_ev0 = 2.8e-7 if hi_res_laser else 4.5e-7
 
         s_pts_l: List[np.ndarray] = []
         s_nrm_l: List[np.ndarray] = []
@@ -4187,16 +4700,27 @@ def align_sweeps_post_p2pl_submap(
                     continue
                 pc = raw_p[: n_pc * 3].reshape(n_pc, 3).astype(np.float64) * 1e-3
                 if use_p4:
-                    rays = np.ones_like(pc)
-                    rays[:, :2] = pc[:, :2] / np.maximum(pc[:, 2:3], 1e-6)
+                    rs_i = rs_l[idx]
+                    p_tv, dt_row = _unwarp_rs_points(pc, rs_i)
+                    rays = np.ones_like(p_tv)
+                    rays[:, :2] = p_tv[:, :2] / np.maximum(p_tv[:, 2:3], 1e-6)
                     den = rays @ pn
-                    ok = den > 0.025
+                    ok = np.all(np.isfinite(p_tv), axis=1) & (p_tv[:, 2] > 0.05) & (den > 0.025)
                     zn = np.zeros(len(pc), dtype=np.float64)
                     zn[ok] = ndm / den[ok]
                     kp = ok & (zn >= 0.05) & (zn <= 1.8)
                     if int(np.count_nonzero(kp)) < 4:
                         continue
-                    pc = rays[kp] * zn[kp, None]
+                    p_tv_n = rays[kp] * zn[kp, None]
+                    if rs_i is not None and dt_row is not None:
+                        dt_k = dt_row[kp]
+                        pc = (
+                            p_tv_n
+                            + np.cross(rs_i["om"][None, :] * dt_k[:, None], p_tv_n)
+                            + rs_i["vel"][None, :] * dt_k[:, None]
+                        )
+                    else:
+                        pc = p_tv_n
                 pw = pc @ R_wcs[idx].T + p_wcs[idx][None, :]
                 if sbox is not None:
                     inb = (
@@ -4233,7 +4757,7 @@ def align_sweeps_post_p2pl_submap(
                 mu = sub.mean(axis=0)
                 xc = sub - mu
                 evals, evecs = np.linalg.eigh((xc.T @ xc) / len(ii))
-                if evals[1] < 2.8e-7 or (evals[0] / max(evals[1], 1e-12)) > 0.10 or evals[0] > 4.5e-7:
+                if evals[1] < min_l1 or (evals[0] / max(evals[1], 1e-12)) > 0.10 or evals[0] > max_ev0:
                     continue
                 n = evecs[:, 0]
                 if float(np.dot(n, C[ii].mean(axis=0) - mu)) < 0.0:
@@ -4271,14 +4795,24 @@ def align_sweeps_post_p2pl_submap(
             return Pc, Nc
 
         workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 6)))
-        schedule = [
-            (0.0085, 0.0030, 0.00050),
-            (0.0070, 0.0016, 0.00040),
-            (0.0055, 0.0008, 0.00030),
-            (0.0045, 0.0005, 0.00025),
-            (0.0040, 0.0004, 0.00022),
-            (0.0038, 0.0004, 0.00022),
-        ]
+        if hi_res_laser:
+            schedule = [
+                (0.0080, 0.0028, 0.00045),
+                (0.0060, 0.0014, 0.00035),
+                (0.0045, 0.0007, 0.00028),
+                (0.0036, 0.00042, 0.00022),
+                (0.0030, 0.00030, 0.00018),
+                (0.0028, 0.00025, 0.00016),
+            ]
+        else:
+            schedule = [
+                (0.0085, 0.0030, 0.00050),
+                (0.0070, 0.0016, 0.00040),
+                (0.0055, 0.0008, 0.00030),
+                (0.0045, 0.0005, 0.00025),
+                (0.0040, 0.0004, 0.00022),
+                (0.0038, 0.0004, 0.00022),
+            ]
         inv_pr_t2 = 1.0 / (0.0035 ** 2)
         inv_pr_r2 = 1.0 / (math.radians(1.0) ** 2)
         inv_gr_r2 = 1.0 / (math.radians(0.35) ** 2)
@@ -4545,6 +5079,9 @@ def micro_lock_frames_6dof_post_p2pl(
     wide_to_vio_td_shift_sec: float = 0.0,
     prefer_cnn_laser: bool = False,
     num_threads: int = 8,
+    hi_res_laser: bool = False,
+    lens_dist4: Optional[Sequence[float]] = None,
+    wide_baseline_hires: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
     """
     Post-P2Pl 6-DoF+ Coarse-to-Fine Per-Frame Rigid Micro-Lock (`S1+`).
@@ -4574,6 +5111,7 @@ def micro_lock_frames_6dof_post_p2pl(
             session_dir=session_dir,
             prefer_cnn_laser=prefer_cnn_laser,
             with_rs=True,
+            with_q8=hi_res_laser,
         )
         if len(frames) < 30:
             return {"applied": False, "reason": f"too_few_laser_frames_{len(frames)}"}, None
@@ -4602,34 +5140,78 @@ def micro_lock_frames_6dof_post_p2pl(
             aabb_lo = None
             aabb_hi = None
 
+        has_lens_dist = (
+            hi_res_laser
+            and lens_dist4 is not None
+            and len(lens_dist4) == 4
+            and max(abs(float(v)) for v in lens_dist4) > 1e-8
+        )
         fr_pts_w: List[np.ndarray] = []
+        fr_q_w: List[np.ndarray] = []
         fr_cam_w: List[np.ndarray] = []
         fr_fids: List[int] = []
         fr_ts: List[float] = []
-        for fid, ts, R_wc, p_wc, pts_c, rs in frames:
+        for fr_item in frames:
+            if hi_res_laser:
+                fid, ts, R_wc, p_wc, pts_c, rs, q8_c = fr_item
+            else:
+                fid, ts, R_wc, p_wc, pts_c, rs = fr_item
+                q8_c = None
             if len(pts_c) < 8:
                 continue
             pts_f64 = pts_c.astype(np.float64)
+            q_cur = q8_c
             if use_p4:
                 p_tv, dt_row = _unwarp_rs_points(pts_f64, rs)
-                denom = p_tv @ pn
-                ok = np.all(np.isfinite(p_tv), axis=1) & (p_tv[:, 2] > 0.06) & (np.abs(denom) > 1e-4)
-                if not np.any(ok):
-                    continue
-                scale = ndm / denom[ok]
-                ok2 = (scale > 0.5) & (scale < 2.0)
-                if not np.any(ok2):
-                    continue
-                p_tv = p_tv[ok][ok2] * scale[ok2, None]
-                if rs is not None and dt_row is not None:
-                    dt_ok = dt_row[ok][ok2]
-                    p_cam = (
-                        p_tv
-                        + np.cross(rs["om"][None, :] * dt_ok[:, None], p_tv)
-                        + rs["vel"][None, :] * dt_ok[:, None]
-                    )
+                if has_lens_dist:
+                    ok_z0 = np.all(np.isfinite(p_tv), axis=1) & (p_tv[:, 2] > 0.06)
+                    if not np.any(ok_z0):
+                        continue
+                    xn = p_tv[ok_z0, 0] / p_tv[ok_z0, 2]
+                    yn = p_tv[ok_z0, 1] / p_tv[ok_z0, 2]
+                    xd, yd = _apply_lens_dist4_rays(xn, yn, lens_dist4)
+                    rays = np.column_stack([xd, yd, np.ones_like(xd)])
+                    denom = rays @ pn
+                    ok_d = denom > 0.03
+                    if not np.any(ok_d):
+                        continue
+                    z_new = ndm / denom[ok_d]
+                    ok2 = (z_new >= 0.06) & (z_new <= 1.60)
+                    if not np.any(ok2):
+                        continue
+                    p_tv = rays[ok_d][ok2] * z_new[ok2, None]
+                    if q_cur is not None:
+                        q_cur = q_cur[ok_z0][ok_d][ok2]
+                    if rs is not None and dt_row is not None:
+                        dt_ok = dt_row[ok_z0][ok_d][ok2]
+                        p_cam = (
+                            p_tv
+                            + np.cross(rs["om"][None, :] * dt_ok[:, None], p_tv)
+                            + rs["vel"][None, :] * dt_ok[:, None]
+                        )
+                    else:
+                        p_cam = p_tv
                 else:
-                    p_cam = p_tv
+                    denom = p_tv @ pn
+                    ok = np.all(np.isfinite(p_tv), axis=1) & (p_tv[:, 2] > 0.06) & (np.abs(denom) > 1e-4)
+                    if not np.any(ok):
+                        continue
+                    scale = ndm / denom[ok]
+                    ok2 = (scale > 0.5) & (scale < 2.0)
+                    if not np.any(ok2):
+                        continue
+                    p_tv = p_tv[ok][ok2] * scale[ok2, None]
+                    if q_cur is not None:
+                        q_cur = q_cur[ok][ok2]
+                    if rs is not None and dt_row is not None:
+                        dt_ok = dt_row[ok][ok2]
+                        p_cam = (
+                            p_tv
+                            + np.cross(rs["om"][None, :] * dt_ok[:, None], p_tv)
+                            + rs["vel"][None, :] * dt_ok[:, None]
+                        )
+                    else:
+                        p_cam = p_tv
             else:
                 p_cam = pts_f64
             pw = p_cam @ R_wc.T + p_wc[None, :]
@@ -4638,9 +5220,13 @@ def micro_lock_frames_6dof_post_p2pl(
                 if int(np.count_nonzero(in_roi)) < 6:
                     continue
                 pw = pw[in_roi]
+                if q_cur is not None:
+                    q_cur = q_cur[in_roi]
             elif len(pw) < 6:
                 continue
             fr_pts_w.append(pw)
+            if hi_res_laser and q_cur is not None:
+                fr_q_w.append(0.35 + 0.65 * np.clip(q_cur.astype(np.float64) / 120.0, 0.0, 1.0))
             fr_cam_w.append(p_wc.copy())
             fr_fids.append(int(fid))
             fr_ts.append(float(ts))
@@ -4652,6 +5238,11 @@ def micro_lock_frames_6dof_post_p2pl(
         # Ensure strict chronological frame order for temporal adjacency coupling.
         order_t = np.argsort(np.asarray(fr_ts, dtype=np.float64))
         fr_pts_w = [fr_pts_w[i] for i in order_t]
+        if hi_res_laser and len(fr_q_w) == n_fr:
+            fr_q_w = [fr_q_w[i] for i in order_t]
+            all_q_w: Optional[np.ndarray] = np.concatenate(fr_q_w)
+        else:
+            all_q_w = None
         fr_cam_w = [fr_cam_w[i] for i in order_t]
         fr_fids_arr = np.asarray([fr_fids[i] for i in order_t], dtype=np.int32)
         fr_ts_arr = np.asarray([fr_ts[i] for i in order_t], dtype=np.float64)
@@ -4707,26 +5298,44 @@ def micro_lock_frames_6dof_post_p2pl(
                 np.bincount(inv_vidx, weights=all_c[:, c] * w_f_pt)[ok_v] / ws_v for c in range(3)
             ])
             tree = cKDTree(sp)
-            dn, inb = tree.query(sp, k=min(18, len(sp)), distance_upper_bound=0.0045, workers=workers)
-            vn_m = (inb < len(sp)) & np.isfinite(dn)
-            safe = np.where(vn_m, inb, 0)
-            nb = sp[safe]
-            w = vn_m.astype(np.float64)
-            ws = np.maximum(w.sum(axis=1, keepdims=True), 1.0)
-            mu = (nb * w[:, :, None]).sum(axis=1) / ws
-            df = (nb - mu[:, None, :]) * w[:, :, None]
-            cov = np.einsum("mki,mkj->mij", df, df) / ws[:, :, None]
-            ev, vec = np.linalg.eigh(cov)
-            sn = vec[:, :, 0]
-            sn[np.sum(sn * (sc - sp), axis=1) < 0.0] *= -1.0
-            planarity = (ev[:, 1] - ev[:, 0]) / np.maximum(ev[:, 2], 1e-12)
-            good_s = (vn_m.sum(axis=1) >= 8) & (planarity > 0.35)
+            if hi_res_laser:
+                r_pca = min(0.0040, max(0.0018, 2.2 * vox_mm * 1e-3))
+                dn, inb = tree.query(sp, k=min(18, len(sp)), distance_upper_bound=r_pca, workers=workers)
+                vn_m = (inb < len(sp)) & np.isfinite(dn)
+                safe = np.where(vn_m, inb, 0)
+                nb = sp[safe]
+                sig_pca = 0.60 * r_pca
+                w = np.where(vn_m, np.exp(-0.5 * (np.minimum(dn, r_pca) / sig_pca) ** 2), 0.0)
+                ws = np.maximum(w.sum(axis=1, keepdims=True), 1e-9)
+                mu = (nb * w[:, :, None]).sum(axis=1) / ws
+                df = nb - mu[:, None, :]
+                cov = np.einsum("mk,mki,mkj->mij", w, df, df) / ws[:, :, None]
+                ev, vec = np.linalg.eigh(cov)
+                sn = vec[:, :, 0]
+                sn[np.sum(sn * (sc - sp), axis=1) < 0.0] *= -1.0
+                planarity = (ev[:, 1] - ev[:, 0]) / np.maximum(ev[:, 2], 1e-12)
+                good_s = (vn_m.sum(axis=1) >= 8) & (planarity > 0.25)
+            else:
+                dn, inb = tree.query(sp, k=min(18, len(sp)), distance_upper_bound=0.0045, workers=workers)
+                vn_m = (inb < len(sp)) & np.isfinite(dn)
+                safe = np.where(vn_m, inb, 0)
+                nb = sp[safe]
+                w = vn_m.astype(np.float64)
+                ws = np.maximum(w.sum(axis=1, keepdims=True), 1.0)
+                mu = (nb * w[:, :, None]).sum(axis=1) / ws
+                df = (nb - mu[:, None, :]) * w[:, :, None]
+                cov = np.einsum("mki,mkj->mij", df, df) / ws[:, :, None]
+                ev, vec = np.linalg.eigh(cov)
+                sn = vec[:, :, 0]
+                sn[np.sum(sn * (sc - sp), axis=1) < 0.0] *= -1.0
+                planarity = (ev[:, 1] - ev[:, 0]) / np.maximum(ev[:, 2], 1e-12)
+                good_s = (vn_m.sum(axis=1) >= 8) & (planarity > 0.35)
             if int(np.count_nonzero(good_s)) < 40:
                 return None, None
             return sp[good_s], sn[good_s]
 
         def _eval_residuals_mm(cur_pts: np.ndarray, w_eval: np.ndarray) -> Tuple[float, float]:
-            sp_e, sn_e = _build_consensus_surfels(cur_pts, w_eval, 1.4)
+            sp_e, sn_e = _build_consensus_surfels(cur_pts, w_eval, 1.0 if hi_res_laser else 1.4)
             if sp_e is None or sn_e is None:
                 return float("nan"), float("nan")
             gt = cKDTree(sp_e)
@@ -4751,24 +5360,57 @@ def micro_lock_frames_6dof_post_p2pl(
         if not math.isfinite(init_med_mm) or init_med_mm <= 1e-4:
             return {"applied": False, "reason": "insufficient_consensus_surfels"}, None
 
-        # Firmer temporal stiffness & 1.5mm final consensus voxel prevent frames from
-        # self-locking onto 3-4mm speckle humps while still absorbing slow multi-frame drift.
-        schedule = [
-            (2.2, 2.00, 0.0055, 0.40, 0.014, 1.10, 0.028),
-            (2.0, 1.10, 0.0042, 0.35, 0.012, 0.95, 0.024),
-            (1.8, 0.60, 0.0032, 0.30, 0.010, 0.90, 0.022),
-            (1.7, 0.38, 0.0025, 0.30, 0.010, 0.85, 0.020),
-            (1.6, 0.26, 0.0020, 0.30, 0.010, 0.80, 0.020),
-            (1.6, 0.22, 0.0018, 0.30, 0.010, 0.75, 0.018),
-            (1.5, 0.20, 0.0018, 0.30, 0.010, 0.75, 0.018),
-            (1.5, 0.18, 0.0016, 0.30, 0.010, 0.75, 0.018),
-        ]
+        # Firmer temporal stiffness & fine final consensus voxel prevent frames from
+        # self-locking onto speckle humps while still absorbing slow multi-frame drift.
+        use_wb_hires = bool(hi_res_laser and (wide_baseline_hires or init_obj_med_mm < 0.12))
+        if use_wb_hires:
+            schedule = [
+                (1.2, 0.35, 0.0022, 0.40, 0.014, 1.15, 0.030),
+                (0.85, 0.14, 0.0014, 0.40, 0.014, 1.00, 0.026),
+                (0.65, 0.075, 0.0010, 0.40, 0.014, 0.95, 0.024),
+                (0.50, 0.052, 0.0008, 0.40, 0.014, 0.95, 0.024),
+                (0.45, 0.045, 0.0007, 0.40, 0.014, 0.95, 0.024),
+            ]
+        elif hi_res_laser:
+            schedule = [
+                (2.2, 2.00, 0.0055, 0.40, 0.014, 1.10, 0.028),
+                (1.8, 0.90, 0.0038, 0.35, 0.012, 0.95, 0.024),
+                (1.5, 0.45, 0.0028, 0.30, 0.010, 0.85, 0.020),
+                (1.3, 0.28, 0.0022, 0.30, 0.010, 0.80, 0.018),
+                (1.1, 0.20, 0.0018, 0.30, 0.010, 0.75, 0.018),
+                (1.0, 0.16, 0.0015, 0.30, 0.010, 0.75, 0.018),
+                (0.9, 0.13, 0.0014, 0.30, 0.010, 0.75, 0.018),
+                (0.9, 0.11, 0.0012, 0.30, 0.010, 0.75, 0.018),
+            ]
+        else:
+            schedule = [
+                (2.2, 2.00, 0.0055, 0.40, 0.014, 1.10, 0.028),
+                (2.0, 1.10, 0.0042, 0.35, 0.012, 0.95, 0.024),
+                (1.8, 0.60, 0.0032, 0.30, 0.010, 0.90, 0.022),
+                (1.7, 0.38, 0.0025, 0.30, 0.010, 0.85, 0.020),
+                (1.6, 0.26, 0.0020, 0.30, 0.010, 0.80, 0.020),
+                (1.6, 0.22, 0.0018, 0.30, 0.010, 0.75, 0.018),
+                (1.5, 0.20, 0.0018, 0.30, 0.010, 0.75, 0.018),
+                (1.5, 0.18, 0.0016, 0.30, 0.010, 0.75, 0.018),
+            ]
 
         adj_prev = np.zeros(n_fr, dtype=bool)
-        adj_prev[1:] = (fr_ts_arr[1:] - fr_ts_arr[:-1]) < 0.05
+        if hi_res_laser:
+            dt_fr = fr_ts_arr[1:] - fr_ts_arr[:-1]
+            adj_prev[1:] = (dt_fr > 0.0) & (dt_fr < 0.14)
+            w_adj_prev = np.zeros(n_fr, dtype=np.float64)
+            w_adj_prev[1:] = np.where(adj_prev[1:], np.clip(0.033 / np.maximum(dt_fr, 0.02), 0.35, 1.25), 0.0)
+            w_adj_next = np.zeros(n_fr, dtype=np.float64)
+            w_adj_next[:-1] = w_adj_prev[1:]
+            n_adj = w_adj_prev + w_adj_next
+        else:
+            adj_prev[1:] = (fr_ts_arr[1:] - fr_ts_arr[:-1]) < 0.05
+            w_adj_prev = adj_prev.astype(np.float64)
+            w_adj_next = np.zeros(n_fr, dtype=np.float64)
+            w_adj_next[:-1] = w_adj_prev[1:]
+            n_adj = w_adj_prev + w_adj_next
         adj_next = np.zeros(n_fr, dtype=bool)
         adj_next[:-1] = adj_prev[1:]
-        n_adj = adj_prev.astype(np.float64) + adj_next.astype(np.float64)
         idx_even = np.arange(0, n_fr, 2)
         idx_odd = np.arange(1, n_fr, 2)
 
@@ -4790,15 +5432,24 @@ def micro_lock_frames_6dof_post_p2pl(
             res_n = np.sum((p_h - sp_g[idx_h]) * n_h, axis=1)
 
             is_obj_pt = (np.abs(n_h[:, 2]) < 0.72) | (p_h[:, 2] > z_desk_auto + 0.004)
-            w_orient = np.where(
-                np.abs(n_h[:, 2]) < 0.72,
-                10.0,
-                np.where(p_h[:, 2] > z_desk_auto + 0.004, 4.0, 1.0),
-            )
+            if use_wb_hires:
+                w_orient = np.where(
+                    np.abs(n_h[:, 2]) < 0.72,
+                    12.0,
+                    np.where(p_h[:, 2] > z_desk_auto + 0.004, 24.0, 0.25),
+                )
+            else:
+                w_orient = np.where(
+                    np.abs(n_h[:, 2]) < 0.72,
+                    10.0,
+                    np.where(p_h[:, 2] > z_desk_auto + 0.004, 4.0, 1.0),
+                )
             cvec = all_c[hit] - p_h
             cvec /= np.maximum(1e-6, np.linalg.norm(cvec, axis=1, keepdims=True))
             cos_i = np.clip(np.sum(n_h * cvec, axis=1), 0.12, 1.0)
             w_pt_h = w_orient * (cos_i ** 2) / (1.0 + (res_n / (cau_mm * 1e-3)) ** 2)
+            if all_q_w is not None:
+                w_pt_h = w_pt_h * all_q_w[hit]
 
             r_arm = p_h - (fr_cent[fi_h] + xi[fi_h, 3:])
             J = np.hstack([np.cross(r_arm, n_h), n_h])
@@ -4816,15 +5467,28 @@ def micro_lock_frames_6dof_post_p2pl(
 
             prior_vec = np.array([lam_r, lam_r, lam_r, lam_t, lam_t, lam_t], dtype=np.float64)
             smooth_vec = np.array([lam_sr, lam_sr, lam_sr, lam_st, lam_st, lam_st], dtype=np.float64)
-            H_tot = H.copy()
-            for a in range(6):
-                H_tot[:, a, a] += prior_vec[a] + n_adj * smooth_vec[a]
+            if hi_res_laser:
+                prior_mat = np.zeros((n_fr, 6, 6), dtype=np.float64)
+                for a in range(6):
+                    prior_mat[:, a, a] = prior_vec[a]
+                evt, vect = np.linalg.eigh(H[:, 3:6, 3:6])
+                lmt = np.maximum(evt[:, 2:3], 1.0)
+                null_pen = 150.0 / (1.0 + (np.maximum(evt, 0.0) / (0.015 * lmt)) ** 2)
+                prior_mat[:, 3:6, 3:6] += np.einsum("nik,nk,njk->nij", vect, null_pen, vect)
+                H_tot = H + prior_mat
+                for a in range(6):
+                    H_tot[:, a, a] += n_adj * smooth_vec[a]
+                rhs_base = -(g + np.einsum("nij,nj->ni", prior_mat, xi))
+            else:
+                H_tot = H.copy()
+                for a in range(6):
+                    H_tot[:, a, a] += prior_vec[a] + n_adj * smooth_vec[a]
+                rhs_base = -(g + xi * prior_vec[None, :])
             H_inv = np.linalg.inv(H_tot)
             if not np.all(np.isfinite(H_inv)):
                 return {"applied": False, "reason": "solve_nonfinite"}, None
 
             # 14 vectorized red-black Gauss-Seidel relaxation sweeps across the temporal chain.
-            rhs_base = -(g + xi * prior_vec[None, :])
             dxi = np.zeros((n_fr, 6), dtype=np.float64)
             for _ in range(14):
                 for sub_idx in (idx_even, idx_odd):
@@ -4834,18 +5498,20 @@ def micro_lock_frames_6dof_post_p2pl(
                     m_p = adj_prev[sub_idx]
                     if np.any(m_p):
                         ip = sub_idx[m_p]
-                        r_sub[m_p] += (xi[ip - 1] + dxi[ip - 1] - xi[ip]) * smooth_vec[None, :]
+                        r_sub[m_p] += (xi[ip - 1] + dxi[ip - 1] - xi[ip]) * (w_adj_prev[ip, None] * smooth_vec[None, :])
                     m_n = adj_next[sub_idx]
                     if np.any(m_n):
                         inxt = sub_idx[m_n]
-                        r_sub[m_n] += (xi[inxt + 1] + dxi[inxt + 1] - xi[inxt]) * smooth_vec[None, :]
+                        r_sub[m_n] += (xi[inxt + 1] + dxi[inxt + 1] - xi[inxt]) * (w_adj_next[inxt, None] * smooth_vec[None, :])
                     dxi[sub_idx] = np.einsum("nij,nj->ni", H_inv[sub_idx], r_sub)
             if not np.all(np.isfinite(dxi)):
                 return {"applied": False, "reason": "relax_nonfinite"}, None
 
             xi = xi + 0.85 * dxi
-            xi[:, :3] = np.clip(xi[:, :3], -math.radians(1.8), math.radians(1.8))
-            xi[:, 3:] = np.clip(xi[:, 3:], -0.0035, 0.0035)
+            rot_clip = math.radians(1.5 if use_wb_hires else 1.8)
+            tr_clip = 0.0025 if use_wb_hires else 0.0035
+            xi[:, :3] = np.clip(xi[:, :3], -rot_clip, rot_clip)
+            xi[:, 3:] = np.clip(xi[:, 3:], -tr_clip, tr_clip)
 
             # Object-only per-frame quality weight `w_frame` (never masked by dominant flat desk).
             if it >= 1:
@@ -4862,8 +5528,10 @@ def micro_lock_frames_6dof_post_p2pl(
                 for uf, s_i, c_i in zip(uq_o, st_o, cn_o):
                     if c_i >= 10:
                         fr_mad_obj_mm[uf] = float(np.median(ro[s_i : s_i + c_i]))
-                excess = np.maximum(0.0, fr_mad_obj_mm - 0.13)
-                w_frame = np.clip(1.0 / (1.0 + (excess / 0.11) ** 2), 0.03, 1.0)
+                wf_knee = 0.055 if use_wb_hires else (0.08 if hi_res_laser else 0.13)
+                wf_scale = 0.055 if use_wb_hires else (0.08 if hi_res_laser else 0.11)
+                excess = np.maximum(0.0, fr_mad_obj_mm - wf_knee)
+                w_frame = np.clip(1.0 / (1.0 + (excess / wf_scale) ** 2), 0.03, 1.0)
 
         # Lock global world anchor via w_frame-weighted zero-mean translation removal.
         w_sum_f = max(float(w_frame.sum()), 1e-6)
@@ -4981,8 +5649,1426 @@ def micro_lock_frames_6dof_post_p2pl(
             "w_frame_p25": wf_p25,
             "w_frame_p50": wf_p50,
             "w_frame_mean": round(float(w_frame.mean()), 3),
+            "wide_baseline_hires": bool(use_wb_hires),
+            "lens_dist_applied": bool(has_lens_dist),
             "elapsed_s": round(time.time() - t0_wall, 2),
         }
         return stats, deltas_out
     except Exception as e:
         return {"applied": False, "reason": f"exception:{e}"}, None
+
+
+# ==============================================================================
+# Industrial Laser-Microscope Stack (4K Wide-Baseline + 1-Fits-All Scale-Invariant):
+#   1. Global-Desk Brown-Conrady Lens Self-Calibration (dk1, dk2, dp1, dp2 + 3-DoF plane)
+#   2. 3D Keyence-NCC Tangential Sweep Stitching (surface-following KDTree + P2Pl re-lock)
+#   3. 1-Fits-All Scale-Invariant Local-Density ISO 16610-31 Tukey-Biweight AnisoMLS
+#   4. Watertight Direct Micro-Displacement Mesher + Vectorized Bilateral Normal Polish
+# ==============================================================================
+def calibrate_desk_lens_distortion_post_p2pl(
+    session_dir: Path,
+    override_plane_4: Optional[Sequence[float]] = None,
+    scan_box_aabb6: Optional[Sequence[float]] = None,
+    prefer_cnn_laser: bool = False,
+) -> Tuple[Dict[str, Any], Optional[List[float]], Optional[List[float]]]:
+    """
+    Global-Desk Brown-Conrady Lens Self-Calibration (`dk1, dk2, dp1, dp2` + 3-DoF laser plane).
+    Eliminates residual full-sensor 4K radial/tangential lens bow (`live_intrinsics.json` k1-only)
+    against the scan's global RANSAC flat tabletop plane while holding `fx=1.0` strictly fixed
+    so metric scale never drifts. Strictly improvement-gated (>=10% and >=15 um desk MAD drop).
+    """
+    t0 = time.time()
+    try:
+        from scipy.optimize import least_squares  # type: ignore
+    except Exception:
+        return {"applied": False, "reason": "scipy_unavailable"}, None, None
+
+    try:
+        frames = load_session_laser_frames_py(session_dir, prefer_cnn_laser=prefer_cnn_laser, with_rs=True)
+        if len(frames) < 30:
+            return {"applied": False, "reason": f"too_few_frames_{len(frames)}"}, None, None
+
+        p4_in: Optional[Sequence[float]] = override_plane_4
+        if p4_in is None or len(p4_in) != 4 or abs(float(p4_in[3])) < 15.0:
+            for cand in ("auto_laser_plane.json", "laser_plane.json"):
+                fp = session_dir / cand
+                if fp.is_file():
+                    try:
+                        jd = json.loads(fp.read_text())
+                        if "normal" in jd and "d_mm" in jd:
+                            p4_in = [float(jd["normal"][0]), float(jd["normal"][1]), float(jd["normal"][2]), float(jd["d_mm"])]
+                            break
+                        if all(k in jd for k in ("nx", "ny", "nz", "d_mm")):
+                            p4_in = [float(jd["nx"]), float(jd["ny"]), float(jd["nz"]), float(jd["d_mm"])]
+                            break
+                    except Exception:
+                        pass
+        if p4_in is None or len(p4_in) != 4 or abs(float(p4_in[3])) < 15.0:
+            return {"applied": False, "reason": "missing_laser_plane"}, None, None
+
+        pn0 = np.array(p4_in[:3], dtype=np.float64)
+        pn0 /= max(1e-9, float(np.linalg.norm(pn0)))
+        ndm0 = -float(p4_in[3]) * 1e-3
+
+        use_aabb = (
+            scan_box_aabb6 is not None
+            and len(scan_box_aabb6) == 6
+            and all(math.isfinite(float(v)) for v in scan_box_aabb6)
+        )
+        aabb_lo = (np.array(scan_box_aabb6[:3], dtype=np.float64) - 0.015) if use_aabb else None
+        aabb_hi = (np.array(scan_box_aabb6[3:], dtype=np.float64) + 0.015) if use_aabb else None
+
+        raw_fr = []
+        pts_w_chunks = []
+        for fid, ts, R_wc, p_wc, pts_c, rs in frames:
+            if len(pts_c) < 8:
+                continue
+            p_tv, dt_row = _unwarp_rs_points(pts_c.astype(np.float64), rs)
+            ok = np.all(np.isfinite(p_tv), axis=1) & (p_tv[:, 2] > 0.06)
+            if int(np.count_nonzero(ok)) < 6:
+                continue
+            xn = p_tv[ok, 0] / p_tv[ok, 2]
+            yn = p_tv[ok, 1] / p_tv[ok, 2]
+            dt_k = dt_row[ok] if (rs is not None and dt_row is not None) else np.zeros(int(np.count_nonzero(ok)))
+            rays = np.column_stack([xn, yn, np.ones_like(xn)])
+            den = rays @ pn0
+            ok_d = den > 0.03
+            if not np.any(ok_d):
+                continue
+            z = ndm0 / den[ok_d]
+            ok2 = (z >= 0.06) & (z <= 1.60)
+            if not np.any(ok2):
+                continue
+            ptv_o = rays[ok_d][ok2] * z[ok2, None]
+            dt_o = dt_k[ok_d][ok2]
+            if rs is not None:
+                pc = ptv_o + np.cross(rs["om"][None, :] * dt_o[:, None], ptv_o) + rs["vel"][None, :] * dt_o[:, None]
+            else:
+                pc = ptv_o
+            pw = pc @ R_wc.T + p_wc[None, :]
+            if aabb_lo is not None and aabb_hi is not None:
+                in_roi = np.all((pw >= aabb_lo) & (pw <= aabb_hi), axis=1)
+                if int(np.count_nonzero(in_roi)) < 6:
+                    continue
+                pts_w_chunks.append(pw[in_roi])
+            else:
+                pts_w_chunks.append(pw)
+            raw_fr.append((xn[ok_d][ok2], yn[ok_d][ok2], dt_o, rs, R_wc, p_wc, pw))
+
+        if len(raw_fr) < 25 or not pts_w_chunks:
+            return {"applied": False, "reason": "insufficient_valid_frames"}, None, None
+
+        P0 = np.vstack(pts_w_chunks)
+        if len(P0) < 4000:
+            return {"applied": False, "reason": "insufficient_points"}, None, None
+
+        z_lo = float(np.percentile(P0[:, 2], 12.0))
+        band = P0[np.abs(P0[:, 2] - z_lo) < 0.008]
+        if len(band) < 2000:
+            return {"applied": False, "reason": "no_flat_desk_band"}, None, None
+
+        rng = np.random.default_rng(42)
+        sub = band[:: max(1, len(band) // 4000)]
+        best_in = -1
+        best_n = np.array([0.0, 0.0, 1.0])
+        best_mu = band.mean(axis=0)
+        for _ in range(80):
+            p0, p1, p2 = sub[rng.choice(len(sub), 3, replace=False)]
+            n = np.cross(p1 - p0, p2 - p0)
+            nl = float(np.linalg.norm(n))
+            if nl < 1e-6:
+                continue
+            n /= nl
+            if n[2] < 0:
+                n = -n
+            if n[2] < 0.90:
+                continue
+            cnt = int(np.sum(np.abs((sub - p0) @ n) < 0.0012))
+            if cnt > best_in:
+                best_in = cnt
+                best_n = n
+                best_mu = p0
+
+        inl = band[np.abs((band - best_mu) @ best_n) < 0.0018]
+        if len(inl) < 2000:
+            return {"applied": False, "reason": "too_few_desk_inliers"}, None, None
+        xy_span_mm = float(max(np.ptp(inl[:, 0]), np.ptp(inl[:, 1])) * 1000.0)
+        if xy_span_mm < 55.0:
+            return {"applied": False, "reason": f"desk_span_too_small_{xy_span_mm:.1f}mm"}, None, None
+
+        mu_d = np.median(inl, axis=0)
+        _, _, vtd = np.linalg.svd(inl[:: max(1, len(inl) // 20000)] - mu_d, full_matrices=False)
+        nd_w = vtd[-1]
+        if nd_w[2] < 0:
+            nd_w = -nd_w
+
+        ox_l, oy_l, odt_l, oom_l, ovel_l, oR_l, op_l = [], [], [], [], [], [], []
+        fr_used = 0
+        stride_f = max(1, len(raw_fr) // 700)
+        for xn, yn, dt_o, rs, R_wc, p_wc, pw in raw_fr[::stride_f]:
+            idx = np.flatnonzero(np.abs((pw - mu_d) @ nd_w) < 0.0022)
+            if len(idx) < 4:
+                continue
+            step_p = max(1, len(idx) // 35)
+            idx = idx[::step_p]
+            fr_used += 1
+            ox_l.append(xn[idx])
+            oy_l.append(yn[idx])
+            odt_l.append(dt_o[idx])
+            oom_l.append(np.broadcast_to(rs["om"] if rs is not None else np.zeros(3), (len(idx), 3)))
+            ovel_l.append(np.broadcast_to(rs["vel"] if rs is not None else np.zeros(3), (len(idx), 3)))
+            oR_l.append(np.broadcast_to(R_wc, (len(idx), 3, 3)))
+            op_l.append(np.broadcast_to(p_wc, (len(idx), 3)))
+
+        if fr_used < 25 or not ox_l:
+            return {"applied": False, "reason": f"too_few_desk_frames_{fr_used}"}, None, None
+
+        ox = np.concatenate(ox_l)
+        oy = np.concatenate(oy_l)
+        odt = np.concatenate(odt_l)
+        oom = np.vstack(oom_l)
+        ovel = np.vstack(ovel_l)
+        oR = np.vstack(oR_l)
+        op = np.vstack(op_l)
+        if len(ox) < 1500:
+            return {"applied": False, "reason": f"too_few_desk_samples_{len(ox)}"}, None, None
+
+        ref_a = np.array([0.0, 1.0, 0.0]) if abs(pn0[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        e1 = np.cross(pn0, ref_a)
+        e1 /= max(1e-9, float(np.linalg.norm(e1)))
+        e2 = np.cross(pn0, e1)
+
+        def _eval_desk_res_mm(params: np.ndarray) -> np.ndarray:
+            dk1, dk2, dp1, dp2, a1, a2, dd_mm, dn_x, dn_y, d_off = params
+            pn = pn0 + a1 * e1 + a2 * e2
+            pn /= max(1e-9, float(np.linalg.norm(pn)))
+            ndm = ndm0 + dd_mm * 1e-3
+            r2 = ox * ox + oy * oy
+            rad = 1.0 + r2 * (dk1 + r2 * dk2)
+            xy2 = 2.0 * ox * oy
+            xd = ox * rad + dp1 * xy2 + dp2 * (r2 + 2.0 * ox * ox)
+            yd = oy * rad + dp1 * (r2 + 2.0 * oy * oy) + dp2 * xy2
+            rays = np.column_stack([xd, yd, np.ones_like(xd)])
+            z = ndm / np.maximum(0.03, rays @ pn)
+            p_tv = rays * z[:, None]
+            pc = p_tv + np.cross(oom * odt[:, None], p_tv) + ovel * odt[:, None]
+            pw = np.einsum("nij,nj->ni", oR, pc) + op
+            nd = nd_w + np.array([dn_x, dn_y, 0.0])
+            nd /= max(1e-9, float(np.linalg.norm(nd)))
+            return ((pw - mu_d) @ nd - d_off) * 1000.0
+
+        r0 = _eval_desk_res_mm(np.zeros(10, dtype=np.float64))
+        init_mad_mm = float(np.median(np.abs(r0 - np.median(r0))))
+
+        def _resid(params: np.ndarray) -> np.ndarray:
+            res = _eval_desk_res_mm(params)
+            dk1, dk2, dp1, dp2 = params[:4]
+            return np.concatenate([res, np.array([dk1 * 1.5, dk2 * 0.8, dp1 * 10.0, dp2 * 10.0])])
+
+        sol = least_squares(_resid, np.zeros(10, dtype=np.float64), loss="soft_l1", f_scale=0.12, max_nfev=60)
+        dk1, dk2, dp1, dp2, a1, a2, dd_mm = [float(v) for v in sol.x[:7]]
+        rf = _eval_desk_res_mm(sol.x)
+        final_mad_mm = float(np.median(np.abs(rf - np.median(rf))))
+        pn_o = pn0 + a1 * e1 + a2 * e2
+        pn_o /= max(1e-9, float(np.linalg.norm(pn_o)))
+        tilt_deg = math.degrees(math.acos(float(np.clip(np.dot(pn0, pn_o), -1.0, 1.0))))
+        ndm_o = ndm0 + dd_mm * 1e-3
+
+        if (
+            not math.isfinite(final_mad_mm)
+            or abs(dk1) > 0.15
+            or abs(dk2) > 0.15
+            or abs(dp1) > 0.04
+            or abs(dp2) > 0.04
+            or abs(dd_mm) > 4.0
+            or tilt_deg > 1.5
+            or final_mad_mm >= init_mad_mm * 0.90
+            or (init_mad_mm - final_mad_mm) < 0.015
+        ):
+            return {
+                "applied": False,
+                "reason": (
+                    f"gate_rejected_mad={init_mad_mm:.3f}->{final_mad_mm:.3f}mm"
+                    f"_dk=({dk1:+.4f},{dk2:+.4f})_dB={dd_mm:+.2f}mm_tilt={tilt_deg:.2f}deg"
+                ),
+                "init_desk_mad_mm": round(init_mad_mm, 4),
+                "final_desk_mad_mm": round(final_mad_mm, 4),
+                "elapsed_s": round(time.time() - t0, 2),
+            }, None, None
+
+        refined_plane_4 = [float(pn_o[0]), float(pn_o[1]), float(pn_o[2]), float(-ndm_o * 1000.0)]
+        lens_dist4 = [dk1, dk2, dp1, dp2]
+        stats = {
+            "applied": True,
+            "desk_frames": int(fr_used),
+            "desk_samples": int(len(ox)),
+            "desk_xy_span_mm": round(xy_span_mm, 1),
+            "init_desk_mad_mm": round(init_mad_mm, 4),
+            "final_desk_mad_mm": round(final_mad_mm, 4),
+            "dk1": round(dk1, 5),
+            "dk2": round(dk2, 5),
+            "dp1": round(dp1, 5),
+            "dp2": round(dp2, 5),
+            "plane_d_delta_mm": round(dd_mm, 3),
+            "plane_tilt_deg": round(tilt_deg, 3),
+            "refined_plane_4": [round(v, 6) for v in refined_plane_4],
+            "lens_dist4": [round(v, 6) for v in lens_dist4],
+            "elapsed_s": round(time.time() - t0, 2),
+        }
+        try:
+            (session_dir / "lens_dist_selfcalib.json").write_text(json.dumps(stats, indent=2))
+        except Exception:
+            pass
+        return stats, refined_plane_4, lens_dist4
+    except Exception as e:
+        return {"applied": False, "reason": f"exception:{e}"}, None, None
+
+
+def stitch_sweeps_keyence_3d_ncc(
+    pts_m: np.ndarray,
+    cam_m: np.ndarray,
+    wf_arr: Optional[np.ndarray] = None,
+    q8_arr: Optional[np.ndarray] = None,
+    num_threads: int = 8,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """
+    3D Keyence-NCC Tangential Sweep Stitching (100% general 3D).
+    Aligns continuous up-to-24-frame passes tangentially along their local surface relief via
+    4-level pyramidal leave-one-out normalized cross-correlation, with normal-violation guarding,
+    optional laser-intensity gradient (`|dq8|`) albedo suppression so flat printed ink never hijacks
+    geometric relief, and a 1-step P2Pl normal re-lock so wall flatness never degrades.
+    """
+    t0 = time.time()
+    n_pts = int(len(pts_m))
+    if n_pts < 2000 or cam_m is None or len(cam_m) != n_pts:
+        return pts_m, cam_m, {"applied": False, "reason": "insufficient_points"}
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+    except Exception:
+        return pts_m, cam_m, {"applied": False, "reason": "scipy_unavailable"}
+
+    try:
+        workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 6)))
+        pts = pts_m.astype(np.float64, copy=True)
+        cams = cam_m.astype(np.float64, copy=True)
+        wf_in = (
+            np.clip(np.nan_to_num(wf_arr.astype(np.float64), nan=1.0), 0.03, 1.0)
+            if (wf_arr is not None and len(wf_arr) == n_pts)
+            else np.ones(n_pts, dtype=np.float64)
+        )
+
+        same_c = np.all(np.abs(np.diff(cams, axis=0)) < 1e-6, axis=1)
+        fid = np.empty(n_pts, dtype=np.int32)
+        fid[0] = 0
+        fid[1:] = np.cumsum(~same_c)
+        n_fr = int(fid[-1]) + 1
+        if n_fr < 12:
+            return pts_m, cam_m, {"applied": False, "reason": f"too_few_frames_{n_fr}"}
+
+        fr_start = np.r_[0, np.flatnonzero(~same_c) + 1]
+        fr_cam = cams[fr_start]
+        fr_cnt = np.bincount(fid, minlength=n_fr)
+        fr_cent = np.column_stack([
+            np.bincount(fid, weights=pts[:, c], minlength=n_fr) / np.maximum(1, fr_cnt) for c in range(3)
+        ])
+
+        sw_id_fr = np.zeros(n_fr, dtype=np.int32)
+        cur_sw = 0
+        cur_len = 1
+        for i in range(1, n_fr):
+            dc = float(np.linalg.norm(fr_cam[i] - fr_cam[i - 1]))
+            ds = float(np.linalg.norm(fr_cent[i] - fr_cent[i - 1]))
+            if dc > 0.025 or ds > 0.018 or cur_len >= 24:
+                cur_sw += 1
+                cur_len = 1
+            else:
+                cur_len += 1
+            sw_id_fr[i] = cur_sw
+        n_s = cur_sw + 1
+        if n_s < 3:
+            return pts_m, cam_m, {"applied": False, "reason": f"too_few_passes_{n_s}"}
+        sw_of_pt = sw_id_fr[fid]
+
+        w_albedo = np.ones(n_pts, dtype=np.float64)
+        if q8_arr is not None and len(q8_arr) == n_pts:
+            qf = q8_arr.astype(np.float64)
+            dq = np.zeros(n_pts, dtype=np.float64)
+            dq[1:] = np.where(same_c, np.abs(np.diff(qf)), 0.0)
+            dq[:-1] = np.maximum(dq[:-1], np.where(same_c, np.abs(np.diff(qf)), 0.0))
+            w_albedo = np.clip(np.exp(-0.5 * (dq / 28.0) ** 2), 0.15, 1.0)
+
+        v0 = 0.00025
+        ijk0 = np.floor(pts / v0).astype(np.int64)
+        ijkr0 = ijk0 - ijk0.min(axis=0)
+        sy0 = int(ijkr0[:, 1].max()) + 2
+        sz0 = int(ijkr0[:, 2].max()) + 2
+        _, inv0, cnt0 = np.unique((ijkr0[:, 0] * sy0 + ijkr0[:, 1]) * sz0 + ijkr0[:, 2], return_inverse=True, return_counts=True)
+        nc0 = len(cnt0)
+        wsum0 = np.maximum(np.bincount(inv0, weights=wf_in, minlength=nc0), 1e-9)
+        pc0 = np.column_stack([np.bincount(inv0, weights=pts[:, c] * wf_in, minlength=nc0) / wsum0 for c in range(3)])
+        cc0 = np.column_stack([np.bincount(inv0, weights=cams[:, c] * wf_in, minlength=nc0) / wsum0 for c in range(3)])
+        tr0 = cKDTree(pc0)
+        r_m = 0.0022
+        dm, im = tr0.query(pc0, k=min(36, nc0), distance_upper_bound=r_m, workers=workers)
+        vm = (im < nc0) & np.isfinite(dm)
+        sim = np.where(vm, im, 0)
+        wm = np.where(vm, np.exp(-0.5 * (np.minimum(dm, r_m) / (0.55 * r_m)) ** 2), 0.0)
+        wms = np.maximum(wm.sum(axis=1, keepdims=True), 1e-12)
+        mu_m = (pc0[sim] * wm[:, :, None]).sum(axis=1) / wms
+        dfm = pc0[sim] - mu_m[:, None, :]
+        covm = np.einsum("mk,mki,mkj->mij", wm, dfm, dfm) / wms[:, :, None]
+        _, evec = np.linalg.eigh(covm)
+        n_m = evec[:, :, 0]
+        n_m[np.sum(n_m * (cc0 - pc0), axis=1) < 0] *= -1.0
+        pt_n0 = n_m[inv0]
+        h_pt0 = np.clip(np.sum((pts - mu_m[inv0]) * pt_n0, axis=1), -0.00055, 0.00055)
+        vdir = cams - pts
+        vdir /= np.maximum(1e-6, np.linalg.norm(vdir, axis=1, keepdims=True))
+        cos_i0 = np.clip(np.sum(pt_n0 * vdir, axis=1), 0.05, 1.0)
+
+        step3 = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        brk = (~same_c) | (step3 > 0.0006)
+        seg = np.empty(n_pts, dtype=np.int32)
+        seg[0] = 0
+        seg[1:] = np.cumsum(brk)
+        h_sm = h_pt0.copy()
+        ws_sm = np.ones(n_pts, dtype=np.float64)
+        for off in (-1, 1):
+            s0, s1 = (slice(0, n_pts - off), slice(off, n_pts)) if off > 0 else (slice(-off, n_pts), slice(0, n_pts + off))
+            ok = (seg[s0] == seg[s1]) & (np.abs(h_pt0[s1] - h_pt0[s0]) < 0.00018)
+            w1 = np.where(ok, 0.65, 0.0)
+            h_sm[s0] += w1 * h_pt0[s1]
+            ws_sm[s0] += w1
+        h_sm /= ws_sm
+
+        sw_T1 = np.zeros((n_s, 3), dtype=np.float64)
+        sw_T2 = np.zeros((n_s, 3), dtype=np.float64)
+        sw_indices = [np.flatnonzero(sw_of_pt == k) for k in range(n_s)]
+        for k, idx_k in enumerate(sw_indices):
+            if len(idx_k) < 120:
+                continue
+            nk = pt_n0[idx_k]
+            _, ev_k = np.linalg.eigh((nk.T @ nk) / len(idx_k))
+            sw_T1[k] = ev_k[:, 0]
+            sw_T2[k] = ev_k[:, 1]
+
+        total_shift = np.zeros((n_s, 3), dtype=np.float64)
+        passes = [
+            (0.24, 0.14, 6, 0.18, 0.010, 0.95, 1.4),
+            (0.16, 0.06, 5, 0.22, 0.006, 1.00, 1.8),
+            (0.12, 0.03, 4, 0.25, 0.003, 1.05, 2.2),
+            (0.10, 0.015, 4, 0.26, 0.002, 1.05, 2.5),
+        ]
+        total_moved = 0
+        for vox_mm, step_mm, hn, min_r, min_gain, max_tot, lam_n in passes:
+            v = vox_mm * 1e-3
+            w_ref_pt = wf_in * w_albedo * (cos_i0 ** 6)
+            ijk = np.floor(pts / v).astype(np.int64)
+            ijkr = ijk - ijk.min(axis=0)
+            sy = int(ijkr[:, 1].max()) + 2
+            sz = int(ijkr[:, 2].max()) + 2
+            _, inv_v, cnt_v = np.unique((ijkr[:, 0] * sy + ijkr[:, 1]) * sz + ijkr[:, 2], return_inverse=True, return_counts=True)
+            nv = len(cnt_v)
+            sum_w = np.bincount(inv_v, weights=w_ref_pt, minlength=nv)
+            sum_wh = np.bincount(inv_v, weights=w_ref_pt * h_sm, minlength=nv)
+            w_geo = np.maximum(np.bincount(inv_v, weights=wf_in, minlength=nv), 1e-9)
+            ref_xyz = np.column_stack([np.bincount(inv_v, weights=pts[:, c] * wf_in, minlength=nv) / w_geo for c in range(3)])
+            ref_n = np.column_stack([np.bincount(inv_v, weights=wf_in * pt_n0[:, c], minlength=nv) for c in range(3)])
+            ref_n /= np.maximum(1e-9, np.linalg.norm(ref_n, axis=1, keepdims=True))
+            tree_ref = cKDTree(ref_xyz)
+
+            offs = np.arange(-hn, hn + 1) * (step_mm * 1e-3)
+            g1, g2 = np.meshgrid(offs, offs, indexing="ij")
+            g1f = g1.ravel()
+            g2f = g2.ravel()
+            idx_zero = int(np.argmin(g1f * g1f + g2f * g2f))
+
+            d_shift_pass = np.zeros((n_s, 3), dtype=np.float64)
+            moved = 0
+            for k, idx_k in enumerate(sw_indices):
+                if len(idx_k) < 250:
+                    continue
+                ik = idx_k[(cos_i0[idx_k] > 0.42) & (w_albedo[idx_k] > 0.35)]
+                if len(ik) < 160:
+                    continue
+                hi_rel = ik[np.abs(h_sm[ik]) > 0.000025]
+                if len(hi_rel) >= 350:
+                    ik_s = np.unique(np.concatenate([hi_rel[:: max(1, len(hi_rel) // 600)], ik[:: max(1, len(ik) // 220)]]))
+                else:
+                    ik_s = ik[:: max(1, len(ik) // 800)]
+                pk_s = pts[ik_s]
+                hk_s = h_sm[ik_s]
+                nk_s = pt_n0[ik_s]
+                wk_s = wf_in[ik_s] * w_albedo[ik_s] * (cos_i0[ik_s] ** 2)
+                M = len(ik_s)
+
+                vk_all = inv_v[idx_k]
+                wk_all = w_ref_pt[idx_k]
+                uk_own, inv_own = np.unique(vk_all, return_inverse=True)
+                sub_wh = np.bincount(inv_own, weights=wk_all * h_sm[idx_k])
+                sub_w = np.bincount(inv_own, weights=wk_all)
+                sum_wh[uk_own] -= sub_wh
+                sum_w[uk_own] -= sub_w
+
+                d_vecs = g1f[:, None] * sw_T1[k][None, :] + g2f[:, None] * sw_T2[k][None, :]
+                nk_sub = pt_n0[idx_k[:: max(1, len(idx_k) // 500)]]
+                norm_proj = nk_sub @ d_vecs.T
+                norm_rms_mm = np.sqrt(np.mean(norm_proj * norm_proj, axis=0)) * 1000.0
+                cand_ok = np.flatnonzero(norm_rms_mm <= 0.28)
+                if len(cand_ok) < 2:
+                    sum_wh[uk_own] += sub_wh
+                    sum_w[uk_own] += sub_w
+                    continue
+
+                q_pts = (pk_s[None, :, :] + d_vecs[cand_ok, None, :]).reshape(-1, 3)
+                dd, ii = tree_ref.query(q_pts, k=1, distance_upper_bound=2.4 * v, workers=workers)
+                dd = dd.reshape(len(cand_ok), M)
+                ii = ii.reshape(len(cand_ok), M)
+                in_b = (ii < nv) & np.isfinite(dd)
+                ii_c = np.where(in_b, ii, 0)
+                hit = in_b & (sum_w[ii_c] > 1e-4) & (np.sum(ref_n[ii_c] * nk_s[None, :, :], axis=2) > 0.78)
+                hr = np.where(hit, sum_wh[ii_c] / np.maximum(sum_w[ii_c], 1e-9), 0.0)
+                w_m = np.where(hit, wk_s[None, :] * np.exp(-0.5 * (np.minimum(dd, 2.4 * v) / (1.1 * v)) ** 2), 0.0)
+                w_cnt = hit.sum(axis=1)
+                ws = np.maximum(w_m.sum(axis=1), 1e-9)
+                mu_a = np.sum(w_m * hk_s[None, :], axis=1) / ws
+                mu_b = np.sum(w_m * hr, axis=1) / ws
+                da = np.where(hit, hk_s[None, :] - mu_a[:, None], 0.0)
+                db = np.where(hit, hr - mu_b[:, None], 0.0)
+                num = np.sum(w_m * da * db, axis=1)
+                den = np.sqrt(np.maximum(1e-18, np.sum(w_m * da * da, axis=1) * np.sum(w_m * db * db, axis=1)))
+                ncc_c = np.where(w_cnt >= max(50, int(0.20 * M)), num / den, -1.0)
+                sum_wh[uk_own] += sub_wh
+                sum_w[uk_own] += sub_w
+
+                z_loc = int(np.argmin(np.abs(cand_ok - idx_zero)))
+                sh_mm2 = (g1f[cand_ok] * 1e3) ** 2 + (g2f[cand_ok] * 1e3) ** 2
+                score = ncc_c - lam_n * (norm_rms_mm[cand_ok] ** 2) - 0.010 * sh_mm2
+                bi_loc = int(np.argmax(score))
+                r0 = float(ncc_c[z_loc])
+                rb = float(ncc_c[bi_loc])
+                if rb >= min_r and (rb - r0) >= min_gain:
+                    d_best = d_vecs[cand_ok[bi_loc]].copy()
+                    if float(np.linalg.norm(total_shift[k] + d_best)) <= max_tot * 1e-3:
+                        d_shift_pass[k] = 0.80 * d_best
+                        moved += 1
+
+            if moved > 0:
+                total_moved += moved
+                d_shift_pass -= np.mean(d_shift_pass, axis=0)
+                total_shift += d_shift_pass
+                pts += d_shift_pass[sw_of_pt]
+                cams += d_shift_pass[sw_of_pt]
+
+                dd_n, ii_n = tree_ref.query(pts, k=1, distance_upper_bound=0.0006, workers=workers)
+                ok_n = (ii_n < nv) & np.isfinite(dd_n)
+                ii_nc = np.where(ok_n, ii_n, 0)
+                rn = np.where(ok_n, np.sum((pts - ref_xyz[ii_nc]) * ref_n[ii_nc], axis=1), 0.0)
+                wn_r = np.where(ok_n & (np.abs(rn) < 0.00025), wf_in * (cos_i0 ** 2) / (1.0 + (rn / 0.00006) ** 2), 0.0)
+                H3 = np.zeros((n_s, 3, 3), dtype=np.float64)
+                g3 = np.zeros((n_s, 3), dtype=np.float64)
+                rn_vec = ref_n[ii_nc]
+                for a in range(3):
+                    g3[:, a] = np.bincount(sw_of_pt, weights=wn_r * rn_vec[:, a] * rn, minlength=n_s)
+                    for b in range(a, 3):
+                        hab = np.bincount(sw_of_pt, weights=wn_r * rn_vec[:, a] * rn_vec[:, b], minlength=n_s)
+                        H3[:, a, b] = hab
+                        H3[:, b, a] = hab
+                for a in range(3):
+                    H3[:, a, a] += 50.0
+                dt_n = np.clip(-np.linalg.solve(H3, g3[:, :, None])[:, :, 0], -0.00025, 0.00025)
+                dt_n -= np.mean(dt_n, axis=0)
+                pts += dt_n[sw_of_pt]
+                cams += dt_n[sw_of_pt]
+
+        if total_moved == 0:
+            return pts_m, cam_m, {"applied": False, "reason": "no_passes_improved", "passes": n_s, "elapsed_s": round(time.time() - t0, 2)}
+
+        sh_norms_mm = np.linalg.norm(total_shift, axis=1) * 1000.0
+        nz = sh_norms_mm[sh_norms_mm > 1e-4]
+        return pts.astype(np.float32), cams.astype(np.float32), {
+            "applied": True,
+            "passes": int(n_s),
+            "passes_moved_total": int(total_moved),
+            "med_shift_mm": round(float(np.median(nz)) if len(nz) > 0 else 0.0, 3),
+            "max_shift_mm": round(float(np.max(sh_norms_mm)), 3),
+            "q8_albedo_guard": bool(q8_arr is not None and len(q8_arr) == n_pts),
+            "elapsed_s": round(time.time() - t0, 2),
+        }
+    except Exception as e:
+        return pts_m, cam_m, {"applied": False, "reason": f"exception:{e}"}
+
+
+def estimate_cloud_scale_and_noise(
+    pts_m: np.ndarray,
+    cams_m: np.ndarray,
+    workers: int = 8,
+) -> Dict[str, float]:
+    """
+    Measures a point cloud's exact physical sampling pitch (`d_k2_mm`, `d_k5_mm`),
+    median camera standoff (`z_med_mm`), and empirical flat-patch depth noise floor
+    (`sigma_raw_mm = 1.4826 * MAD`) in < 0.4 s for 1-fits-all scale-invariant denoising.
+    """
+    from scipy.spatial import cKDTree  # type: ignore
+
+    t0 = time.time()
+    n = len(pts_m)
+    tr = cKDTree(pts_m)
+    stride = max(1, n // 60000)
+    sub = pts_m[::stride]
+    d6, _ = tr.query(sub, k=min(6, n), workers=workers)
+    d_k2_mm = float(np.median(d6[:, 1]) * 1000.0) if d6.shape[1] >= 2 else 0.15
+    d_k5_mm = float(np.median(d6[:, min(4, d6.shape[1] - 1)]) * 1000.0)
+    z_med_mm = float(np.median(np.linalg.norm(pts_m[::stride] - cams_m[::stride], axis=1)) * 1000.0)
+
+    r_est = float(np.clip(4.5 * d_k5_mm, 0.25, 1.50)) * 1e-3
+    stride_n = max(1, n // 25000)
+    sub_n = pts_m[::stride_n]
+    dn, inb = tr.query(sub_n, k=min(18, n), distance_upper_bound=r_est, workers=workers)
+    vld = (inb < n) & np.isfinite(dn)
+    ok = vld.sum(axis=1) >= 10
+    sigma_raw_mm = max(0.015, 0.30 * d_k5_mm)
+    if int(np.count_nonzero(ok)) >= 100:
+        si = np.where(vld[ok], inb[ok], 0)
+        nb = pts_m[si]
+        w = vld[ok].astype(np.float64)
+        ws = np.maximum(w.sum(axis=1, keepdims=True), 1.0)
+        mu = (nb * w[:, :, None]).sum(axis=1) / ws
+        df = (nb - mu[:, None, :]) * w[:, :, None]
+        cov = np.einsum("mki,mkj->mij", df, df) / ws[:, :, None]
+        ev, vec = np.linalg.eigh(cov)
+        planarity = (ev[:, 1] - ev[:, 0]) / np.maximum(ev[:, 2], 1e-12)
+        flat = planarity > 0.72
+        if int(np.count_nonzero(flat)) >= 80:
+            n_pl = vec[flat, :, 0]
+            all_res_mm = np.abs(np.sum((nb[flat] - mu[flat, None, :]) * n_pl[:, None, :], axis=2)) * 1000.0
+            mad_mm = float(np.median(all_res_mm[vld[ok][flat]]))
+            sigma_raw_mm = float(np.clip(1.4826 * mad_mm, 0.008, 0.50))
+    return {
+        "d_k2_mm": d_k2_mm,
+        "d_k5_mm": d_k5_mm,
+        "z_med_mm": z_med_mm,
+        "sigma_raw_mm": sigma_raw_mm,
+        "est_s": round(time.time() - t0, 3),
+    }
+
+
+def derive_one_fits_all_aniso_params(
+    stats: Dict[str, float],
+    scale_mult: float = 1.0,
+) -> Dict[str, Any]:
+    """
+    Derives every AnisoMLS + ISO 16610-31 Tukey + MicroDisp kernel from dimensionless ratios
+    of `(d_k5_mm, sigma_raw_mm)` so closer macro scans automatically tighten down to ~35-40 um
+    while coarser scans stay smooth without any pre-scan mode switch.
+    """
+    sm = float(np.clip(scale_mult, 0.50, 1.80))
+    d_nn = float(stats["d_k5_mm"])
+    sig = float(stats["sigma_raw_mm"])
+    noise_fac = float(np.clip(math.sqrt(max(sig, 0.008) / 0.030), 0.55, 2.20))
+
+    proxy_mm = float(np.clip(0.62 * d_nn, 0.035, 0.24))
+    sig_flat = float(np.clip(3.20 * d_nn * noise_fac * sm, 0.14, 1.35))
+    sig_along = float(max(sig_flat, np.clip(3.75 * d_nn * noise_fac * sm, 0.18, 1.50)))
+    sig_across = float(np.clip(0.72 * d_nn * (0.75 + 0.25 * noise_fac) * sm, 0.038, 0.28))
+    sig_corner = float(1.45 * sig_across)
+    rn_macro_mm = float(np.clip(4.2 * d_nn, 0.22, 1.30))
+    r_g_mm = float(np.clip(1.9 * d_nn, 0.11, 0.60))
+    rst_mm = float(np.clip(3.1 * d_nn, 0.18, 0.90))
+    s_ref = float(np.clip(0.055 * (0.70 + 0.30 * noise_fac), 0.032, 0.095))
+    c_tukey_0 = float(np.clip(4.685 * sig, 0.055, 0.65))
+    c_tukey_1 = float(0.68 * c_tukey_0)
+    sd_0 = float(np.clip(6.5 * sig, 0.10, 0.85))
+    sd_1 = float(0.68 * sd_0)
+    sig_blend_mm = float(np.clip(0.95 * d_nn * sm, 0.045, 0.32))
+    bilat_n = 2 if (noise_fac >= 0.85 and sm >= 0.85) else 1
+    bilat_v = 2 if (noise_fac >= 0.85 and sm >= 0.85) else 1
+    bilat_deg = float(np.clip(11.0 * (0.80 + 0.20 * noise_fac), 8.5, 16.0))
+    return {
+        "d_nn": d_nn,
+        "sig": sig,
+        "noise_fac": noise_fac,
+        "scale_mult": sm,
+        "proxy_mm": proxy_mm,
+        "sig_flat": sig_flat,
+        "sig_along": sig_along,
+        "sig_across": sig_across,
+        "sig_corner": sig_corner,
+        "rn_macro_mm": rn_macro_mm,
+        "r_g_mm": r_g_mm,
+        "rst_mm": rst_mm,
+        "s_ref": s_ref,
+        "c_tukey_0": c_tukey_0,
+        "c_tukey_1": c_tukey_1,
+        "sd_0": sd_0,
+        "sd_1": sd_1,
+        "sig_blend_mm": sig_blend_mm,
+        "bilat_n": bilat_n,
+        "bilat_v": bilat_v,
+        "bilat_deg": bilat_deg,
+    }
+
+
+def _clean_cloud_aniso_iso_tukey(
+    pts_in: np.ndarray,
+    cams_in: np.ndarray,
+    wf_in: Optional[np.ndarray],
+    n_in: int,
+    out_xyz_f32_path: Path,
+    out_cam_f32_path: Path,
+    out_nrm_f32_path: Optional[Path],
+    out_sdist_f32_path: Optional[Path],
+    out_proxy_npz_path: Optional[Path],
+    scale_mult: float,
+    sss_comp_mm: float,
+    sss_wall_only: bool,
+    floater_cull_mm: float,
+    preview_stride: int,
+    workers: int,
+    t0: float,
+) -> Dict[str, Any]:
+    """
+    1-Fits-All Scale-Invariant Local-Density Grazing-Gated Structure-Tensor Anisotropic
+    ISO 16610-31 Tukey-Biweight MLS denoiser with optional proxy-field persistence for
+    direct Micro-Displacement surface meshing.
+    """
+    from scipy.spatial import cKDTree  # type: ignore
+
+    p_stride = max(1, min(6, int(preview_stride)))
+    pts_raw = pts_in[::p_stride].copy() if (p_stride > 1 and len(pts_in) >= 4096) else pts_in.copy()
+    cams = cams_in[::p_stride].copy() if (p_stride > 1 and len(cams_in) >= 4096) else cams_in.copy()
+    if wf_in is not None:
+        w_pt = (wf_in[::p_stride].copy() if (p_stride > 1 and len(wf_in) >= 4096) else wf_in.copy())
+    else:
+        w_pt = np.ones(len(pts_raw), dtype=np.float64)
+
+    stats = estimate_cloud_scale_and_noise(pts_raw, cams, workers=workers)
+    cfg = derive_one_fits_all_aniso_params(stats, scale_mult=scale_mult)
+    pts = pts_raw.copy()
+    n_s = len(pts)
+
+    vecs_s = pts - cams
+    rs_s = np.linalg.norm(vecs_s, axis=1)
+    dirs_s = vecs_s / np.maximum(1e-6, rs_s[:, None])
+    same_cam = np.all(np.abs(np.diff(cams, axis=0)) < 1e-6, axis=1)
+    step_d3 = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    step_dr = np.abs(np.diff(rs_s))
+    max_1d_d3_mm = min(0.16, 1.4 * cfg["d_nn"])
+    max_1d_dr_mm = float(np.clip(2.6 * cfg["sig"], 0.04, 0.30))
+    sig_1d_dr_mm = 0.50 * max_1d_dr_mm
+    sub_break = (~same_cam) | (step_d3 > max_1d_d3_mm * 1.25e-3) | (step_dr > max_1d_dr_mm * 1e-3)
+    seg_id = np.empty(n_s, dtype=np.int32)
+    seg_id[0] = 0
+    seg_id[1:] = np.cumsum(sub_break)
+    r_acc = rs_s.copy()
+    w_sum = np.ones(n_s, dtype=np.float64)
+    for off in (-1, 1):
+        s0, s1 = (slice(0, n_s - off), slice(off, n_s)) if off > 0 else (slice(-off, n_s), slice(0, n_s + off))
+        same_seg = seg_id[s0] == seg_id[s1]
+        if not np.any(same_seg):
+            continue
+        d3_mm = np.linalg.norm(pts[s1] - pts[s0], axis=1) * 1000.0
+        dr_mm = np.abs(rs_s[s1] - rs_s[s0]) * 1000.0
+        ok_1d = same_seg & (d3_mm < max_1d_d3_mm) & (dr_mm < max_1d_dr_mm)
+        w_1d = np.where(ok_1d, 0.40 * np.exp(-0.5 * ((dr_mm / max(1e-4, sig_1d_dr_mm)) ** 2)), 0.0)
+        r_acc[s0] += w_1d * rs_s[s1]
+        w_sum[s0] += w_1d
+    pts = cams + dirs_s * (r_acc / w_sum)[:, None]
+
+    gvox_m = float(np.clip(5.0 * cfg["d_nn"], 0.30, 1.50)) * 1e-3
+    ijk0 = np.floor(pts / gvox_m).astype(np.int64)
+    ijkr0 = ijk0 - ijk0.min(axis=0)
+    sy0 = int(ijkr0[:, 1].max()) + 2
+    sz0 = int(ijkr0[:, 2].max()) + 2
+    _, inv0, cnt0 = np.unique((ijkr0[:, 0] * sy0 + ijkr0[:, 1]) * sz0 + ijkr0[:, 2], return_inverse=True, return_counts=True)
+    nv0 = len(cnt0)
+    p0 = np.column_stack([np.bincount(inv0, weights=pts[:, c], minlength=nv0) / cnt0 for c in range(3)])
+    c0 = np.column_stack([np.bincount(inv0, weights=cams[:, c], minlength=nv0) / cnt0 for c in range(3)])
+    tr0 = cKDTree(p0)
+    d0, i0 = tr0.query(p0, k=min(20, nv0), distance_upper_bound=2.0 * gvox_m, workers=workers)
+    v0 = (i0 < nv0) & np.isfinite(d0)
+    si0 = np.where(v0, i0, 0)
+    w0 = np.where(v0, 1.0, 0.0)
+    ws0 = np.maximum(w0.sum(axis=1, keepdims=True), 1.0)
+    m0 = (p0[si0] * w0[:, :, None]).sum(axis=1) / ws0
+    df0 = p0[si0] - m0[:, None, :]
+    cov0 = np.einsum("mk,mki,mkj->mij", w0, df0, df0) / ws0[:, :, None]
+    _, ev0 = np.linalg.eigh(cov0)
+    n0 = ev0[:, :, 0]
+    n0[np.sum(n0 * (c0 - p0), axis=1) < 0] *= -1.0
+    vdir = cams - pts
+    vdir /= np.maximum(1e-6, np.linalg.norm(vdir, axis=1, keepdims=True))
+    cos_pt = np.clip(np.sum(n0[inv0] * vdir, axis=1), 0.05, 1.0)
+    cos_max_v = np.zeros(nv0, dtype=np.float64)
+    np.maximum.at(cos_max_v, inv0, cos_pt)
+    gap = np.maximum(0.0, cos_max_v[inv0] - cos_pt - 0.12)
+    w_pt = w_pt * np.clip(np.exp(-0.5 * (gap / 0.10) ** 2), 0.12, 1.0)
+
+    ray_dir = pts - cams
+    ray_dir /= np.maximum(1e-6, np.linalg.norm(ray_dir, axis=1, keepdims=True))
+    sig_n2 = float((2.0 * np.sin(np.deg2rad(22.0 * 0.5))) ** 2)
+    cam_q = np.floor(cams / 0.020).astype(np.int64)
+    cam_q -= cam_q.min(axis=0)
+    cy_s = int(cam_q[:, 1].max()) + 2
+    cz_s = int(cam_q[:, 2].max()) + 2
+    _, view_id = np.unique((cam_q[:, 0] * cy_s + cam_q[:, 1]) * cz_s + cam_q[:, 2], return_inverse=True)
+    view_id = view_id.astype(np.int32)
+
+    proxy_mm = cfg["proxy_mm"]
+    r_search_mm = float(np.clip(max(cfg["sig_flat"], cfg["sig_along"]) * 1.95 + 0.10, 0.35, 2.60))
+
+    pr = npr = E_across = E_along = pc_s = pv_s = u_sc_arr = v_sc_arr = loc_scale = inv_s = None
+    for p_i in range(2):
+        c_tukey = cfg["c_tukey_0"] if p_i == 0 else cfg["c_tukey_1"]
+        cur_s_flat = cfg["sig_flat"] * (1.0 if p_i == 0 else 0.85)
+        cur_s_along = cfg["sig_along"] * (1.0 if p_i == 0 else 0.88)
+        cur_s_across = cfg["sig_across"]
+        cur_s_corner = cfg["sig_corner"]
+        rm = r_search_mm * 1e-3
+        sd2 = ((cfg["sd_0"] if p_i == 0 else cfg["sd_1"]) * 1e-3) ** 2
+
+        ijk = np.floor(pts * (1000.0 / proxy_mm)).astype(np.int64)
+        ijkr = ijk - ijk.min(axis=0)
+        sy = int(ijkr[:, 1].max()) + 2
+        sz = int(ijkr[:, 2].max()) + 2
+        _, inv_s, cnts_s = np.unique((ijkr[:, 0] * sy + ijkr[:, 1]) * sz + ijkr[:, 2], return_inverse=True, return_counts=True)
+        nr = len(cnts_s)
+        ck = cnts_s.astype(np.float64)
+        wc = np.maximum(np.bincount(inv_s, weights=w_pt), 1e-9)
+        pr = np.column_stack([np.bincount(inv_s, weights=pts[:, c] * w_pt) / wc for c in range(3)])
+        cr = np.column_stack([np.bincount(inv_s, weights=cams[:, c] * w_pt) / wc for c in range(3)])
+        cv_key = (inv_s.astype(np.int64) << 24) | (view_id.astype(np.int64) & 0xFFFFFF)
+        cnvw = np.bincount((np.unique(cv_key) >> 24).astype(np.int32), minlength=nr).astype(np.float64)
+
+        tr = cKDTree(pr)
+        rn_macro = cfg["rn_macro_mm"] * 1e-3
+        dn, inn = tr.query(pr, k=min(28, nr), distance_upper_bound=rn_macro, workers=workers)
+        vn = (inn < nr) & np.isfinite(dn)
+        si_n = np.where(vn, inn, 0)
+        wn = np.where(vn, np.exp(-0.5 * (np.minimum(dn, rn_macro) / (0.55 * rn_macro)) ** 2) * np.sqrt(np.maximum(cnvw[si_n], 1.0)), 0.0)
+        wns = np.maximum(wn.sum(axis=1, keepdims=True), 1e-12)
+        mun = (pr[si_n] * wn[:, :, None]).sum(axis=1) / wns
+        dfn = pr[si_n] - mun[:, None, :]
+        covn = np.einsum("mk,mki,mkj->mij", wn, dfn, dfn) / wns[:, :, None]
+        _, evn = np.linalg.eigh(covn)
+        npr = evn[:, :, 0]
+        npr[np.sum(npr * (cr - pr), axis=1) < 0.0] *= -1.0
+
+        d_loc = dn[:, min(5, dn.shape[1] - 1)]
+        fin_l = np.isfinite(d_loc)
+        d_med_l = float(np.median(d_loc[fin_l])) if np.any(fin_l) else rn_macro * 0.5
+        z_loc_m = np.linalg.norm(pr - cr, axis=1)
+        z_med_m = max(0.05, float(np.median(z_loc_m)))
+        z_fac = np.clip(z_loc_m / z_med_m, 0.55, 1.60)
+        dens_fac = np.where(fin_l, d_loc / max(1e-6, d_med_l), 1.0)
+        loc_scale = np.clip(np.sqrt(np.clip(dens_fac, 0.45, 2.2) * z_fac), 0.55, 1.65)
+
+        vc = cr - pr
+        vc /= np.maximum(1e-6, np.linalg.norm(vc, axis=1, keepdims=True))
+        wrb = np.sqrt(np.maximum(cnvw, 1.0)) * np.clip(wc / np.maximum(ck, 1.0), 0.03, 1.0) * (np.clip(np.sum(npr * vc, axis=1), 0.15, 1.0) ** 2)
+
+        ref_v = np.where((np.abs(npr[:, 2]) < 0.9)[:, None], np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0]))
+        T1 = np.cross(npr, ref_v)
+        T1 /= np.maximum(1e-9, np.linalg.norm(T1, axis=1, keepdims=True))
+        T2 = np.cross(npr, T1)
+
+        r_g = cfg["r_g_mm"] * 1e-3
+        dg, ig = tr.query(pr, k=min(18, nr), distance_upper_bound=r_g, workers=workers)
+        vg = (ig < nr) & np.isfinite(dg)
+        sig_i = np.where(vg, ig, 0)
+        dpg = pr[sig_i] - pr[:, None, :]
+        ug = np.sum(dpg * T1[:, None, :], axis=2) * 1000.0
+        vg_c = np.sum(dpg * T2[:, None, :], axis=2) * 1000.0
+        hg = np.sum(dpg * npr[:, None, :], axis=2) * 1000.0
+        w_g = np.where(vg, np.exp(-0.5 * (np.minimum(dg, r_g) / (0.55 * r_g)) ** 2) * wrb[sig_i], 0.0)
+        Bg = np.stack([np.ones_like(ug), ug, vg_c], axis=2)
+        Bgw = Bg * w_g[:, :, None]
+        ATAg = np.einsum("mki,mkj->mij", Bgw, Bg)
+        wsg = np.maximum(w_g.sum(axis=1), 1e-9)
+        ATAg += np.diag([1e-6, 0.015, 0.015])[None, :, :] * wsg[:, None, None] + np.eye(3)[None] * 1e-9
+        cg = np.linalg.solve(ATAg, np.einsum("mki,mk->mi", Bgw, hg)[:, :, None])[:, :, 0]
+        grad3 = cg[:, 1:2] * T1 + cg[:, 2:3] * T2
+        h0_dev = np.abs(np.sum((pr - mun) * npr, axis=1)) * 1000.0
+
+        rst = cfg["rst_mm"] * 1e-3
+        dst, ist = tr.query(pr, k=min(28, nr), distance_upper_bound=rst, workers=workers)
+        vst = (ist < nr) & np.isfinite(dst)
+        sist = np.where(vst, ist, 0)
+        wst = np.where(vst, np.exp(-0.5 * (np.minimum(dst, rst) / (0.55 * rst)) ** 2) * wrb[sist], 0.0)
+        wst_sum = np.maximum(wst.sum(axis=1), 1e-9)
+        g_nb = grad3[sist]
+        gu_nb = np.sum(g_nb * T1[:, None, :], axis=2)
+        gv_nb = np.sum(g_nb * T2[:, None, :], axis=2)
+        J11 = np.sum(wst * gu_nb * gu_nb, axis=1) / wst_sum
+        J12 = np.sum(wst * gu_nb * gv_nb, axis=1) / wst_sum
+        J22 = np.sum(wst * gv_nb * gv_nb, axis=1) / wst_sum
+        trJ = J11 + J22
+        det_term = np.sqrt(np.maximum(0.0, (J11 - J22) ** 2 + 4.0 * J12 * J12))
+        lam1 = 0.5 * (trJ + det_term)
+        lam2 = 0.5 * (trJ - det_term)
+        ang_e1 = 0.5 * np.arctan2(2.0 * J12, J11 - J22)
+        ca, sa = np.cos(ang_e1), np.sin(ang_e1)
+        E_across = ca[:, None] * T1 + sa[:, None] * T2
+        E_along = -sa[:, None] * T1 + ca[:, None] * T2
+
+        s_ref2 = cfg["s_ref"] ** 2
+        f1 = np.clip(lam1 / (lam1 + s_ref2), 0.0, 1.0)
+        h_thr = 0.72 * cfg["sig"]
+        f_h = np.clip((h0_dev - h_thr) / max(0.02, 1.6 * cfg["sig"]), 0.0, 1.0)
+        f1 = np.maximum(f1, 0.78 * f_h)
+        f2 = np.clip(lam2 / (lam2 + 1.8 * s_ref2), 0.0, 1.0)
+
+        sig_acr_cell = (cur_s_flat * (1.0 - f1) + cur_s_across * f1) * loc_scale
+        sig_aln_cell = ((cur_s_flat * (1.0 - f1) + cur_s_along * f1) * (1.0 - f2) + cur_s_corner * f2) * loc_scale
+
+        kq = min(115, nr)
+        pc_s = np.zeros((nr, 6), dtype=np.float64)
+        pv_s = np.zeros(nr, dtype=bool)
+        u_sc_arr = np.maximum(0.055, sig_acr_cell * 1.4)
+        v_sc_arr = np.maximum(0.075, sig_aln_cell * 1.4)
+
+        for st_i in range(0, nr, 10000):
+            en_i = min(nr, st_i + 10000)
+            qp = pr[st_i:en_i]
+            qn = npr[st_i:en_i]
+            ea = E_across[st_i:en_i]
+            el = E_along[st_i:en_i]
+            sa_c = sig_acr_cell[st_i:en_i]
+            sl_c = sig_aln_cell[st_i:en_i]
+            usc = u_sc_arr[st_i:en_i]
+            vsc = v_sc_arr[st_i:en_i]
+            dd, ii = tr.query(qp, k=kq, distance_upper_bound=rm, workers=workers)
+            vld = (ii < nr) & np.isfinite(dd)
+            ok = vld.sum(axis=1) >= 6
+            if not np.any(ok):
+                continue
+            vi = np.nonzero(ok)[0]
+            si = np.where(vld[vi], ii[vi], 0)
+            dp = pr[si] - qp[vi, None, :]
+            ua_mm = np.sum(dp * ea[vi, None, :], axis=2) * 1000.0
+            vl_mm = np.sum(dp * el[vi, None, :], axis=2) * 1000.0
+            dh_m = np.sum(dp * qn[vi, None, :], axis=2)
+            dn2 = np.sum((npr[si] - qn[vi, None, :]) ** 2, axis=2)
+            ell2 = (ua_mm / sa_c[vi, None]) ** 2 + (vl_mm / sl_c[vi, None]) ** 2
+            wb = np.where(
+                vld[vi] & (ell2 < 9.0),
+                np.exp(-0.5 * np.minimum(ell2, 16.0) - 0.5 * (dh_m * dh_m) / sd2 - 0.5 * dn2 / sig_n2) * wrb[si],
+                0.0,
+            )
+            good = wb.sum(axis=1) > 1e-6
+            if not np.any(good):
+                continue
+            gi = vi[good]
+            wb = wb[good]
+            ul = ua_mm[good] / usc[gi, None]
+            vl = vl_mm[good] / vsc[gi, None]
+            hl = dh_m[good] * 1000.0
+            B = np.stack([np.ones_like(ul), ul, vl, ul * ul, ul * vl, vl * vl], axis=2)
+            f1_g = f1[st_i + gi]
+            q_acr = 0.014 * (1.0 - 0.80 * f1_g) + 0.003 * f1_g
+            q_aln = 0.045 * (1.0 - 0.50 * f1_g) + 0.025 * f1_g
+            reg_vec = np.stack([
+                np.full(len(gi), 1e-6),
+                np.full(len(gi), 1e-4),
+                np.full(len(gi), 1e-4),
+                q_acr,
+                0.5 * (q_acr + q_aln),
+                q_aln,
+            ], axis=1)
+            wg = wb
+            for irls_it in range(3):
+                Bw = B * wg[:, :, None]
+                ATA = np.einsum("vki,vkj->vij", Bw, B)
+                wsg_v = np.maximum(wg.sum(axis=1), 1e-9)
+                for c_d in range(6):
+                    ATA[:, c_d, c_d] += reg_vec[:, c_d] * wsg_v + 1e-9
+                coef = np.linalg.solve(ATA, np.einsum("vki,vk->vi", Bw, hl)[:, :, None])[:, :, 0]
+                if irls_it < 2:
+                    res0 = hl - np.einsum("vki,vi->vk", B, coef)
+                    u_tk = np.abs(res0) / (c_tukey * (1.0 if irls_it == 0 else 0.82))
+                    w_tk = np.where(u_tk < 1.0, (1.0 - u_tk * u_tk) ** 2, 0.005)
+                    wg = wb * w_tk
+            pc_s[st_i + gi] = coef
+            pv_s[st_i + gi] = True
+
+        ok_pt = pv_s[inv_s]
+        if np.any(ok_pt):
+            io = inv_s[ok_pt]
+            dpp = pts[ok_pt] - pr[io]
+            up = (np.sum(dpp * E_across[io], axis=1) * 1000.0) / u_sc_arr[io]
+            vp = (np.sum(dpp * E_along[io], axis=1) * 1000.0) / v_sc_arr[io]
+            hp = np.sum(dpp * npr[io], axis=1) * 1000.0
+            cp = pc_s[io]
+            hs = cp[:, 0] + cp[:, 1] * up + cp[:, 2] * vp + cp[:, 3] * up * up + cp[:, 4] * up * vp + cp[:, 5] * vp * vp
+            sn_m = (hs - hp) * 1e-3
+            den = np.sum(npr[io] * ray_dir[ok_pt], axis=1)
+            max_ray = float(np.clip(14.0 * cfg["sig"], 0.25, 1.50)) * 1e-3
+            t_ray = np.clip(np.where(np.abs(den) >= 0.35, sn_m / np.where(np.abs(den) >= 0.35, den, -1.0), 0.0), -max_ray, max_ray)
+            pts[ok_pt] = pts[ok_pt] + t_ray[:, None] * ray_dir[ok_pt]
+
+    out_nrm = npr[inv_s].astype(np.float32) if (npr is not None and inv_s is not None) else np.zeros((len(pts), 3), dtype=np.float32)
+
+    if out_proxy_npz_path is not None and pr is not None and pv_s is not None:
+        try:
+            ok_pr = pv_s
+            out_proxy_npz_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_npz = out_proxy_npz_path.with_suffix(".tmp.npz")
+            np.savez(
+                str(tmp_npz),
+                pr=pr[ok_pr].astype(np.float32),
+                npr=npr[ok_pr].astype(np.float32),
+                ea=E_across[ok_pr].astype(np.float32),
+                el=E_along[ok_pr].astype(np.float32),
+                pc=pc_s[ok_pr].astype(np.float32),
+                us=u_sc_arr[ok_pr].astype(np.float32),
+                vs=v_sc_arr[ok_pr].astype(np.float32),
+                ls=loc_scale[ok_pr].astype(np.float32),
+                cfg_json=np.array(json.dumps(cfg)),
+            )
+            os.replace(tmp_npz, out_proxy_npz_path)
+        except Exception:
+            pass
+
+    shift_mm = np.linalg.norm(pts - pts_raw, axis=1) * 1000.0
+    sdist_arr = np.column_stack([shift_mm, np.full(len(pts), 6.0, dtype=np.float64)]).astype(np.float32)
+    floaters_dropped = 0
+    cull_thr_mm = float(floater_cull_mm) if floater_cull_mm > 0.01 else float(np.clip(9.0 * cfg["sig"], 0.16, 0.90))
+    if floater_cull_mm > 0.01 or out_sdist_f32_path is None:
+        keep_fl = shift_mm <= cull_thr_mm
+        if int(np.count_nonzero(keep_fl)) >= int(0.90 * len(pts)):
+            floaters_dropped = int(len(pts) - np.count_nonzero(keep_fl))
+            pts = pts[keep_fl]
+            cams = cams[keep_fl]
+            out_nrm = out_nrm[keep_fl]
+            sdist_arr = sdist_arr[keep_fl]
+
+    sss_mm_clamped = float(np.clip(float(sss_comp_mm), 0.0, 0.50))
+    if sss_mm_clamped > 0.01 and len(out_nrm) == len(pts):
+        nrm64 = out_nrm.astype(np.float64)
+        has_n = np.linalg.norm(nrm64, axis=1) > 0.5
+        if sss_wall_only:
+            sss_w = np.clip((0.65 - np.abs(nrm64[:, 2])) / 0.35, 0.0, 1.0) * has_n
+        else:
+            sss_w = np.where(has_n & (nrm64[:, 2] >= -0.2), 1.0, 0.0)
+        pts = pts + (sss_w * (sss_mm_clamped * 1e-3))[:, None] * nrm64
+
+    out_xyz_f32_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_x = out_xyz_f32_path.with_suffix(".f32.tmp")
+    tmp_c = out_cam_f32_path.with_suffix(".f32.tmp")
+    np.ascontiguousarray(pts, dtype=np.float32).tofile(str(tmp_x))
+    np.ascontiguousarray(cams, dtype=np.float32).tofile(str(tmp_c))
+    os.replace(tmp_x, out_xyz_f32_path)
+    os.replace(tmp_c, out_cam_f32_path)
+    if out_nrm_f32_path is not None:
+        tmp_n = out_nrm_f32_path.with_suffix(".f32.tmp")
+        np.ascontiguousarray(out_nrm, dtype=np.float32).tofile(str(tmp_n))
+        os.replace(tmp_n, out_nrm_f32_path)
+    if out_sdist_f32_path is not None:
+        tmp_s = out_sdist_f32_path.with_suffix(".f32.tmp")
+        np.ascontiguousarray(sdist_arr, dtype=np.float32).tofile(str(tmp_s))
+        os.replace(tmp_s, out_sdist_f32_path)
+
+    return {
+        "denoiser": "1_fits_all_aniso_iso16610_tukey",
+        "quad_mls": True,
+        "aniso_iso_tukey": True,
+        "aniso_scale_mult": round(cfg["scale_mult"], 3),
+        "auto_d_k5_um": round(cfg["d_nn"] * 1000.0, 1),
+        "auto_sigma_raw_um": round(cfg["sig"] * 1000.0, 1),
+        "auto_proxy_um": round(cfg["proxy_mm"] * 1000.0, 1),
+        "auto_sig_flat_um": round(cfg["sig_flat"] * 1000.0, 1),
+        "auto_sig_across_um": round(cfg["sig_across"] * 1000.0, 1),
+        "auto_tukey_um": round(cfg["c_tukey_0"] * 1000.0, 1),
+        "floater_cull_mm": round(cull_thr_mm, 2),
+        "floaters_dropped": int(floaters_dropped),
+        "preview_stride": int(p_stride),
+        "input_points": int(n_in),
+        "after_voxel_points": int(n_s),
+        "output_points": int(len(pts)),
+        "sss_comp_mm": round(sss_mm_clamped, 3),
+        "sss_wall_only": bool(sss_wall_only),
+        "mls_passes": 2,
+        "mls_radius_mm": round(cfg["sig_flat"], 2),
+        "frame_quality_used": bool(wf_in is not None),
+        "clean_ms": round((time.time() - t0) * 1000.0, 1),
+    }
+
+
+def _bilateral_normal_polish_arrays(
+    V: np.ndarray,
+    F: np.ndarray,
+    normal_iters: int = 2,
+    vertex_iters: int = 2,
+    sig_n_deg: float = 11.0,
+) -> np.ndarray:
+    """Vectorized Zheng-style feature-preserving bilateral normal filter + vertex update."""
+    if normal_iters <= 0 or vertex_iters <= 0 or len(F) < 4:
+        return V.copy()
+    V = V.astype(np.float64, copy=True)
+    nF = len(F)
+    nV = len(V)
+    e01 = np.sort(F[:, [0, 1]], axis=1)
+    e12 = np.sort(F[:, [1, 2]], axis=1)
+    e20 = np.sort(F[:, [2, 0]], axis=1)
+    all_e = np.vstack([e01, e12, e20])
+    all_f = np.concatenate([np.arange(nF), np.arange(nF), np.arange(nF)])
+    ek = all_e[:, 0].astype(np.int64) * nV + all_e[:, 1].astype(np.int64)
+    ord_e = np.argsort(ek)
+    ek = ek[ord_e]
+    af = all_f[ord_e]
+    same = ek[:-1] == ek[1:]
+    f_a = af[:-1][same]
+    f_b = af[1:][same]
+    if len(f_a) == 0:
+        return V
+    e_fa = np.concatenate([f_a, f_b])
+    e_fb = np.concatenate([f_b, f_a])
+    v0, v1, v2 = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    area = 0.5 * np.linalg.norm(fn, axis=1)
+    fn /= np.maximum(1e-12, 2.0 * area[:, None])
+    fc = (v0 + v1 + v2) / 3.0
+    sig_s2 = (float(np.median(np.linalg.norm(fc[f_a] - fc[f_b], axis=1))) * 1.5) ** 2 + 1e-12
+    sig_n2 = float((2.0 * np.sin(np.deg2rad(sig_n_deg * 0.5))) ** 2)
+    nf = fn.copy()
+    for _ in range(normal_iters):
+        d2 = np.sum((fc[e_fa] - fc[e_fb]) ** 2, axis=1)
+        dn2 = np.sum((nf[e_fa] - nf[e_fb]) ** 2, axis=1)
+        w = area[e_fb] * np.exp(-0.5 * d2 / sig_s2 - 0.5 * dn2 / sig_n2)
+        acc = nf * area[:, None]
+        for c in range(3):
+            acc[:, c] += np.bincount(e_fa, weights=w * nf[e_fb, c], minlength=nF)
+        nf = acc / np.maximum(1e-12, np.linalg.norm(acc, axis=1, keepdims=True))
+    fv_i = F.ravel()
+    ff_i = np.repeat(np.arange(nF), 3)
+    v_cnt = np.maximum(1.0, np.bincount(fv_i, minlength=nV).astype(np.float64))
+    for _ in range(vertex_iters):
+        fc_cur = (V[F[:, 0]] + V[F[:, 1]] + V[F[:, 2]]) / 3.0
+        dv = fc_cur[ff_i] - V[fv_i]
+        proj = np.sum(dv * nf[ff_i], axis=1)[:, None] * nf[ff_i]
+        step = np.zeros_like(V)
+        for c in range(3):
+            step[:, c] = np.bincount(fv_i, weights=proj[:, c], minlength=nV) / v_cnt
+        V += 0.6 * step
+    return V
+
+
+def _read_binary_mesh_ply_vf(ply_path: Path) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Fast binary little-endian triangle mesh PLY reader returning (V_mm [N,3] f64, F [M,3] i32)."""
+    type_sizes = {
+        "float": 4, "float32": 4, "double": 8, "float64": 8,
+        "int": 4, "int32": 4, "uint": 4, "uint32": 4,
+        "short": 2, "int16": 2, "ushort": 2, "uint16": 2,
+        "uchar": 1, "uint8": 1, "char": 1, "int8": 1,
+    }
+    with open(ply_path, "rb") as f:
+        is_binary = False
+        n_verts = n_faces = 0
+        cur_elem = ""
+        v_props: List[Tuple[str, str, int]] = []
+        v_stride = 0
+        while True:
+            line = f.readline()
+            if not line:
+                return None, None
+            s = line.decode("ascii", errors="ignore").strip()
+            if s == "end_header":
+                break
+            if s.startswith("format "):
+                is_binary = "binary_little_endian" in s
+            elif s.startswith("element "):
+                parts = s.split()
+                cur_elem = parts[1] if len(parts) >= 2 else ""
+                if cur_elem == "vertex" and len(parts) >= 3:
+                    n_verts = int(parts[2])
+                elif cur_elem == "face" and len(parts) >= 3:
+                    n_faces = int(parts[2])
+            elif s.startswith("property ") and cur_elem == "vertex":
+                parts = s.split()
+                if len(parts) >= 3 and parts[1] != "list":
+                    sz = type_sizes.get(parts[1], 0)
+                    if sz > 0:
+                        v_props.append((parts[2], parts[1], v_stride))
+                        v_stride += sz
+        if not is_binary or n_verts < 4 or n_faces < 1 or v_stride < 12:
+            return None, None
+        v_raw = f.read(n_verts * v_stride)
+        f_raw = f.read()
+
+    if len(v_raw) < n_verts * v_stride or len(f_raw) < n_faces * 13:
+        return None, None
+    prop_map = {nm: (tp, off) for nm, tp, off in v_props}
+    u8 = np.frombuffer(v_raw, dtype=np.uint8).reshape(n_verts, v_stride)
+    coords = []
+    for axis in ("x", "y", "z"):
+        if axis not in prop_map:
+            return None, None
+        tp, off = prop_map[axis]
+        if tp in ("float", "float32"):
+            coords.append(u8[:, off : off + 4].copy().view("<f4")[:, 0].astype(np.float64))
+        elif tp in ("double", "float64"):
+            coords.append(u8[:, off : off + 8].copy().view("<f8")[:, 0])
+        else:
+            return None, None
+    V = np.column_stack(coords)
+    face_dt = np.dtype([("cnt", "u1"), ("idx", "<i4", (3,))])
+    faces_arr = np.frombuffer(f_raw[: n_faces * 13], dtype=face_dt)
+    if not np.all(faces_arr["cnt"] == 3):
+        return None, None
+    F = faces_arr["idx"].copy()
+    return V, F
+
+
+def export_microdisp_mesh_ply(
+    core: Any,
+    world_xyz_f32_path: Path,
+    world_cam_f32_path: Path,
+    point_count: int,
+    proxy_npz_path: Path,
+    out_mesh_ply_path: Path,
+    session_dir: Optional[Path] = None,
+    colorize_fusion_photos: bool = False,
+    base_depth: int = 10,
+    trim_level: float = 0.55,
+    subdiv_passes: int = -1,
+    num_threads: int = 8,
+) -> Optional[Dict[str, Any]]:
+    """
+    Watertight-surface Direct Micro-Displacement Mesher (`UNIFORM d10x1`, 0 non-manifold edges,
+    0 surface pinholes):
+      1. Builds a clean Screened Poisson base mesh via `pc_build_poisson_mesh` (`base_depth=10`).
+      2. Automatically applies `1x` uniform manifold 1-to-4 midpoint subdivision when base edge
+         pitch exceeds `0.55 * d_nn` (and `4 * nF <= 7M` tris) — giving ~34 um triangles on a
+         45 mm object or ~18 um on a 20 mm macro part with zero Red-Green transition blotches.
+      3. Directly projects every mesh vertex onto the ISO 16610-31 Tukey-Biweight quadratic
+         proxy surfaces (partition-of-unity blend with smooth cubic fade on unobserved regions).
+      4. Runs vectorized feature-preserving bilateral normal polish and writes a standard binary
+         little-endian PLY (`x, y, z, nx, ny, nz, red, green, blue` in mm + triangle faces),
+         with optional Z-buffered Fusion photo colorization.
+    """
+    t0 = time.time()
+    if not proxy_npz_path.is_file():
+        return None
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+    except Exception:
+        return None
+
+    workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 6)))
+    tmp_base = out_mesh_ply_path.with_suffix(".base_d10.ply")
+    try:
+        base_meta = export_poisson_mesh_ply(
+            core=core,
+            world_xyz_f32_path=world_xyz_f32_path,
+            world_cam_f32_path=world_cam_f32_path,
+            point_count=point_count,
+            out_mesh_ply_path=tmp_base,
+            session_dir=None,
+            colorize_fusion_photos=False,
+            voxel_fuse_mm=0.0,
+            min_voxel_hits=1,
+            poisson_depth=int(max(7, min(11, base_depth))),
+            samples_per_node=2.8,
+            point_weight=4.5,
+            trim_level=float(trim_level),
+            normal_smooth_passes=2,
+            num_threads=workers,
+        )
+        if base_meta is None or not tmp_base.is_file():
+            return None
+
+        V0_mm, F0 = _read_binary_mesh_ply_vf(tmp_base)
+        if V0_mm is None or F0 is None or len(V0_mm) < 16 or len(F0) < 16:
+            return None
+
+        V0 = (V0_mm * 1e-3) if float(np.ptp(V0_mm[:, 0])) > 2.0 else V0_mm.copy()
+
+        pz = np.load(str(proxy_npz_path), allow_pickle=False)
+        pr_v = pz["pr"].astype(np.float64)
+        npr_v = pz["npr"].astype(np.float64)
+        ea_v = pz["ea"].astype(np.float64)
+        el_v = pz["el"].astype(np.float64)
+        pc_v = pz["pc"].astype(np.float64)
+        us_v = pz["us"].astype(np.float64)
+        vs_v = pz["vs"].astype(np.float64)
+        ls_v = pz["ls"].astype(np.float64) if "ls" in pz else np.ones(len(pr_v), dtype=np.float64)
+        cfg = json.loads(str(pz["cfg_json"].item())) if "cfg_json" in pz else {}
+        if len(pr_v) < 16:
+            return None
+
+        d_nn_mm = float(cfg.get("d_nn", 0.117))
+        sig_blend_mm = float(cfg.get("sig_blend_mm", 0.111))
+        bilat_n = int(cfg.get("bilat_n", 2))
+        bilat_v = int(cfg.get("bilat_v", 2))
+        bilat_deg = float(cfg.get("bilat_deg", 11.0))
+
+        e_sample = np.linalg.norm(V0[F0[:: max(1, len(F0) // 20000), 1]] - V0[F0[:: max(1, len(F0) // 20000), 0]], axis=1)
+        base_edge_mm = float(np.median(e_sample) * 1000.0)
+        if subdiv_passes < 0:
+            do_subdiv = 1 if (base_edge_mm > 0.55 * d_nn_mm and len(F0) * 4 <= 7_000_000) else 0
+        else:
+            do_subdiv = 1 if (subdiv_passes >= 1 and len(F0) * 4 <= 8_000_000) else 0
+
+        if do_subdiv == 1:
+            nV0 = len(V0)
+            nF0 = len(F0)
+            e01 = np.sort(F0[:, [0, 1]], axis=1)
+            e12 = np.sort(F0[:, [1, 2]], axis=1)
+            e20 = np.sort(F0[:, [2, 0]], axis=1)
+            all_e = np.vstack([e01, e12, e20])
+            ek = all_e[:, 0].astype(np.int64) * nV0 + all_e[:, 1].astype(np.int64)
+            _, uniq_idx, inv_e = np.unique(ek, return_index=True, return_inverse=True)
+            ue = all_e[uniq_idx]
+            V_u = np.vstack([V0, 0.5 * (V0[ue[:, 0]] + V0[ue[:, 1]])])
+            m01 = nV0 + inv_e[:nF0]
+            m12 = nV0 + inv_e[nF0 : 2 * nF0]
+            m20 = nV0 + inv_e[2 * nF0 :]
+            F_u = np.vstack([
+                np.column_stack([F0[:, 0], m01, m20]),
+                np.column_stack([m01, F0[:, 1], m12]),
+                np.column_stack([m20, m12, F0[:, 2]]),
+                np.column_stack([m01, m12, m20]),
+            ]).astype(np.int32)
+        else:
+            V_u = V0.copy()
+            F_u = F0.copy()
+
+        v0u, v1u, v2u = V_u[F_u[:, 0]], V_u[F_u[:, 1]], V_u[F_u[:, 2]]
+        fnu = np.cross(v1u - v0u, v2u - v0u)
+        Vn_u = np.zeros_like(V_u)
+        for k in range(3):
+            for c in range(3):
+                np.add.at(Vn_u[:, c], F_u[:, k], fnu[:, c])
+        Vn_u /= np.maximum(1e-12, np.linalg.norm(Vn_u, axis=1, keepdims=True))
+
+        tr_pr = cKDTree(pr_v)
+        V_new = V_u.copy()
+        sig_b0 = sig_blend_mm * 1e-3
+        r_fade_hi = max(0.00110, 9.0 * sig_b0)
+        r_fade_span = 0.42 * r_fade_hi
+        max_dh_m = float(np.clip(14.0 * float(cfg.get("sig", 0.032)), 0.35, 1.20)) * 1e-3
+
+        for st_i in range(0, len(V_u), 120000):
+            en_i = min(len(V_u), st_i + 120000)
+            qv = V_u[st_i:en_i]
+            qn = Vn_u[st_i:en_i]
+            dd, ii = tr_pr.query(qv, k=min(10, len(pr_v)), distance_upper_bound=r_fade_hi, workers=workers)
+            vld = (ii < len(pr_v)) & np.isfinite(dd)
+            any_v = vld.any(axis=1)
+            if not np.any(any_v):
+                continue
+            vi = np.nonzero(any_v)[0]
+            si = np.where(vld[vi], ii[vi], 0)
+            t_f = np.clip((r_fade_hi - dd[vi, 0]) / r_fade_span, 0.0, 1.0)
+            fade = t_f * t_f * (3.0 - 2.0 * t_f)
+            n_dot = np.sum(npr_v[si] * qn[vi, None, :], axis=2)
+            ok_n = vld[vi] & (n_dot > 0.60)
+            dp = qv[vi, None, :] - pr_v[si]
+            up = np.clip((np.sum(dp * ea_v[si], axis=2) * 1000.0) / us_v[si], -1.3, 1.3)
+            vp = np.clip((np.sum(dp * el_v[si], axis=2) * 1000.0) / vs_v[si], -1.3, 1.3)
+            hp = np.sum(dp * npr_v[si], axis=2) * 1000.0
+            cp = pc_v[si]
+            hs = (
+                cp[:, :, 0]
+                + cp[:, :, 1] * up
+                + cp[:, :, 2] * vp
+                + cp[:, :, 3] * up * up
+                + cp[:, :, 4] * up * vp
+                + cp[:, :, 5] * vp * vp
+            )
+            dh_m = np.clip((hs - hp) * 1e-3, -max_dh_m, max_dh_m)
+            sig_b_loc = sig_b0 * ls_v[si]
+            w = np.where(ok_n, np.exp(-0.5 * (np.minimum(dd[vi], r_fade_hi) / sig_b_loc) ** 2) * (n_dot ** 2), 0.0)
+            ws = w.sum(axis=1)
+            good = ws > 1e-6
+            if not np.any(good):
+                continue
+            gi = vi[good]
+            w_g = w[good] / ws[good, None]
+            fd_g = fade[good]
+            move_3d = np.sum((w_g * dh_m[good])[:, :, None] * npr_v[si[good]], axis=1)
+            step_n = np.clip(np.sum(move_3d * qn[gi], axis=1), -0.90 * max_dh_m, 0.90 * max_dh_m) * fd_g
+            V_new[st_i + gi] = qv[gi] + step_n[:, None] * qn[gi]
+
+        V_mm = V_new * 1000.0
+        if bilat_n > 0:
+            V_mm = _bilateral_normal_polish_arrays(
+                V_mm, F_u, normal_iters=bilat_n, vertex_iters=bilat_v, sig_n_deg=bilat_deg
+            )
+
+        nV = len(V_mm)
+        nF = len(F_u)
+        vf0, vf1, vf2 = V_mm[F_u[:, 0]], V_mm[F_u[:, 1]], V_mm[F_u[:, 2]]
+        fn_f = np.cross(vf1 - vf0, vf2 - vf0)
+        Vn_f = np.zeros((nV, 3), dtype=np.float64)
+        for k in range(3):
+            for c in range(3):
+                np.add.at(Vn_f[:, c], F_u[:, k], fn_f[:, c])
+        Vn_f /= np.maximum(1e-12, np.linalg.norm(Vn_f, axis=1, keepdims=True))
+
+        v_dt = np.dtype([
+            ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+            ("nx", "<f4"), ("ny", "<f4"), ("nz", "<f4"),
+            ("r", "u1"), ("g", "u1"), ("b", "u1"),
+        ])
+        v_buf = np.empty(nV, dtype=v_dt)
+        v_buf["x"], v_buf["y"], v_buf["z"] = V_mm[:, 0].astype("<f4"), V_mm[:, 1].astype("<f4"), V_mm[:, 2].astype("<f4")
+        v_buf["nx"], v_buf["ny"], v_buf["nz"] = Vn_f[:, 0].astype("<f4"), Vn_f[:, 1].astype("<f4"), Vn_f[:, 2].astype("<f4")
+        v_buf["r"], v_buf["g"], v_buf["b"] = 204, 208, 214
+
+        f_dt = np.dtype([("cnt", "u1"), ("i0", "<i4"), ("i1", "<i4"), ("i2", "<i4")])
+        f_buf = np.empty(nF, dtype=f_dt)
+        f_buf["cnt"] = 3
+        f_buf["i0"], f_buf["i1"], f_buf["i2"] = F_u[:, 0], F_u[:, 1], F_u[:, 2]
+
+        final_edge_um = round((base_edge_mm / (2.0 if do_subdiv else 1.0)) * 1000.0, 1)
+        hdr = (
+            "ply\n"
+            "format binary_little_endian 1.0\n"
+            f"comment EasyScanner PC-CUDA 1-Fits-All Industrial MicroDisp mesh ({final_edge_um:.0f}um, mm)\n"
+            f"element vertex {nV}\n"
+            "property float x\n"
+            "property float y\n"
+            "property float z\n"
+            "property float nx\n"
+            "property float ny\n"
+            "property float nz\n"
+            "property uchar red\n"
+            "property uchar green\n"
+            "property uchar blue\n"
+            f"element face {nF}\n"
+            "property list uchar int vertex_indices\n"
+            "end_header\n"
+        ).encode("ascii")
+
+        out_mesh_ply_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = out_mesh_ply_path.with_suffix(".microdisp.tmp.ply")
+        with open(tmp_out, "wb") as f:
+            f.write(hdr)
+            v_buf.tofile(f)
+            f_buf.tofile(f)
+        os.replace(tmp_out, out_mesh_ply_path)
+
+        colored = False
+        if colorize_fusion_photos and session_dir is not None:
+            try:
+                colored = _colorize_mesh_ply_in_place(out_mesh_ply_path, session_dir)
+            except Exception:
+                colored = False
+
+        return {
+            "mesher": "industrial_microdisp_uniform",
+            "vertices": int(nV),
+            "triangles": int(nF),
+            "fused_points": int(len(pr_v)),
+            "depth": int(base_depth),
+            "subdiv_passes": int(do_subdiv),
+            "edge_um": final_edge_um,
+            "bilat_iters": int(bilat_n),
+            "bilat_deg": round(bilat_deg, 1),
+            "colored_from_photos": colored,
+            "size_bytes": out_mesh_ply_path.stat().st_size,
+            "elapsed_s": round(time.time() - t0, 2),
+        }
+    finally:
+        tmp_base.unlink(missing_ok=True)

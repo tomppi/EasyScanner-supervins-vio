@@ -377,15 +377,49 @@ internal fun MainActivity.syncLaserStraightnessOverlay() {
     if (!isBindingReady) return
     val suppressLaser = shouldSuppressLaser()
     val inCalib = !expert && readiness.isCalibStep(wizard.step)
+    val inScan = !expert && (wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY)
     val liveMeshActive = isLiveMeshReady && liveMesh.active
-    b.overlay.showLaserStraightness = !suppressLaser &&
-        !fullRigCalibActive &&
+    val commonGuard = !fullRigCalibActive &&
         !focusCurveActive &&
         !pdafCalibActive &&
         !calibActive &&
-        !liveMeshActive &&
+        !liveMeshActive
+    b.overlay.showLaserStraightness = !suppressLaser &&
+        commonGuard &&
         (inCalib || (expert && mode == Mode.LASER))
+    b.overlay.showHorizonRollIndicator = commonGuard &&
+        splatSession == null &&
+        (inScan || inCalib || (expert && (mode == Mode.LASER || mode == Mode.SCAN)))
     b.overlay.hasStereoRigForStraightness = stereoRig != null && st.stereoLaserEnabled
+}
+
+internal fun MainActivity.registerHorizonRollSensor(on: Boolean) {
+    horizonGravityListener?.let { l -> horizonSensors?.unregisterListener(l) }
+    horizonGravityListener = null
+    if (!on) {
+        if (isBindingReady) b.overlay.resetHorizonRoll()
+        return
+    }
+    val sm = getSystemService(android.hardware.SensorManager::class.java) ?: return
+    horizonSensors = sm
+    val grav = sm.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY)
+    val sensor = grav ?: sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER) ?: return
+    val isRawAccel = (grav == null)
+    val l = object : android.hardware.SensorEventListener {
+        override fun onSensorChanged(e: android.hardware.SensorEvent) {
+            if (!isBindingReady || !b.overlay.showHorizonRollIndicator) return
+            val rot = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                display?.rotation ?: android.view.Surface.ROTATION_0
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay?.rotation ?: android.view.Surface.ROTATION_0
+            }
+            b.overlay.updateHorizonGravity(e.values[0], e.values[1], e.values[2], rot, isRawAccel)
+        }
+        override fun onAccuracyChanged(s: android.hardware.Sensor?, a: Int) {}
+    }
+    horizonGravityListener = l
+    sm.registerListener(l, sensor, android.hardware.SensorManager.SENSOR_DELAY_UI)
 }
 
 internal fun MainActivity.banner(text: String?) {
@@ -1252,12 +1286,16 @@ internal fun MainActivity.renderWizard() {
             val photoSession = if (open) activeFusionPhotos else preScanPhotoSession
             val hdCount = photoSession?.savedCount ?: 0
             val hdTag = if (hdCount > 0) " · $hdCount HD photos" else ""
+            val focusSkipped = processor.focusSkippedFrames
+            val focusSkipTag = if (focusSkipped > 0) " · $focusSkipped AF skipped" else ""
             val line1 = when {
                 open && scanOpening -> "Starting Fusion scan…"
                 open && rangePausedByApp ->
                     "Paused (out of range · move to $loCm–$hiCm cm to resume) · $recFrames sweeps$hdTag ($skipped skipped)"
+                open && capturingNow && processor.focusGateHolding ->
+                    "Focus settling (skipping capture) · $recFrames sweeps$hdTag$focusSkipTag"
                 open && capturingNow ->
-                    "Fusion capturing · $recFrames sweeps$hdTag · $laserPts pts/frame"
+                    "Fusion capturing · $recFrames sweeps$hdTag · $laserPts pts/frame$focusSkipTag"
                 open -> "Paused · $recFrames sweeps$hdTag recorded"
                 autoBoxStage == AutoBoxStage.LASER_MARKING -> {
                     val ms = processor.laserBoxMarker.latest

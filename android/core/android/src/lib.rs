@@ -23,10 +23,13 @@ use scan_algo::laser::YuvFrame;
 
 use engine::Engine;
 
-// Re-export cached Wide YUV staging copy symbol so `libsupervins_jni.so` (`GpuLaserRidge`)
-// can copy straight from `GpuLaserPass1`'s `HOST_CACHED` Vulkan 1.3 buffer via `dlsym` instead
+// Re-export cached Wide YUV staging symbols so `libsupervins_jni.so` (`GpuLaserRidge` /
+// high-res zero-copy ridge) can read straight from `GpuLaserPass1`'s `HOST_CACHED` Vulkan 1.3
+// buffer via `dlopen("libeasyscanner_core.so", RTLD_NOLOAD | RTLD_LAZY)` + `dlsym` instead
 // of performing a second uncached Camera2 gralloc read every laser frame.
+pub use scan_algo::gpu_laser::easyscan_borrow_cached_wide_yuv;
 pub use scan_algo::gpu_laser::easyscan_copy_cached_wide_yuv;
+pub use scan_algo::gpu_laser::easyscan_gpu_classify_ridge_hi;
 
 /// Run `f`, turning an `Err` or a panic into a Java `RuntimeException`.
 fn guard<'l, R>(env: &mut JNIEnv<'l>, fallback: R, f: impl FnOnce(&mut JNIEnv<'l>) -> Result<R, String>) -> R {
@@ -265,6 +268,20 @@ pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetL
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLaserRoiDepthMm<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    handle: jlong,
+    z_min_mm: jdouble,
+    z_max_mm: jdouble,
+) {
+    guard(&mut env, (), |_| {
+        unsafe { engine(handle) }?.set_next_laser_roi_depth_mm(z_min_mm, z_max_mm);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLiveIntrinsics<'l>(
     mut env: JNIEnv<'l>,
@@ -296,6 +313,19 @@ pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetL
 ) {
     guard(&mut env, (), |_| {
         unsafe { engine(handle) }?.set_laser_plane(nx, ny, nz, d_mm, active != 0);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetSuppressSavedLaserPlane<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    handle: jlong,
+    suppress: jboolean,
+) {
+    guard(&mut env, (), |_| {
+        unsafe { engine(handle) }?.set_suppress_saved_laser_plane(suppress != 0);
         Ok(())
     })
 }
@@ -433,6 +463,19 @@ pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetL
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetLaserRoiDepthMm<'l>(
+    env: JNIEnv<'l>,
+    cls: JClass<'l>,
+    handle: jlong,
+    z_min_mm: jdouble,
+    z_max_mm: jdouble,
+) {
+    Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLaserRoiDepthMm(
+        env, cls, handle, z_min_mm, z_max_mm,
+    )
+}
+
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetLiveIntrinsics<'l>(
     env: JNIEnv<'l>,
@@ -463,6 +506,18 @@ pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetL
 ) {
     Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLaserPlane(
         env, cls, handle, nx, ny, nz, d_mm, active,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetSuppressSavedLaserPlane<'l>(
+    env: JNIEnv<'l>,
+    cls: JClass<'l>,
+    handle: jlong,
+    suppress: jboolean,
+) {
+    Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetSuppressSavedLaserPlane(
+        env, cls, handle, suppress,
     )
 }
 

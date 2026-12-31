@@ -812,6 +812,9 @@ class LaserAfSpotTracker(
         internal var order = IntArray(0)
         internal val stackLo = IntArray(64)
         internal val stackHi = IntArray(64)
+        internal val nativeOutF = FloatArray(9)
+        internal val nativeOutW = DoubleArray(3)
+        internal val nativeOutI = IntArray(3)
 
         internal fun ensure(minCap: Int, needWorld: Boolean) {
             if (xs.size < minCap) {
@@ -854,6 +857,17 @@ class LaserAfSpotTracker(
 
     companion object {
         private val threadScratch = ThreadLocal.withInitial { DetectScratch() }
+        private val hasNativeAfDetector: Boolean by lazy {
+            try {
+                NativeLib.hasSuperVins
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        private val NATIVE_SOURCE_TAGS = arrayOf(
+            "", "BOX+TBL", "BOX_FLAT", "PLANE", "STUB",
+            "FALLBACK", "FLAT", "BREAK", "FG_CORE", "CONCAVE", "TBL",
+        )
         /** Elapsed time without a valid 3D laser reading before warning the user that Laser AF lost tracking. */
         const val LASER_LOST_WARN_MS = 1500L
         /** Diopter drop threshold for a big distant jump (e.g. 25 cm / 4.0 D -> 33+ cm / <= 3.1 D). */
@@ -892,8 +906,13 @@ class LaserAfSpotTracker(
 
         /** Per-frame re-anchored foreground height threshold above table/background plane (metres). */
         const val FOREGROUND_HEIGHT_MIN_M = 0.0045
+        /** Pre-scan table foreground floor (metres) after linear table-tilt subtraction. */
+        private const val TABLE_FG_HEIGHT_MIN_M = 0.0050
+        private const val TABLE_FG_PEAK_EXTRA_M = 0.0010
+        private const val REANCHOR_WIDE_BAND_M = 0.025
         private const val REANCHOR_BAND_M = 0.012
         private const val REANCHOR_MIN_PTS = 25
+        private const val TABLE_TILT_MAX_SLOPE = 0.08
         private const val BOX_AF_PAD_XY_M = 0.005
         private const val BOX_AF_PAD_Z_M = 0.010
         private const val FG_CLUSTER_EDGE_MAX = 0.78
@@ -963,6 +982,73 @@ class LaserAfSpotTracker(
             if (!fx.isFinite() || !fy.isFinite() || fx <= 10.0 || fy <= 10.0) return null
             if (frameW <= 0 || frameH <= 0) return null
 
+            // High-res (> 2048): run bit-exact native C++ port to eliminate 10-15 ms pre-scan
+            // RANSAC and 1.3-2.5 ms rec=1 Kotlin loops while keeping <= 2048 100% untouched.
+            if (max(frameW, frameH) > 2048 && hasNativeAfDetector) {
+                val sb = scratchBuf ?: threadScratch.get()!!
+                val outF = sb.nativeOutF
+                val outW = sb.nativeOutW
+                val outI = sb.nativeOutI
+                val hit = NativeLib.nativeDetectLaserAfBreakHi(
+                    laserCamMm = laserCamMm,
+                    pointCount = pointCount,
+                    fx = fx, fy = fy, cx = cx, cy = cy,
+                    frameW = frameW, frameH = frameH,
+                    maxDiopters = maxDiopters, maxDepthM = maxDepthM,
+                    preferredDiopters = preferredDiopters,
+                    hasWorldPose = worldPose != null,
+                    worldPoseR9 = worldPose?.r,
+                    worldPoseT3 = worldPose?.t,
+                    hasScanBox = scanBox != null,
+                    boxWx = scanBox?.wx ?: 0.0,
+                    boxWy = scanBox?.wy ?: 0.0,
+                    boxWz = scanBox?.wz ?: 0.0,
+                    boxHalfX = scanBox?.halfX ?: 0.0,
+                    boxHalfY = scanBox?.halfY ?: 0.0,
+                    boxHalfZ = scanBox?.halfZ ?: 0.0,
+                    boxYawRad = scanBox?.yawRad ?: 0.0,
+                    hasPreScanTable = preScanTable != null,
+                    tblNx = preScanTable?.nx ?: 0.0,
+                    tblNy = preScanTable?.ny ?: 0.0,
+                    tblNz = preScanTable?.nz ?: 0.0,
+                    tblD = preScanTable?.d ?: 0.0,
+                    hasOnlinePlane = onlinePlane != null,
+                    plNx = onlinePlane?.nx ?: 0.0,
+                    plNy = onlinePlane?.ny ?: 0.0,
+                    plNz = onlinePlane?.nz ?: 0.0,
+                    plD = onlinePlane?.d ?: 0.0,
+                    allowFlatFallbackWhenBoxEmpty = allowFlatFallbackWhenBoxEmpty,
+                    outFloats9 = outF,
+                    outWorld3 = outW,
+                    outInts3 = outI,
+                )
+                if (!hit) return null
+                val mode = when (outI[0]) {
+                    1 -> DetectionMode.OBJECT_BREAK
+                    2 -> DetectionMode.FLAT_LINE
+                    else -> DetectionMode.NONE
+                }
+                val tagIdx = outI[2]
+                val tag = if (tagIdx in NATIVE_SOURCE_TAGS.indices) NATIVE_SOURCE_TAGS[tagIdx] else ""
+                return SpotReading(
+                    diopters = outF[0],
+                    distanceM = outF[1],
+                    pointCount = outI[1],
+                    readU = outF[2],
+                    readV = outF[3],
+                    mode = mode,
+                    spanU0 = outF[4],
+                    spanV0 = outF[5],
+                    spanU1 = outF[6],
+                    spanV1 = outF[7],
+                    maxProtrusionMm = outF[8],
+                    worldX = outW[0],
+                    worldY = outW[1],
+                    worldZ = outW[2],
+                    sourceTag = tag,
+                )
+            }
+
             val sb = scratchBuf ?: threadScratch.get()!!
             sb.ensure(pointCount, needWorld = worldPose != null)
             val maxZMm = maxDepthM.coerceIn(0.25f, 2.50f) * 1000.0
@@ -1022,59 +1108,132 @@ class LaserAfSpotTracker(
             val meanAllEdgeFrac = sumAllEdgeFrac / n
             val scratch = sb.scratch
 
-            // ── Path A: Movable / Boxed Mode (3D Scan Box + Per-Frame Re-Anchored Pre-Scan Table) ──
-            if (wxs != null && wys != null && wzs != null && scanBox != null && preScanTable != null) {
+            // ── Path A: Pre-Scan Table Lock (with or without 3D Scan Box) ──
+            // Fits a robust 1D linear height baseline `h_bg(s) = m_h * (s - s0) + b_h` to the
+            // pre-scanned table stripe so BOTH vertical VIO Z-drift (±25 mm) AND roll/pitch tilt
+            // drift (up to ±4.5 deg across a wide desk) cancel to ~1 mm, preventing bare desk sweeps
+            // from ever hijacking focus away from the object!
+            if (wxs != null && wys != null && wzs != null && preScanTable != null) {
                 val hRaw = sb.hRaw
-                var tblCandN = 0
+                var wideN = 0
                 for (k in 0 until n) {
                     val h = preScanTable.planeHeightMeters(wxs[k], wys[k], wzs[k])
                     hRaw[k] = h
-                    if (abs(h) <= REANCHOR_BAND_M) {
-                        scratch[tblCandN++] = h
+                    if (abs(h) <= REANCHOR_WIDE_BAND_M) {
+                        scratch[wideN++] = h
                     }
                 }
-                // Per-frame 35th percentile re-anchor cancels ±4–6 mm live VIO vertical Z drift!
-                val hFloor = if (tblCandN >= REANCHOR_MIN_PTS) {
-                    scratch.sort(0, tblCandN)
-                    scratch[((tblCandN - 1) * 35) / 100]
+                val h0 = if (wideN >= REANCHOR_MIN_PTS) {
+                    scratch.sort(0, wideN)
+                    scratch[((wideN - 1) * 30) / 100]
                 } else 0.0
 
-                val cYaw = if (scanBox.yawRad != 0.0) cos(scanBox.yawRad) else 1.0
-                val sYaw = if (scanBox.yawRad != 0.0) sin(scanBox.yawRad) else 0.0
-                val hxLim = scanBox.halfX + BOX_AF_PAD_XY_M
-                val hyLim = scanBox.halfY + BOX_AF_PAD_XY_M
-                val hzLim = scanBox.halfZ + BOX_AF_PAD_Z_M
+                val tblIdx = sb.protIdx
+                val tblW = sb.protByPt
+                var tblN = 0
+                var sumSm = 0.0
+                for (k in 0 until n) {
+                    if (abs(hRaw[k] - h0) <= REANCHOR_BAND_M) {
+                        tblIdx[tblN] = k
+                        tblW[tblN] = 1.0
+                        sumSm += ss[k] * 0.001
+                        tblN++
+                    }
+                }
+                var s0 = 0.0
+                var mH = 0.0
+                var bH = h0
+                var tblMad = 0.0005
+                if (tblN >= REANCHOR_MIN_PTS) {
+                    s0 = sumSm / tblN
+                    for (iter in 0 until 3) {
+                        var sw = 0.0
+                        var su = 0.0
+                        var sh = 0.0
+                        var suu = 0.0
+                        var suh = 0.0
+                        for (i in 0 until tblN) {
+                            val k = tblIdx[i]
+                            val u = ss[k] * 0.001 - s0
+                            val h = hRaw[k]
+                            val w = tblW[i]
+                            sw += w
+                            su += w * u
+                            sh += w * h
+                            suu += w * u * u
+                            suh += w * u * h
+                        }
+                        val det = sw * suu - su * su
+                        if (det > 1e-10 && sw > 1e-9) {
+                            mH = ((sw * suh - su * sh) / det).coerceIn(-TABLE_TILT_MAX_SLOPE, TABLE_TILT_MAX_SLOPE)
+                            bH = (sh - mH * su) / sw
+                        } else if (sw > 1e-9) {
+                            mH = 0.0
+                            bH = sh / sw
+                        }
+                        for (i in 0 until tblN) {
+                            val k = tblIdx[i]
+                            val u = ss[k] * 0.001 - s0
+                            scratch[i] = abs(hRaw[k] - (mH * u + bH))
+                        }
+                        scratch.sort(0, tblN)
+                        val mad = max(0.0005, scratch[tblN / 2])
+                        tblMad = mad
+                        if (iter < 2) {
+                            for (i in 0 until tblN) {
+                                val k = tblIdx[i]
+                                val u = ss[k] * 0.001 - s0
+                                val res = hRaw[k] - (mH * u + bH)
+                                tblW[i] = if (res > 2.5 * mad) 0.05 else 1.0 / max(mad, abs(res))
+                            }
+                        }
+                    }
+                }
+                val fgThreshM = max(TABLE_FG_HEIGHT_MIN_M, min(0.012, 4.5 * tblMad))
+                val fgPeakMinM = fgThreshM + TABLE_FG_PEAK_EXTRA_M
+
+                val cYaw = if (scanBox != null && scanBox.yawRad != 0.0) cos(scanBox.yawRad) else 1.0
+                val sYaw = if (scanBox != null && scanBox.yawRad != 0.0) sin(scanBox.yawRad) else 0.0
+                val hxLim = if (scanBox != null) scanBox.halfX + BOX_AF_PAD_XY_M else 0.0
+                val hyLim = if (scanBox != null) scanBox.halfY + BOX_AF_PAD_XY_M else 0.0
+                val hzLim = if (scanBox != null) scanBox.halfZ + BOX_AF_PAD_Z_M else 0.0
                 val fgIdx = sb.idxA
                 var fgN = 0
+                var maxFgHAdj = 0.0
                 val inBoxIdx = if (allowFlatFallbackWhenBoxEmpty) sb.idxB else null
                 var inBoxN = 0
                 for (k in 0 until n) {
                     if (edgeFracs[k] > FG_CLUSTER_EDGE_MAX) continue
-                    val dz = wzs[k] - scanBox.wz
-                    if (abs(dz) > hzLim) continue
-                    val dx = wxs[k] - scanBox.wx
-                    val dy = wys[k] - scanBox.wy
-                    val lx = cYaw * dx + sYaw * dy
-                    val ly = -sYaw * dx + cYaw * dy
-                    if (abs(lx) > hxLim || abs(ly) > hyLim) continue
+                    if (scanBox != null) {
+                        val dz = wzs[k] - scanBox.wz
+                        if (abs(dz) > hzLim) continue
+                        val dx = wxs[k] - scanBox.wx
+                        val dy = wys[k] - scanBox.wy
+                        val lx = cYaw * dx + sYaw * dy
+                        val ly = -sYaw * dx + cYaw * dy
+                        if (abs(lx) > hxLim || abs(ly) > hyLim) continue
+                    }
                     if (inBoxIdx != null) inBoxIdx[inBoxN++] = k
-                    if (hRaw[k] - hFloor >= FOREGROUND_HEIGHT_MIN_M) {
+                    val hAdj = hRaw[k] - (mH * (ss[k] * 0.001 - s0) + bH)
+                    if (hAdj >= fgThreshM) {
                         fgIdx[fgN++] = k
+                        if (hAdj > maxFgHAdj) maxFgHAdj = hAdj
                     }
                 }
-                if (fgN >= 6) {
+                if (fgN >= 6 && maxFgHAdj >= fgPeakMinM) {
                     val reading = selectBestForegroundCluster(
                         candIdx = fgIdx, candN = fgN, minClusterSize = 6,
                         ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs,
                         wxs = wxs, wys = wys, wzs = wzs, sb = sb,
                         preferredDiopters = preferredDiopters,
                         nearK = 1.0, continuityTolD = 0.75, continuityBonus = 1.45,
-                        zPercentile = 0.40, maxDiopters = maxDiopters, sourceTag = "BOX+TBL",
+                        zPercentile = 0.40, maxDiopters = maxDiopters,
+                        sourceTag = if (scanBox != null) "BOX+TBL" else "TBL",
                     )
                     if (reading != null) return reading
                 }
-                // Off-object (swept onto empty table or outside box): return null so update()
-                // engages VIO 3D world-point hold — unless scanning an ultra-thin flat coin/PCB!
+                // Off-object (swept onto pre-scanned bare table or outside box): return null so
+                // update() engages VIO 3D world-point hold — unless scanning an ultra-thin flat coin/PCB!
                 if (allowFlatFallbackWhenBoxEmpty && inBoxIdx != null && inBoxN >= 6) {
                     return buildMiddleWeightedReading(
                         indices = inBoxIdx, count = inBoxN,

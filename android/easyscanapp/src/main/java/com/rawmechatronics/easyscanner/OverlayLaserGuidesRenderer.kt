@@ -14,13 +14,166 @@ import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import com.rawmechatronics.easyscanner.FrameResult.Layer
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 import com.rawmechatronics.easyscanner.OverlayView.RigDualPreviewSnapshot
+
+/**
+ * Pure-Kotlin horizon roll calculator (unit-testable on JVM).
+ *
+ * Computes the signed clockwise camera roll angle (`rollCwDeg`, degrees) relative to true gravity
+ * horizon across arbitrary pitch angles (e.g. tilted 0–75° down at a desk) and display rotations.
+ * Returns `Float.NaN` when looking nearly straight down/up (`inPlane / |g| < MIN_IN_PLANE_RATIO`)
+ * where horizontal roll around the vertical axis is geometrically undefined.
+ */
+internal object HorizonRollCalculator {
+    /** Within ±1.5° of true horizontal = LEVEL LOCKED (emerald green). */
+    const val LEVEL_LOCK_DEG = 1.5f
+    /** Within ±4.0° = near level (cyan); beyond 4.0° = tilted (amber). */
+    const val NEAR_LEVEL_DEG = 4.0f
+    /** Suppresses roll indicator within ~12.7° of straight-down nadir / straight-up zenith. */
+    const val MIN_IN_PLANE_RATIO = 0.22f
+    /** Visual wing rotation clamp so the level bars never collide with top/bottom HUD. */
+    const val MAX_VISUAL_TILT_DEG = 40.0f
+
+    fun computeRollCwDeg(gx: Float, gy: Float, gz: Float, displayRotation: Int): Float {
+        if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) return Float.NaN
+        val sx: Float
+        val sy: Float
+        when (displayRotation) {
+            Surface.ROTATION_90 -> {
+                sx = -gy; sy = gx
+            }
+            Surface.ROTATION_180 -> {
+                sx = -gx; sy = -gy
+            }
+            Surface.ROTATION_270 -> {
+                sx = gy; sy = -gx
+            }
+            else -> {
+                sx = gx; sy = gy
+            }
+        }
+        val gMag = sqrt(sx * sx + sy * sy + gz * gz)
+        if (!gMag.isFinite() || gMag < 1.0f) return Float.NaN
+        val inPlane = hypot(sx, sy)
+        if (!inPlane.isFinite() || inPlane < MIN_IN_PLANE_RATIO * gMag) return Float.NaN
+        return Math.toDegrees(atan2(-sx.toDouble(), sy.toDouble())).toFloat()
+    }
+
+    /** Wraps shortest angular delta `(next - prev)` into `[-180, +180]` and applies EMA smoothing. */
+    fun smoothRollDeg(prevDeg: Float, nextDeg: Float, alpha: Float = 0.28f): Float {
+        if (!nextDeg.isFinite()) return Float.NaN
+        if (!prevDeg.isFinite()) return nextDeg
+        var d = (nextDeg - prevDeg) % 360f
+        if (d > 180f) d -= 360f
+        if (d < -180f) d += 360f
+        var out = prevDeg + alpha * d
+        if (out > 180f) out -= 360f
+        if (out < -180f) out += 360f
+        return out
+    }
+}
+
+/**
+ * Draws a slim DSLR/drone-style artificial horizon roll-lock indicator centered in the viewfinder
+ * (split open in the middle so the AF reticle and live laser stay unobstructed). Snaps to crisp
+ * emerald green within ±1.5° of true horizontal so the user can keep a consistent level wrist while
+ * sweeping or aligning a wide-baseline laser. Zero per-frame heap allocations.
+ */
+internal fun OverlayView.drawHorizonRollIndicator(canvas: Canvas) {
+    val rollDeg = horizonRollCwDeg
+    if (!rollDeg.isFinite() || width <= 0 || height <= 0) return
+
+    val cx = if (!previewScreenRect.isEmpty) previewScreenRect.centerX() else width * 0.5f
+    val cy = if (!previewScreenRect.isEmpty) previewScreenRect.centerY() else height * 0.5f
+    val absRoll = abs(rollDeg)
+    val locked = absRoll <= HorizonRollCalculator.LEVEL_LOCK_DEG
+    val accent = when {
+        locked -> Color.rgb(34, 229, 139)
+        absRoll <= HorizonRollCalculator.NEAR_LEVEL_DEG -> Color.rgb(56, 189, 248)
+        else -> Color.rgb(245, 158, 11)
+    }
+
+    val innerR = 28f * dp
+    val wingOuterR = 50f * dp
+    val refInnerR = 54f * dp
+    val refOuterR = 64f * dp
+    val notchH = 4.0f * dp
+
+    // 1. Fixed horizontal reference brackets (tint emerald when level-locked).
+    horizonRefPaint.color = if (locked) Color.argb(235, 34, 229, 139) else Color.argb(175, 226, 232, 240)
+    canvas.drawLine(cx - refOuterR, cy, cx - refInnerR, cy, horizonHaloPaint)
+    canvas.drawLine(cx + refInnerR, cy, cx + refOuterR, cy, horizonHaloPaint)
+    canvas.drawLine(cx - refInnerR, cy - notchH, cx - refInnerR, cy + notchH, horizonHaloPaint)
+    canvas.drawLine(cx + refInnerR, cy - notchH, cx + refInnerR, cy + notchH, horizonHaloPaint)
+
+    canvas.drawLine(cx - refOuterR, cy, cx - refInnerR, cy, horizonRefPaint)
+    canvas.drawLine(cx + refInnerR, cy, cx + refOuterR, cy, horizonRefPaint)
+    canvas.drawLine(cx - refInnerR, cy - notchH, cx - refInnerR, cy + notchH, horizonRefPaint)
+    canvas.drawLine(cx + refInnerR, cy - notchH, cx + refInnerR, cy + notchH, horizonRefPaint)
+
+    // 2. Dynamic tilting artificial-horizon wings (snap visually flat when locked within ±1.5°).
+    val visualDeg = if (locked) {
+        0f
+    } else {
+        rollDeg.coerceIn(-HorizonRollCalculator.MAX_VISUAL_TILT_DEG, HorizonRollCalculator.MAX_VISUAL_TILT_DEG)
+    }
+    val rad = Math.toRadians(visualDeg.toDouble())
+    val c = cos(rad).toFloat()
+    val s = sin(rad).toFloat()
+    // World horizon tilts counter-clockwise (-rollDeg) on screen (+Y down -> dy = -s * r).
+    val lx0 = cx - c * wingOuterR; val ly0 = cy + s * wingOuterR
+    val lx1 = cx - c * innerR; val ly1 = cy + s * innerR
+    val rx0 = cx + c * innerR; val ry0 = cy - s * innerR
+    val rx1 = cx + c * wingOuterR; val ry1 = cy - s * wingOuterR
+
+    horizonWingPaint.color = accent
+    horizonWingPaint.strokeWidth = (if (locked) 2.8f else 2.2f) * dp
+    canvas.drawLine(lx0, ly0, lx1, ly1, horizonHaloPaint)
+    canvas.drawLine(rx0, ry0, rx1, ry1, horizonHaloPaint)
+    canvas.drawLine(lx0, ly0, lx1, ly1, horizonWingPaint)
+    canvas.drawLine(rx0, ry0, rx1, ry1, horizonWingPaint)
+
+    // 3. Compact cached degree readout beside the right outer bracket (zero per-frame string allocs).
+    val tenths = (rollDeg * 10f).roundToInt()
+    val labelKey = if (locked) Int.MIN_VALUE else tenths
+    if (labelKey != lastHorizonLabelKey) {
+        lastHorizonLabelKey = labelKey
+        lastHorizonLabel = if (locked) {
+            "0° ✓"
+        } else {
+            val v = tenths * 0.1f
+            if (v > 0f) String.format(java.util.Locale.US, "+%.1f°", v)
+            else String.format(java.util.Locale.US, "%.1f°", v)
+        }
+    }
+    val label = lastHorizonLabel
+    val tw = horizonTextPaint.measureText(label)
+    val padH = 5.5f * dp
+    val bh = 16.5f * dp
+    val bw = tw + padH * 2f
+    val bx = (cx + refOuterR + 6f * dp).coerceAtMost((width - bw - 6f * dp).coerceAtLeast(6f * dp))
+    val by = cy - bh * 0.5f
+    horizonPillRect.set(bx, by, bx + bw, by + bh)
+    horizonPillBorderPaint.color = accent
+    horizonTextPaint.color = accent
+    canvas.drawRoundRect(horizonPillRect, bh * 0.5f, bh * 0.5f, horizonPillBgPaint)
+    canvas.drawRoundRect(horizonPillRect, bh * 0.5f, bh * 0.5f, horizonPillBorderPaint)
+    val fm = horizonTextPaint.fontMetrics
+    val textY = horizonPillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+    canvas.drawText(label, horizonPillRect.centerX(), textY, horizonTextPaint)
+}
 
 /**
  * Compact non-intrusive HUD warning pill rendered ONLY during active recording when

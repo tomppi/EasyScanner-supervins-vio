@@ -171,4 +171,111 @@ class FusionPreviewStatsTest {
             ),
         )
     }
+
+    @Test
+    fun coarseVoxelCloudDeduplicatesRepeatedSweepsAndPersistsForFullScan() {
+        val cloud = CoarseVoxelCloud(voxelSizeM = 0.0035f, maxVoxels = 1024)
+        val stage = FloatArray(1024 * 3)
+
+        // Simulate 200 dense 4K sweeps (600,000 raw pts) back-and-forth over the same 10 cm x 3.5 cm patch.
+        val patchPts = FloatArray(200 * 3)
+        for (i in 0 until 200) {
+            patchPts[i * 3] = -0.05f + (i / 199f) * 0.10f // 100 mm span (~29 voxels at 3.5 mm)
+            patchPts[i * 3 + 1] = 0.02f
+            patchPts[i * 3 + 2] = 0.30f
+        }
+        val firstAdded = cloud.ingest(patchPts, outNewFloats = stage)
+        assertTrue("100 mm stripe at 3.5 mm pitch should produce ~29 unique voxels (got $firstAdded)", firstAdded in 28..31)
+        assertEquals(firstAdded, cloud.count)
+        assertEquals("first-hit world coordinates preserved", patchPts[0], cloud.pointsXyz[0], 1e-6f)
+        assertEquals("staged output matches newly added voxel", patchPts[0], stage[0], 1e-6f)
+
+        // Re-sweeping the exact same patch 200 more times with sub-mm jitter adds ZERO new voxels.
+        for (pass in 0 until 200) {
+            val jitter = FloatArray(patchPts.size)
+            for (i in 0 until 200) {
+                jitter[i * 3] = patchPts[i * 3] + 0.0001f * ((pass % 3) - 1)
+                jitter[i * 3 + 1] = patchPts[i * 3 + 1] + 0.0002f
+                jitter[i * 3 + 2] = patchPts[i * 3 + 2] - 0.0002f
+            }
+            val added = cloud.ingest(jitter, outNewFloats = stage)
+            assertTrue("repeat pass $pass should add at most minor boundary voxels (got $added)", added <= 2)
+        }
+        assertTrue("total voxels stay tiny (~30) even after 40k+ raw points (got ${cloud.count})", cloud.count <= 35)
+        assertEquals(200 * 201, cloud.totalSeenPoints)
+
+        // Non-finite points are safely skipped; negative world coords hash cleanly.
+        val badAndNeg = floatArrayOf(
+            Float.NaN, 0f, 0.3f,
+            Float.POSITIVE_INFINITY, 0f, 0.3f,
+            -1.25f, -0.80f, -0.45f,
+            -1.2505f, -0.8005f, -0.4505f, // same 3.5 mm cell as previous
+        )
+        val addedNeg = cloud.ingest(badAndNeg, outNewFloats = stage)
+        assertEquals("only 1 unique finite negative voxel added", 1, addedNeg)
+        assertEquals(-1.25f, stage[0], 1e-6f)
+
+        // Reset clears in O(1) and allows re-inserting previously occupied voxels.
+        cloud.reset()
+        assertEquals(0, cloud.count)
+        assertEquals(0, cloud.totalSeenPoints)
+        assertEquals(firstAdded, cloud.ingest(patchPts, outNewFloats = stage))
+    }
+
+    @Test
+    fun coarseVoxelCloudRespectsMaxCapacityWithoutOverwriting() {
+        val cloud = CoarseVoxelCloud(voxelSizeM = 0.0035f, maxVoxels = 16)
+        val pts = FloatArray(64 * 3)
+        for (i in 0 until 64) {
+            pts[i * 3] = i * 0.01f // 10 mm spacing -> 64 distinct voxels
+            pts[i * 3 + 1] = 0f
+            pts[i * 3 + 2] = 0.25f
+        }
+        val added = cloud.ingest(pts)
+        assertEquals(16, added)
+        assertEquals(16, cloud.count)
+        assertEquals("earliest voxel preserved intact", 0.0f, cloud.pointsXyz[0], 1e-6f)
+        // Further ingestion never exceeds cap or corrupts existing voxels.
+        assertEquals(0, cloud.ingest(pts))
+        assertEquals(16, cloud.count)
+    }
+
+    @Test
+    fun stridedPreviewWorldProjectionCoversFull4KStripeWithoutTruncation() {
+        val n4k = 3000
+        val res = FrameResult(FrameResult.H.LEN + 3 + n4k * 3)
+        res.data[FrameResult.H.LEN] = FrameResult.Layer.LASER_CAM.toFloat()
+        res.data[FrameResult.H.LEN + 1] = 3f
+        res.data[FrameResult.H.LEN + 2] = n4k.toFloat()
+        val off = FrameResult.H.LEN + 3
+        for (i in 0 until n4k) {
+            // Stripe spans x = -120 mm .. +120 mm at z = 300 mm
+            res.data[off + i * 3] = -120f + (i.toFloat() / (n4k - 1)) * 240f
+            res.data[off + i * 3 + 1] = 0f
+            res.data[off + i * 3 + 2] = 300f
+        }
+        res.length = off + n4k * 3
+
+        val identity = RigidPose(
+            r = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            t = doubleArrayOf(0.0, 0.0, 0.0),
+        )
+        val mon = LiveLaserDriftMonitor()
+        val world = mon.projectLaserWorldAndOptionallyFeedDrift(
+            result = res,
+            poseWorldToCam = identity,
+            timestampNs = 1_000_000_000L,
+            scanBox = null,
+            feedDrift = false,
+            wantWorldMeters = true,
+            maxWorldPoints = LiveLaserDriftMonitor.MAX_PREVIEW_WORLD_PTS,
+        )
+        assertNotNull(world)
+        val count = world!!.size / 3
+        assertTrue("bounded preview count <= 320 (got $count)", count in 250..LiveLaserDriftMonitor.MAX_PREVIEW_WORLD_PTS)
+        val firstX = world[0]
+        val lastX = world[(count - 1) * 3]
+        assertEquals("stripe start preserved", -0.12f, firstX, 0.002f)
+        assertTrue("stripe end spans near +120 mm without tail truncation (got $lastX)", lastX >= 0.115f)
+    }
 }

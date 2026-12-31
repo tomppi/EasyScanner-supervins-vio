@@ -307,6 +307,82 @@ fun VioRunner.lockPreScanMapWithGlobalBa(): VioRunner.PreScanBaLockResult {
     )
 }
 
+/** Snapshot metadata returned by [VioRunner.exportPreScanSnapshotForPc]. */
+data class PreScanSnapshotExport(
+    val kfCount: Int,
+    val rebootEpoch: Long,
+    val loopGen: Long,
+)
+
+/** Exports the current live pre-scan keyframes to `ba_snapshot.bin` for PC-CUDA Pre-Scan BA Lock. */
+fun VioRunner.exportPreScanSnapshotForPc(outFile: File): PreScanSnapshotExport? {
+    if (!NativeLib.hasSuperVins || released) return null
+    val guard = LongArray(2)
+    val rl = handleLock.readLock()
+    rl.lock()
+    val kfs = try {
+        val h = vio
+        if (h == 0L) return null
+        outFile.parentFile?.mkdirs()
+        NativeLib.nativeVioExportPreScanSnapshot(h, outFile.absolutePath, guard)
+    } catch (t: Throwable) {
+        Log.w(TAG, "exportPreScanSnapshotForPc failed", t)
+        0
+    } finally {
+        rl.unlock()
+    }
+    if (kfs < 6 || !outFile.isFile) return null
+    return PreScanSnapshotExport(kfCount = kfs, rebootEpoch = guard[0], loopGen = guard[1])
+}
+
+/** Applies a PC-CUDA-solved `ESPL0001` Pre-Scan BA Lock blob directly into live `VioLoopCloser`. */
+fun VioRunner.applyExternalPreScanBaLock(
+    lockBlob: ByteArray,
+    export: PreScanSnapshotExport,
+    pcSummary: String?,
+    jsonReport: String?,
+): VioRunner.PreScanBaLockResult {
+    if (!NativeLib.hasSuperVins || released) {
+        return VioRunner.PreScanBaLockResult(false, 0, 0, "VIO not ready", jsonReport)
+    }
+    val counts = IntArray(2)
+    val rl = handleLock.readLock()
+    rl.lock()
+    val lockedKfs = try {
+        val h = vio
+        if (h == 0L) return VioRunner.PreScanBaLockResult(false, 0, 0, "VIO handle closed", jsonReport)
+        NativeLib.nativeVioApplyExternalPreScanBaLock(
+            h, lockBlob, export.rebootEpoch, export.loopGen, pcSummary, counts,
+        )
+    } catch (t: Throwable) {
+        Log.e(TAG, "applyExternalPreScanBaLock native exception", t)
+        return VioRunner.PreScanBaLockResult(false, 0, 0, t.message ?: t.javaClass.simpleName, jsonReport)
+    } finally {
+        rl.unlock()
+    }
+    val pts = counts[1].coerceAtLeast(0)
+    val ok = lockedKfs > 0
+    if (ok) {
+        baLockedKfCount = lockedKfs
+        baLockedPointCount = pts
+        localMapBaLocked = true
+    }
+    val reason = when {
+        ok -> pcSummary ?: "PC-CUDA Locked $lockedKfs KFs"
+        lockedKfs == -3 -> "VIO restarted during PC solve"
+        lockedKfs == -4 -> "loop map was cleared during PC solve"
+        lockedKfs == -2 -> "corrupt PC lock payload"
+        else -> "PC Pre-Scan BA apply rejected ($lockedKfs)"
+    }
+    return VioRunner.PreScanBaLockResult(
+        accepted = ok,
+        lockedKfs = if (ok) lockedKfs else 0,
+        lockedPoints = if (ok) pts else 0,
+        summary = reason,
+        jsonReport = jsonReport,
+    )
+}
+
 /** Push calibrated (or temporarily disabled) ZUPT thresholds live into SuperVINS & 60 Hz propagation. */
 fun VioRunner.applyZuptConfig(cfg: ZuptCalibration.Config) {
     val eff = cfg.resolved(imuNoiseFloor)

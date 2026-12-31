@@ -35,7 +35,14 @@ from urllib.parse import unquote, urlparse
 
 from calibrate_plane import solve_guided_plane_cuda
 from models import CudaOfflineBaModels, resolve_weights_dir
-from pipeline import NativeCore, ensure_job_mesh_cache, reclean_cloud_live, remesh_job_live, run_reconstruction_job
+from pipeline import (
+    NativeCore,
+    ensure_job_mesh_cache,
+    reclean_cloud_live,
+    remesh_job_live,
+    run_reconstruction_job,
+    solve_prescan_ba_cuda,
+)
 from splat_trainer import HAS_GSPLAT
 
 WORKER_VERSION = "1.3.0"
@@ -190,6 +197,8 @@ class WorkerEngine:
         if self.core is not None:
             if getattr(self.core, "has_global_ba_v2", False):
                 caps.append("global_ba_v2")
+            if getattr(self.core, "has_prescan_ba", False):
+                caps.append("prescan_ba")
             if getattr(self.core, "has_export_clean_v2", False):
                 caps.append("export_clean_v2")
             if getattr(self.core, "has_poisson_mesh", False):
@@ -778,6 +787,44 @@ def make_handler(engine: WorkerEngine):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             parts = [unquote(p) for p in path.split("/") if p]
+
+            if path == "/prescan_ba":
+                if engine.core is None or not getattr(engine.core, "has_prescan_ba", False):
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"ok": False, "error": f"Pre-Scan BA unavailable: {engine.core_error or 'core missing pc_run_prescan_ba'}"},
+                    )
+                    return
+                if not engine.gpu_lock.acquire(blocking=False):
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"ok": False, "error": "PC GPU worker busy with another job"},
+                    )
+                    return
+                ps_id = f"ps_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                ps_dir = engine.work_dir / "prescan_ba" / ps_id
+                snap_path = ps_dir / "ba_snapshot.bin"
+                try:
+                    nbytes = self._read_body_to_file(snap_path)
+                    if nbytes < 256:
+                        raise ValueError(f"Pre-Scan snapshot too small ({nbytes} bytes)")
+                    max_kp = int(self.headers.get("X-Max-Kp") or "1024")
+                    max_kp = max(512, min(1536, max_kp))
+                    result = solve_prescan_ba_cuda(snap_path, engine.core, engine.models, max_kp=max_kp)
+                    print(
+                        f"[pc-worker] PRESCAN_BA OK id={ps_id} kfs={result['locked_kfs']} "
+                        f"live_pts={result['locked_points']} blob={result['blob_bytes']}B "
+                        f"in {result['elapsed_s']}s on {result['gpu']}",
+                        flush=True,
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                except Exception as e:
+                    print(f"[pc-worker] PRESCAN_BA FAILED: {e}\n{traceback.format_exc()}", flush=True)
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
+                finally:
+                    engine.gpu_lock.release()
+                    shutil.rmtree(ps_dir, ignore_errors=True)
+                return
 
             if path == "/calibrate_plane":
                 if engine.core is None:

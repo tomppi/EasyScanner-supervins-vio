@@ -1,6 +1,7 @@
 #include "vio_state.h"
 #include "ba_snapshot_io.h"
 #include "flight_log.h"
+#include "prescan_ba_lock_io.h"
 
 using namespace vio_internal;
 
@@ -793,5 +794,121 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioLockPreScanBa(
                        locked_kfs, locked_pts, res.total_ms * 1e-3,
                        res.init_rms_px, res.final_rms_px, res.scale_ratio,
                        res.max_shift_mm, res.max_rot_deg);
+  return static_cast<jint>(locked_kfs);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioExportPreScanSnapshot(
+    JNIEnv *env, jclass, jlong h, jstring outPathJ, jlongArray outGuard2J) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || st->shutting_down.load(std::memory_order_relaxed) || !st->loop_closer || !outPathJ) {
+    return 0;
+  }
+  const uint32_t epoch_before = st->reboot_epoch_.load(std::memory_order_acquire);
+  const uint64_t loop_gen_before = st->loop_closer->resetGen();
+  auto snap = st->loop_closer->exportGlobalBaSnapshot(
+      st->cfg.fx, st->cfg.fy, st->cfg.cx, st->cfg.cy, st->cfg.width, st->cfg.height,
+      st->cfg.k1, st->cfg.k2, st->cfg.p1, st->cfg.p2,
+      st->stereo_active && st->cfg.has_cam1_intrinsics,
+      st->cfg.cam1_fx, st->cfg.cam1_fy, st->cfg.cam1_cx, st->cfg.cam1_cy,
+      st->cfg.cam1_k1, st->cfg.cam1_k2, st->cfg.cam1_p1, st->cfg.cam1_p2);
+  if (!snap || snap->kfs.size() < 6) {
+    return 0;
+  }
+
+  const char *cpath = env->GetStringUTFChars(outPathJ, nullptr);
+  if (!cpath || cpath[0] == '\0') {
+    if (cpath) env->ReleaseStringUTFChars(outPathJ, cpath);
+    return 0;
+  }
+  const std::string path(cpath);
+  env->ReleaseStringUTFChars(outPathJ, cpath);
+
+  const size_t n_kfs = snap->kfs.size();
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = supervins::ba_snapshot_io::saveSnapshot(*snap, path);
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  if (!ok) {
+    supervins::flightLog(supervins::FlightLevel::WARN, "PRESCAN_BA",
+                         "Failed to export Pre-Scan ba_snapshot.bin (%zu KFs)", n_kfs);
+    return -1;
+  }
+  if (outGuard2J && env->GetArrayLength(outGuard2J) >= 2) {
+    jlong guard[2] = {static_cast<jlong>(epoch_before), static_cast<jlong>(loop_gen_before)};
+    env->SetLongArrayRegion(outGuard2J, 0, 2, guard);
+  }
+  __android_log_print(ANDROID_LOG_INFO, VTAG,
+                      "Exported Pre-Scan BA snapshot (%zu KFs) in %.0f ms", n_kfs, ms);
+  return static_cast<jint>(n_kfs);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioApplyExternalPreScanBaLock(
+    JNIEnv *env, jclass,
+    jlong h,
+    jbyteArray lockBlobJ,
+    jlong expectedEpoch,
+    jlong expectedLoopGen,
+    jstring pcSummaryJ,
+    jintArray outCounts2J) {
+  auto writeCounts = [&](int kfs, int pts) {
+    if (!outCounts2J || env->GetArrayLength(outCounts2J) < 2) return;
+    jint buf[2] = {static_cast<jint>(kfs), static_cast<jint>(pts)};
+    env->SetIntArrayRegion(outCounts2J, 0, 2, buf);
+  };
+  writeCounts(0, 0);
+
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || st->shutting_down.load(std::memory_order_acquire) || !st->loop_closer || !lockBlobJ) {
+    return 0;
+  }
+  const jsize len = env->GetArrayLength(lockBlobJ);
+  if (len < 20) return -1;
+  std::vector<uint8_t> blob(static_cast<size_t>(len));
+  env->GetByteArrayRegion(lockBlobJ, 0, len, reinterpret_cast<jbyte *>(blob.data()));
+  if (env->ExceptionCheck()) return -1;
+
+  std::vector<int> sel_idx;
+  std::vector<Eigen::Matrix3d> opt_R;
+  std::vector<Eigen::Vector3d> opt_p;
+  std::vector<supervins::OfflineGlobalRacoBa::OptPoint> opt_pts;
+  if (!supervins::prescan_ba_lock_io::deserializeLockPayload(
+          blob.data(), blob.size(), sel_idx, opt_R, opt_p, opt_pts)) {
+    supervins::flightLog(supervins::FlightLevel::WARN, "PRESCAN_BA",
+                         "PC Pre-Scan BA lock blob corrupt (%d bytes)", static_cast<int>(len));
+    return -2;
+  }
+
+  if (st->shutting_down.load(std::memory_order_acquire) ||
+      static_cast<jlong>(st->reboot_epoch_.load(std::memory_order_acquire)) != expectedEpoch) {
+    supervins::flightLog(supervins::FlightLevel::WARN, "PRESCAN_BA",
+                         "PC Pre-Scan BA Lock aborted: VIO restarted during PC solve");
+    return -3;
+  }
+
+  const int locked_kfs = st->loop_closer->applyPreScanBaLock(
+      sel_idx, opt_R, opt_p, opt_pts, static_cast<uint64_t>(expectedLoopGen));
+  if (locked_kfs <= 0) {
+    supervins::flightLog(supervins::FlightLevel::WARN, "PRESCAN_BA",
+                         "PC Pre-Scan BA Lock aborted: loop map reset raced with PC solve");
+    return -4;
+  }
+
+  const int locked_pts = st->loop_closer->lockedAnchorPointCount();
+  writeCounts(locked_kfs, locked_pts);
+  std::string pcSum;
+  if (pcSummaryJ) {
+    const char *cs = env->GetStringUTFChars(pcSummaryJ, nullptr);
+    if (cs) {
+      pcSum = cs;
+      env->ReleaseStringUTFChars(pcSummaryJ, cs);
+    }
+  }
+  supervins::flightSetStatus("PRESCAN_BA", supervins::SubsysState::OK,
+                             "PC-CUDA Locked %d KFs · %d pts", locked_kfs, locked_pts);
+  supervins::flightLog(supervins::FlightLevel::OK, "PRESCAN_BA",
+                       "PC-CUDA Pre-Scan BA Locked %d KFs · %d live BA pts (%s)",
+                       locked_kfs, locked_pts, pcSum.empty() ? "ok" : pcSum.c_str());
   return static_cast<jint>(locked_kfs);
 }

@@ -289,8 +289,9 @@ class AutoLaserPlane {
 
     private fun isPhysicallyPlausible(nx: Double, ny: Double, dMm: Double): Boolean {
         if (-dMm < MIN_BASELINE_MM || -dMm > MAX_BASELINE_MM) return false
-        // A physical line laser mounted vertically or horizontally beside the camera has
-        // |nx| >= 0.85 or |ny| >= 0.85; reject wild diagonal garbage fits from false room hits.
+        // A physical line laser mounted beside the camera with up to ~53° toe-in (e.g. 100–250 mm
+        // wide baseline aimed at 20–35 cm) has |nx| >= 0.60 or |ny| >= 0.60; reject near-parallel
+        // degenerate planes (|nz| > 0.80) from false room hits.
         return max(abs(nx), abs(ny)) >= MIN_MAJOR_AXIS_NORMAL
     }
 
@@ -984,7 +985,7 @@ class AutoLaserPlane {
         private const val MAX_LOCK_MAD_MM = 2.2
         private const val MIN_BASELINE_MM = 20.0
         private const val MAX_BASELINE_MM = 450.0
-        private const val MIN_MAJOR_AXIS_NORMAL = 0.85
+        private const val MIN_MAJOR_AXIS_NORMAL = 0.60
         private const val MIN_DRIFT_SAMPLES = 36
         private const val DRIFT_UNLOCK_MM = 18.0
         private const val DRIFT_STRIKES_TO_UNLOCK = 8

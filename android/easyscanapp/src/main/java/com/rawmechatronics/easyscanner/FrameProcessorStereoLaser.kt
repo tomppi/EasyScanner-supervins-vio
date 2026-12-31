@@ -1331,6 +1331,7 @@ internal fun FrameProcessor.projectLaserCamToUwPixels(
     rig: StereoCameraRig,
     uwW: Int,
     uwH: Int,
+    useHighResNative: Boolean = false,
 ): FloatArray {
     val g = rig.uwInfo.guess ?: return FloatArray(0)
     if (g.width <= 1.0 || g.height <= 1.0) return FloatArray(0)
@@ -1355,6 +1356,22 @@ internal fun FrameProcessor.projectLaserCamToUwPixels(
     val hasDist = k1 != 0.0 || k2 != 0.0 || p1 != 0.0 || p2 != 0.0 || k3 != 0.0
     val step = if (count > 360) 2 else 1
     val out = FloatArray(((count + step - 1) / step) * 2)
+    // High-resolution (> 2048, e.g. 4000x3000) native C++ fast path; <= 2048 stays on
+    // the confirmed Kotlin implementation unchanged.
+    if (useHighResNative && count > 0 && runCatching { NativeLib.hasSuperVins }.getOrDefault(false)) {
+        try {
+            val wNative = NativeLib.nativeProjectLaserCamToUwPixels(
+                camMm, count, t,
+                fx, fy, cx, cy,
+                k1, k2, p1, p2, k3,
+                uwW, uwH, step,
+                out,
+            )
+            return if (wNative == out.size) out else out.copyOf(wNative)
+        } catch (_: UnsatisfiedLinkError) {
+            // Fall through to Kotlin path if JNI symbol is unavailable (e.g. JVM unit tests).
+        }
+    }
     var w = 0
     var i = 0
     while (i < count) {

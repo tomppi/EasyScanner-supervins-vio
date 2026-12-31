@@ -25,6 +25,7 @@
 #include "laser_reflection_cleaner.h"
 #include "offline_global_raco_ba.h"
 #include "poisson_mesher.h"
+#include "prescan_ba_lock_io.h"
 
 namespace {
 
@@ -326,7 +327,10 @@ static int runGlobalBaCore(
     int out_json_cap,
     char* out_summary,
     int out_summary_cap,
-    const double* ba_tuning_4 = nullptr) {
+    const double* ba_tuning_4 = nullptr,
+    bool is_prescan_lock = false,
+    const char* out_prescan_lock_path = nullptr,
+    int* out_prescan_counts2 = nullptr) {
   using BA = supervins::OfflineGlobalRacoBa;
   if (!snap_path || snap_path[0] == '\0') return -1;
 
@@ -380,6 +384,41 @@ static int runGlobalBaCore(
 
   // Auto-load raw 480 Hz IMU + VLTR extrinsics for Phase 5A True VI-BA when available.
   bopt.imu_data = tryLoadSessionImuData(session_dir, snap_path);
+
+  if (is_prescan_lock) {
+    // Live Pre-Scan BA Lock mode: fast high-precision PC-CUDA solve over pre-scan keyframes,
+    // tightly leveled to live Stereo+IMU gravity (0.29 deg prior) and automatically using
+    // calibrated millimeter laser depths when the user swept the laser during pre-scan.
+    bopt.max_pairs = 600;
+    bopt.pass1_iters = 18;
+    bopt.pass2_iters = 20;
+    bopt.include_wide_points_in_output = false;
+    bopt.grav_sigma_rad = 0.005;
+    bopt.max_grav_delta_deg = 6.0;
+    int laser_tagged_pts = 0;
+    int laser_tagged_kfs = 0;
+    for (const auto& kf : snap.kfs) {
+      int kf_cnt = 0;
+      for (float lz : kf.laser_z_m) {
+        if (std::isfinite(lz) && lz >= 0.06f && lz <= 2.50f) ++kf_cnt;
+      }
+      if (kf_cnt > 0) {
+        laser_tagged_pts += kf_cnt;
+        ++laser_tagged_kfs;
+      }
+    }
+    const bool use_laser_metric = (laser_tagged_pts >= 20 && laser_tagged_kfs >= 2);
+    bopt.use_laser_depth = use_laser_metric;
+    if (use_laser_metric) {
+      bopt.laser_depth_sigma_min_m = 0.004;
+      bopt.laser_depth_sigma_rel = 0.012;
+      bopt.min_scale_ratio = 0.88;
+      bopt.max_scale_ratio = 1.12;
+    } else {
+      bopt.min_scale_ratio = 0.92;
+      bopt.max_scale_ratio = 1.08;
+    }
+  }
 
   // Optional Tier 1/2 calibration auto-tune overrides (`[laser_min_m, laser_rel, grav_sigma_rad, pass2_huber_px]`):
   if (ba_tuning_4) {
@@ -719,6 +758,37 @@ static int runGlobalBaCore(
     std::snprintf(out_summary, static_cast<size_t>(out_summary_cap), "%s", sum_str.c_str());
   }
 
+  if (is_prescan_lock) {
+    if (out_prescan_counts2) {
+      out_prescan_counts2[0] = 0;
+      out_prescan_counts2[1] = 0;
+    }
+    if (!res.accepted || res.selected_indices.size() < 6 ||
+        res.opt_R_WC.size() != res.selected_indices.size() ||
+        res.opt_p_CinW.size() != res.selected_indices.size()) {
+      return 0;
+    }
+    std::vector<BA::OptPoint> live_pts;
+    supervins::prescan_ba_lock_io::projectPcPointsToLiveKeypoints(snap, res, live_pts);
+    std::vector<uint8_t> blob;
+    if (!supervins::prescan_ba_lock_io::serializeLockPayload(
+            res.selected_indices, res.opt_R_WC, res.opt_p_CinW, live_pts, blob)) {
+      return -3;
+    }
+    if (out_prescan_lock_path && out_prescan_lock_path[0] != '\0') {
+      std::ofstream ofs(out_prescan_lock_path, std::ios::binary | std::ios::trunc);
+      if (!ofs.is_open()) return -4;
+      ofs.write(reinterpret_cast<const char*>(blob.data()),
+                static_cast<std::streamsize>(blob.size()));
+      if (!ofs) return -4;
+    }
+    if (out_prescan_counts2) {
+      out_prescan_counts2[0] = static_cast<int>(res.selected_indices.size());
+      out_prescan_counts2[1] = static_cast<int>(live_pts.size());
+    }
+    return static_cast<int>(res.selected_indices.size());
+  }
+
   if (!res.accepted || res.deltas_6dof.size() < 16) {
     return 0;
   }
@@ -808,6 +878,31 @@ int pc_run_global_ba_v3(
       nullptr, nullptr, extract_cb, match_cb, progress_cb,
       out_ply_path, out_deltas_path, out_json, out_json_cap, out_summary, out_summary_cap,
       ba_tuning_4);
+}
+
+int pc_run_prescan_ba(
+    const char* snap_path,
+    int max_kp,
+    int enable_zncc,
+    const char* backend_label,
+    PcExtractCallbackV2 extract_cb,
+    PcMatchCallbackV2 match_cb,
+    const char* out_lock_path,
+    int* out_counts2,
+    char* out_json,
+    int out_json_cap,
+    char* out_summary,
+    int out_summary_cap) {
+  return runGlobalBaCore(
+      snap_path, /*session_dir=*/"", /*wide_to_vio_td_shift_sec=*/0.0,
+      /*prefer_cnn_laser=*/1, /*preserve_visual_scale_for_laser=*/0,
+      max_kp, enable_zncc, backend_label,
+      nullptr, nullptr, extract_cb, match_cb, nullptr,
+      nullptr, nullptr, out_json, out_json_cap, out_summary, out_summary_cap,
+      /*ba_tuning_4=*/nullptr,
+      /*is_prescan_lock=*/true,
+      out_lock_path,
+      out_counts2);
 }
 
 int pc_run_laser_p2pl_v3(

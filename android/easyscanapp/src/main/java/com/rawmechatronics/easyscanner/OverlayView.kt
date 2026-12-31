@@ -48,6 +48,42 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var showLaserAfCrosshair: Boolean = false
     /** When true (during laser alignment/calibration), draws live laser-line straightness guide + angle pill. */
     @Volatile var showLaserStraightness: Boolean = false
+    /** When true (during laser scanning & calibration), draws the live gravity horizon roll-lock indicator. */
+    @Volatile var showHorizonRollIndicator: Boolean = false
+    /** Smoothed clockwise roll angle (deg) from true gravity horizon, or `NaN` when near nadir/unavailable. */
+    @Volatile var horizonRollCwDeg: Float = Float.NaN
+    private var horizonAccelInit = false
+    private var horizonGx = 0f
+    private var horizonGy = 0f
+    private var horizonGz = 0f
+
+    fun updateHorizonGravity(gx: Float, gy: Float, gz: Float, displayRotation: Int, isRawAccel: Boolean = false) {
+        val fx: Float
+        val fy: Float
+        val fz: Float
+        if (isRawAccel) {
+            if (!horizonAccelInit) {
+                horizonGx = gx; horizonGy = gy; horizonGz = gz
+                horizonAccelInit = true
+            } else {
+                val a = 0.18f
+                horizonGx += a * (gx - horizonGx)
+                horizonGy += a * (gy - horizonGy)
+                horizonGz += a * (gz - horizonGz)
+            }
+            fx = horizonGx; fy = horizonGy; fz = horizonGz
+        } else {
+            fx = gx; fy = gy; fz = gz
+        }
+        val rawDeg = HorizonRollCalculator.computeRollCwDeg(fx, fy, fz, displayRotation)
+        horizonRollCwDeg = HorizonRollCalculator.smoothRollDeg(horizonRollCwDeg, rawDeg)
+    }
+
+    fun resetHorizonRoll() {
+        horizonRollCwDeg = Float.NaN
+        horizonAccelInit = false
+        lastHorizonLabelKey = Int.MAX_VALUE
+    }
     /** True when the active device uses a Wide+Ultrawide stereo rig (flags parallel stereo-axis stripes). */
     @Volatile var hasStereoRigForStraightness: Boolean = false
     @Volatile var hideMinimap: Boolean = true
@@ -667,6 +703,44 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         textSize = 8.5f * dp
     }
 
+    // Hoisted Horizon Roll-Lock HUD paints & cached label (zero per-frame allocations).
+    internal val horizonPillRect = RectF()
+    internal var lastHorizonLabelKey = Int.MAX_VALUE
+    internal var lastHorizonLabel = ""
+    internal val horizonHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(185, 6, 10, 18)
+        style = Paint.Style.STROKE
+        strokeWidth = 4.6f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    internal val horizonRefPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(175, 226, 232, 240)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.8f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    internal val horizonWingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 229, 139)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    internal val horizonPillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(196, 8, 12, 22)
+        style = Paint.Style.FILL
+    }
+    internal val horizonPillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 229, 139)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.1f * dp
+    }
+    internal val horizonTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 229, 139)
+        textSize = 9.0f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+
     // Hoisted Half-Ball Dome HUD paints & scratch rects (zero per-frame allocations at 60 fps).
     internal val domeCardRect = RectF()
     internal val domeOvalOuter = RectF()
@@ -865,11 +939,23 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 } else if (showLaserAfCrosshair && !autoBoxTapModeActive) {
                     drawLaserAfTarget(canvas)
                 }
-                if (showLaserStraightness && !autoBoxTapModeActive && rigDualPreview == null) {
+                val govNow = if (showPlaneRefitMarks) guidedPlaneCalibrator?.lastOverlay else null
+                val guidedCollecting = showPlaneRefitMarks && govNow != null && (
+                    govNow.phase == GuidedLaserPlaneCalibrator.Phase.COLLECTING ||
+                        govNow.phase == GuidedLaserPlaneCalibrator.Phase.READY_TO_SOLVE ||
+                        govNow.phase == GuidedLaserPlaneCalibrator.Phase.SOLVING_PHONE ||
+                        govNow.phase == GuidedLaserPlaneCalibrator.Phase.SOLVING_PC ||
+                        govNow.phase == GuidedLaserPlaneCalibrator.Phase.SOLVED ||
+                        govNow.framesAccepted > 0
+                    )
+                if (showLaserStraightness && !guidedCollecting && !autoBoxTapModeActive && rigDualPreview == null) {
                     drawLaserStraightnessIndicator(canvas, r, fw, fh, rot, rw, rh, s, ox, oy)
                 } else {
                     laserStraightPillRect.setEmpty()
                     laserStraightTracker.reset()
+                }
+                if (showHorizonRollIndicator && !autoBoxTapModeActive && rigDualPreview == null && domeGuide == null) {
+                    drawHorizonRollIndicator(canvas)
                 }
                 drawAutoBoxTapRipple(canvas)
                 drawAutoBoxPromptBanner(canvas)

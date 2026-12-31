@@ -1165,4 +1165,137 @@ class LaserStripeFilterTest {
             assertEquals("Fast and reprojected quality should agree at pt $i", qFast!![i].toInt() and 0xFF, qReproj!![i].toInt() and 0xFF)
         }
     }
+
+    @Test
+    fun compactLaserLayers_highResSpatialGridIsBitExactWithConfirmedLowResPath() {
+        val rawCount = 4500
+        val fx = 3100.0
+        val fy = 3100.0
+        val cx = 2000.0
+        val cy = 1500.0
+        val dist5 = doubleArrayOf(0.08, -0.15, 0.0005, -0.0003, 0.02)
+
+        val rawPts = ArrayList<Pair<Float, Float>>(rawCount)
+        val keep = BooleanArray(rawCount)
+        var keptRawCount = 0
+        // Mix of dense stripe points, rejected clutter points, and exact 2.0 px / near-zero edge cases.
+        for (i in 0 until rawCount) {
+            val x = when (i) {
+                0 -> -1e-8f
+                1 -> 120.0f
+                else -> 120.0f + (i % 1500) * 2.5f + ((i / 1500) * 7.3f)
+            }
+            val y = when (i) {
+                0 -> 10.0f
+                1 -> 10.0f
+                else -> 50.0f + (i * 0.62f)
+            }
+            rawPts.add(x to y)
+            val k = (i == 0) || (i % 3 != 0)
+            keep[i] = k
+            if (k) keptRawCount++
+        }
+
+        // Build LASER_IN, LASER_OUT, and LASER_CAM (with camCount != rawCount to exercise reprojection + 1:1 matching).
+        val inPts = ArrayList<Pair<Float, Float>>(rawCount + 4)
+        val outPts = ArrayList<Pair<Float, Float>>(rawCount / 2)
+        for (i in 0 until rawCount) {
+            val (rx, ry) = rawPts[i]
+            // Shift slightly within 2.0 px for kept & rejected points so rejected points must be dropped cleanly.
+            val jitter = if (i == 0) 2.0f else ((i % 5) - 2) * 0.35f
+            if (i % 4 != 0) {
+                inPts.add((rx + jitter) to ry)
+            } else {
+                outPts.add((rx + 0.4f) to (ry - 0.3f))
+            }
+        }
+        // Add an exact boundary test point 2.000000 px from pt 0 (-1e-8, 10.0) and a 2.05 px reject.
+        inPts.add(2.0f to 10.0f)
+        outPts.add(2.05f to 10.0f)
+
+        val camCount = rawCount - 75
+        val camXyz = FloatArray(camCount * 3)
+        // Compute cam XYZ such that distorting & projecting lands right on rawPts[i] (for i < camCount).
+        for (i in 0 until camCount) {
+            val (rx, ry) = rawPts[i]
+            val xdTarget = (rx.toDouble() - cx) / fx
+            val ydTarget = (ry.toDouble() - cy) / fy
+            // Fixed-point undistort so forward distortion in compactLaserLayers lands within < 1e-4 px.
+            var xn = xdTarget
+            var yn = ydTarget
+            for (iter in 0 until 8) {
+                val r2 = xn * xn + yn * yn
+                val rad = 1.0 + r2 * (dist5[0] + r2 * (dist5[1] + r2 * dist5[4]))
+                val dx = 2.0 * dist5[2] * xn * yn + dist5[3] * (r2 + 2.0 * xn * xn)
+                val dy = dist5[2] * (r2 + 2.0 * yn * yn) + 2.0 * dist5[3] * xn * yn
+                xn = (xdTarget - dx) / rad
+                yn = (ydTarget - dy) / rad
+            }
+            val zMm = 280.0 + (i % 50) * 1.5
+            camXyz[i * 3] = (xn * zMm).toFloat()
+            camXyz[i * 3 + 1] = (yn * zMm).toFloat()
+            camXyz[i * 3 + 2] = zMm.toFloat()
+        }
+
+        fun buildFrame(frameW: Int, frameH: Int): Pair<FrameResult, Int> {
+            val r = FrameResult(65536)
+            r.data[FrameResult.H.FRAME_W] = frameW.toFloat()
+            r.data[FrameResult.H.FRAME_H] = frameH.toFloat()
+            r.data[FrameResult.H.FX] = fx.toFloat()
+            r.data[FrameResult.H.FY] = fy.toFloat()
+            r.data[FrameResult.H.CX] = cx.toFloat()
+            r.data[FrameResult.H.CY] = cy.toFloat()
+            r.data[FrameResult.H.LASER_STATE] = 2f
+            r.data[FrameResult.H.LASER_POINTS] = rawCount.toFloat()
+            var p = FrameResult.H.LEN
+            r.data[p++] = FrameResult.Layer.LASER_RAW.toFloat()
+            r.data[p++] = 2f
+            r.data[p++] = rawCount.toFloat()
+            val rawOff = p
+            for ((x, y) in rawPts) {
+                r.data[p++] = x; r.data[p++] = y
+            }
+            r.data[p++] = FrameResult.Layer.LASER_IN.toFloat()
+            r.data[p++] = 2f
+            r.data[p++] = inPts.size.toFloat()
+            for ((x, y) in inPts) {
+                r.data[p++] = x; r.data[p++] = y
+            }
+            r.data[p++] = FrameResult.Layer.LASER_OUT.toFloat()
+            r.data[p++] = 2f
+            r.data[p++] = outPts.size.toFloat()
+            for ((x, y) in outPts) {
+                r.data[p++] = x; r.data[p++] = y
+            }
+            r.data[p++] = FrameResult.Layer.LASER_CAM.toFloat()
+            r.data[p++] = 3f
+            r.data[p++] = camCount.toFloat()
+            System.arraycopy(camXyz, 0, r.data, p, camXyz.size)
+            p += camXyz.size
+            r.length = p
+            return r to rawOff
+        }
+
+        val (lowRes, rawOffLow) = buildFrame(1920, 1440)
+        val (highRes, rawOffHigh) = buildFrame(4000, 3000)
+
+        val t0 = System.nanoTime()
+        LaserStripeFilter.compactLaserLayers(lowRes, rawOffLow, rawCount, keep, keptRawCount, dist5)
+        val lowMs = (System.nanoTime() - t0) / 1e6
+
+        val t1 = System.nanoTime()
+        LaserStripeFilter.compactLaserLayers(highRes, rawOffHigh, rawCount, keep, keptRawCount, dist5)
+        val highMs = (System.nanoTime() - t1) / 1e6
+
+        println("compactLaserLayers 4500 pts: lowRes(<=2048)=${"%.2f".format(lowMs)} ms vs highRes(>2048)=${"%.2f".format(highMs)} ms")
+        assertEquals("Compacted length must match exactly", lowRes.length, highRes.length)
+        for (i in FrameResult.H.LEN until lowRes.length) {
+            assertEquals(
+                "Float mismatch at index $i",
+                lowRes.data[i].toRawBits(),
+                highRes.data[i].toRawBits(),
+            )
+        }
+        assertEquals(keptRawCount.toFloat(), highRes[FrameResult.H.LASER_POINTS], 0f)
+    }
 }

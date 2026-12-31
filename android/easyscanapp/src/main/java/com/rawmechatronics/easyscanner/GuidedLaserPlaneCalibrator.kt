@@ -894,7 +894,7 @@ class GuidedLaserPlaneCalibrator {
         private const val MIN_AZ_STEP_DEG = 5.0
         private const val MIN_BASELINE_MM = 15.0
         private const val MAX_BASELINE_MM = 350.0
-        private const val MIN_MAJOR_AXIS_NORMAL = 0.85
+        private const val MIN_MAJOR_AXIS_NORMAL = 0.60
         private const val LASER_INLIER_MM = 4.5
         private const val LASER_HUBER_MM = 1.2
         private const val MIN_SOLVE_RAYS = 180

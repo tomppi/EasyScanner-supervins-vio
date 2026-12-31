@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.6.67] - 2026-12-31
+
+### Added
+- **4K (`4000×3000`) Full-Resolution Vulkan 1.3 GPU Normal-Steger Laser Pipeline (`laser_*_hi.comp`, `gpu_laser.rs`, `laser.rs`, `laser_pass1_spv.rs`, `high_res_laser_af.h`, `high_res_laser_pool.h`, `high_res_uw_gate_cpu.h`, `rust_wide_yuv_cache.h`, `neon_gray_downsample.h`, `CameraController.kt`, `FrameProcessor.kt`, `FrameProcessorStereoLaser.kt`)**:
+  - Dedicated 4K (`4000×3000`) Vulkan compute laser shaders (`pass1`, `row_peaks`, `col_peaks`, `col_reduce`, `col_sat_find`, `ridge`, `steger_1d`) preserving full sensor detail without downsampling Wide frames, paired with NEON gray downsampling for VIO, zero-copy YUV caching, dedicated high-res frame pooling, and CPU/GPU Ultrawide epipolar gating (`uwGate`).
+- **Focus Stability Gate & Pre-Scan Desk-Lock AF Guard (`FocusStabilityGate.kt`, `FocusStabilityGateTest.kt`, `LaserAfSpotTracker.kt`, `CameraController.kt`, `FrameProcessor.kt`)**:
+  - Automatically skips laser triangulation frames during sudden lens focus jumps until focus settles, preventing blurred stripes from entering the cloud, and locks out false background tabletop refocusing once a Pre-Scan Desk-Lock plane is established.
+- **Full-Screen AR Minimap with Live Coarse Laser Trail & Horizontal Roll-Lock Indicator (`FusionPreviewView.kt`, `OverlayLaserGuidesRenderer.kt`, `OverlayView.kt`, `MainActivity*.kt`, `TargetTracker3D.kt`)**:
+  - Projects a lightweight persistent coarse 3D laser coverage trail straight into the full-screen AR minimap during sweeps so missed zones are visible live, paired with an on-screen horizontal roll-lock indicator to keep wide-baseline sweeps and plane calibration level.
+- **Live PC-CUDA Pre-Scan 6-DoF BA Anchor Lock (`prescan_ba_lock_io.h`, `vio_offline_ba_jni.cpp`, `MainActivityRoiAndPreScanFlow.kt`, `PcOffloadClient.kt`, `pc-worker/server.py`, `pc-worker/pipeline.py`)**:
+  - Adds optional live PC-worker offload (`/prescan_ba`) for the Pre-Scan 6-DoF BA anchor constellation, delivering stronger multi-view anchor locking before laser sweeping starts.
+- **1-Fits-All PC-CUDA Industrial Laser-Microscope Stack (`pc-worker/trajectory.py`, `pc-worker/pipeline.py`, `pc-worker/native/pc_worker_core.cpp`, `pc-worker/models.py`)**:
+  - **Global-Desk Brown-Conrady 4K Lens Self-Calibration** (`dk1, dk2, dp1, dp2` + 3-DoF plane, `fx` locked `1.0`, strictly improvement-gated): cuts full-sensor radial lens bow `31×` (`+464 → +15 µm`, Desk MAD `147 → 77 µm` / `37 µm` local).
+  - **`S1+WB` Null-Space Per-Frame 6-DoF Micro-Lock**: translation-only true-null-space guard (`<1.5%` eig) + inverse-`dt` `18–20 fps` temporal coupling (`25.4 µm` median residual).
+  - **3D Keyence-NCC Tangential Sweep Stitching**: locks continuous passes via 3D relief cross-correlation (`2.4×` tighter cross-arc lock, `-25%` tangential blur) with laser-intensity (`|∇q8|`) ink-edge suppression and 1-step P2Pl normal re-lock.
+  - **1-Fits-All Scale-Invariant Local-Density ISO 16610-31 Tukey-Biweight AnisoMLS**: auto-measures each scan's sampling pitch `d_k5` and noise floor `σ_raw` (`< 0.4 s`) to auto-scale every anisotropic kernel globally and per-cell locally with zero pre-scan switches (`10.3 µm` flat-wall noise; preserves `1.20 mm` pit, `146 µm` shallow `V` at `SNR 14.2`, and `-101 µm` `0.25 mm` middle seam at `SNR 4.2` from `~29 cm` freehand).
+  - **Uniform `~36 µm` Direct Micro-Displacement Meshing + Bilateral Normal Polish**: watertight, pinhole-free Poisson base (`d10`) with uniform manifold subdivision and direct ISO 16610-31 quadratic proxy projection (`4.72M` tris, `0` non-manifold edges, `0` pinholes, wired into Live Mesh Studio). Strictly preserves `<= 2048` standard pipeline invariance.
+- **Wide-Baseline Side-Drop Fold 5 Mount & 4K Showcase (`hardware/fold5_laser_mount/`, `docs/images/scan_showcase_4k_industrial.png`, `README.md`, `pc-worker/README.md`)**:
+  - Updated printable Fold 5 mount (`30 mm` side arm + `100 mm` downward pin + triangular brace, `~173.5 mm` baseline) and updated documentation with freehand `~29 cm` 4K metrology showcase.
+
 ## [1.6.54] - 2026-12-24
 
 ### Added

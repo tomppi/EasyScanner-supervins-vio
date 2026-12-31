@@ -1431,9 +1431,24 @@ class VioRunner(
     internal val feedLaserUwScratchTl = ThreadLocal<FloatArray>()
 
     /** Feed calibrated camera-frame 3D laser points (mm, in Wide frame) into SuperVINS Ceres for tight metric scale locking. */
-    fun feedLaserPointsCamMm(timestampNs: Long, xyzMm: FloatArray, count: Int) {
+    fun feedLaserPointsCamMm(timestampNs: Long, xyzMm: FloatArray, count: Int, highResOpt: Boolean = false) {
         if (count < 3 || !tracking) return
         val ov = stereoVioCamera
+        if (highResOpt) {
+            val rl = handleLock.readLock()
+            rl.lock()
+            try {
+                val vHandle = vio
+                if (vHandle != 0L) {
+                    NativeLib.nativeVioFeedLaserPointsWithTransform(
+                        vHandle, timestampNs * 1e-9, xyzMm, count, ov?.tUwFromWide,
+                    )
+                }
+            } finally {
+                rl.unlock()
+            }
+            return
+        }
         val ptsForVio = if (ov != null) {
             val t = ov.tUwFromWide
             val txMm = t[3] * 1000.0

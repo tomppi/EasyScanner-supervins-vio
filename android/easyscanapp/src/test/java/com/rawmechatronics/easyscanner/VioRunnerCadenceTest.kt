@@ -278,6 +278,12 @@ class VioRunnerCadenceTest {
         assertTrue(FrameProcessor.isFullWideKeyframeSize(1920, 1440))
         assertFalse(FrameProcessor.isFullWideKeyframeSize(4201, 3200))
         assertFalse(FrameProcessor.isFullWideKeyframeSize(4080, 3201))
+        assertEquals(1920 to 1440, FrameProcessor.resolveWideKeyframeLumaSize(4080, 3060))
+        assertEquals(1920 to 1440, FrameProcessor.resolveWideKeyframeLumaSize(4000, 3000))
+        assertEquals(1920 to 1440, FrameProcessor.resolveWideKeyframeLumaSize(3264, 2448))
+        assertEquals(1920 to 1440, FrameProcessor.resolveWideKeyframeLumaSize(1920, 1440))
+        assertEquals(1440 to 1080, FrameProcessor.resolveWideKeyframeLumaSize(1440, 1080))
+        assertEquals(960 to 720, FrameProcessor.resolveWideKeyframeLumaSize(960, 720))
         assertFalse(
             "pauseWideVioInBox must default to false to preserve stereo triangulation inside 3D scan box",
             AppSettings.DEFAULT_PAUSE_WIDE_VIO_IN_BOX,
@@ -796,5 +802,21 @@ class VioRunnerCadenceTest {
             assertEquals("Expected 180/180 synchronous 60.0 Hz NPU frames over 3.0 s", 180, syncNpu60)
             assertEquals("Expected ZERO interleaved KLT frames when RaCo is OFF", 0, klt60)
         }
+    }
+
+    @Test
+    fun widePreviewCapsToVioResolutionWithoutExceedingAnalysis() {
+        val fold5Textures = listOf(
+            4080 to 3060, 4000 to 3000, 3648 to 2736,
+            1920 to 1440, 1440 to 1080, 960 to 720, 640 to 480, 320 to 240,
+            1920 to 1080, 1280 to 720,
+        )
+        assertEquals(960 to 720, CameraInfo.choosePreviewDims(4000, 3000, fold5Textures, maxLongSide = 960))
+        assertEquals(960 to 720, CameraInfo.choosePreviewDims(4080, 3060, fold5Textures, maxLongSide = 960))
+        assertEquals(960 to 720, CameraInfo.choosePreviewDims(1920, 1440, fold5Textures, maxLongSide = 960))
+        assertEquals(640 to 480, CameraInfo.choosePreviewDims(4000, 3000, fold5Textures, maxLongSide = 640))
+        // Galaxy A23 safeguard: never exceed analysis size even if VIO cap is larger.
+        assertEquals(640 to 480, CameraInfo.choosePreviewDims(640, 480, fold5Textures, maxLongSide = 960))
+        assertEquals(1920 to 1440, CameraInfo.choosePreviewDims(4000, 3000, fold5Textures, maxLongSide = 1920))
     }
 }

@@ -101,7 +101,7 @@ constexpr double SURF_LASER_HUBER_MM = 1.8;
 constexpr int SURF_MIN_LASER_INLIERS = 75;
 constexpr double SURF_MIN_LASER_INLIER_FRAC = 0.55;
 constexpr double SURF_MAX_LOCK_MAD_MM = 3.5;
-constexpr double MIN_MAJOR_AXIS_NORMAL = 0.85;
+constexpr double MIN_MAJOR_AXIS_NORMAL = 0.60;
 
 // VioOrbitLaserCalibrator constants
 constexpr int ORBIT_MIN_TOTAL_FRAMES_TO_SOLVE = 20;

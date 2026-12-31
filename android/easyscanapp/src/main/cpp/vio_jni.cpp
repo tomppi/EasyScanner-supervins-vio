@@ -1303,11 +1303,13 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedLaserPoints(
   const jsize len = env->GetArrayLength(xyzMmJ);
   const int n = std::min<int>(count, len / 3);
   if (n < 3) return;
-  std::vector<float> buf((size_t)n * 3);
+  thread_local std::vector<float> buf;
+  buf.resize((size_t)n * 3);
   env->GetFloatArrayRegion(xyzMmJ, 0, n * 3, buf.data());
   if (env->ExceptionCheck()) return;
-  std::vector<Eigen::Vector3d> ray_depth;
-  ray_depth.reserve((size_t)n);
+  thread_local std::vector<Eigen::Vector3d> ray_depth;
+  ray_depth.clear();
+  if (ray_depth.capacity() < (size_t)n) ray_depth.reserve((size_t)n);
   for (int i = 0; i < n; ++i) {
     const double x = buf[i * 3] * 1e-3;
     const double y = buf[i * 3 + 1] * 1e-3;
@@ -1316,6 +1318,63 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedLaserPoints(
     ray_depth.emplace_back(x / z, y / z, z);
   }
   if (ray_depth.size() >= 3 && st->est) {
+    st->est->inputLaserPoints(ts, ray_depth);
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedLaserPointsWithTransform(
+    JNIEnv *env, jclass, jlong h, jdouble ts, jfloatArray xyzMmJ, jint count, jdoubleArray t16J) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || st->shutting_down.load(std::memory_order_relaxed) || !st->est ||
+      !xyzMmJ || count < 3 || !std::isfinite(ts)) return;
+  // Early-exit BEFORE copying 36 KB over JNI or transforming points when < 14 ms since last scan.
+  if (!st->est->shouldAcceptLaserTimestamp(ts)) return;
+
+  const jsize len = env->GetArrayLength(xyzMmJ);
+  const int n = std::min<int>(count, len / 3);
+  if (n < 3) return;
+
+  bool hasT = false;
+  double t[12] = {};
+  if (t16J && env->GetArrayLength(t16J) >= 12) {
+    env->GetDoubleArrayRegion(t16J, 0, 12, t);
+    if (env->ExceptionCheck()) return;
+    hasT = true;
+  }
+
+  thread_local std::vector<float> buf;
+  buf.resize(static_cast<size_t>(n) * 3u);
+  env->GetFloatArrayRegion(xyzMmJ, 0, n * 3, buf.data());
+  if (env->ExceptionCheck()) return;
+
+  thread_local std::vector<Eigen::Vector3d> ray_depth;
+  ray_depth.clear();
+  if (ray_depth.capacity() < static_cast<size_t>(n)) ray_depth.reserve(static_cast<size_t>(n));
+  if (hasT) {
+    const double t0 = t[0], t1 = t[1], t2 = t[2], txMm = t[3] * 1000.0;
+    const double t4 = t[4], t5 = t[5], t6 = t[6], tyMm = t[7] * 1000.0;
+    const double t8 = t[8], t9 = t[9], t10 = t[10], tzMm = t[11] * 1000.0;
+    for (int i = 0; i < n; ++i) {
+      const double x0 = static_cast<double>(buf[i * 3]);
+      const double y0 = static_cast<double>(buf[i * 3 + 1]);
+      const double z0 = static_cast<double>(buf[i * 3 + 2]);
+      const double x = static_cast<double>(static_cast<float>(t0 * x0 + t1 * y0 + t2 * z0 + txMm)) * 1e-3;
+      const double y = static_cast<double>(static_cast<float>(t4 * x0 + t5 * y0 + t6 * z0 + tyMm)) * 1e-3;
+      const double z = static_cast<double>(static_cast<float>(t8 * x0 + t9 * y0 + t10 * z0 + tzMm)) * 1e-3;
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || z < 0.06 || z > 2.5) continue;
+      ray_depth.emplace_back(x / z, y / z, z);
+    }
+  } else {
+    for (int i = 0; i < n; ++i) {
+      const double x = buf[i * 3] * 1e-3;
+      const double y = buf[i * 3 + 1] * 1e-3;
+      const double z = buf[i * 3 + 2] * 1e-3;
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || z < 0.06 || z > 2.5) continue;
+      ray_depth.emplace_back(x / z, y / z, z);
+    }
+  }
+  if (ray_depth.size() >= 3) {
     st->est->inputLaserPoints(ts, ray_depth);
   }
 }

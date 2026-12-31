@@ -60,6 +60,8 @@ class Estimator
     void inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity);
     void inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> &featureFrame,
                       double cam0_readout_sec = 0.0);
+    /** Fast lock-checked gate so high-res JNI skips copying/transforming frames dropped by the 14 ms throttle. */
+    bool shouldAcceptLaserTimestamp(double t);
     /** Stores calibrated camera-frame laser points (x/z, y/z, z_m) for tight metric depth coupling in Ceres. */
     void inputLaserPoints(double t, const std::vector<Eigen::Vector3d> &ray_depth_m);
     /// Queries active window laser scans (on vio-opt thread) to assign calibrated camera-frame

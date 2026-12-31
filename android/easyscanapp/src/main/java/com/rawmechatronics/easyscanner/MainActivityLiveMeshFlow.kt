@@ -156,10 +156,23 @@ internal fun MainActivity.toggleVioPoints() {
     status(if (v.spOverlay) "SuperPoint overlay on" else "SuperPoint overlay off")
 }
 
+/**
+ * True while a laser capture session is open (Laser-Only or Fusion Pass 2 laser fill).
+ * During active laser capture, the 3D orbit minimap is stopped completely to save GPU/CPU,
+ * leaving only the lightweight 3.5 mm coarse persistent AR laser overlay when enabled.
+ */
+internal fun MainActivity.isLaserCaptureSessionOpen(): Boolean =
+    photoDir != null && (lastCaptureKind == Step.LASER_ONLY || fusionPass == FusionPass.LASER_FILL)
+
 internal fun MainActivity.setFusionPreviewVisible(visible: Boolean, reset: Boolean = false) {
     if (reset) {
         b.fusionPreviewView.clearPreview()
         lastIdleTrailPos = null
+    }
+    val laserCaptureOpen = isLaserCaptureSessionOpen()
+    b.fusionPreviewView.minimapSuspended = laserCaptureOpen
+    if (laserCaptureOpen) {
+        fusionPreviewExpanded = false
     }
     if (visible) {
         lastFusionLayoutKey = ""
@@ -199,14 +212,40 @@ internal fun MainActivity.setFusionPreviewVisible(visible: Boolean, reset: Boole
     }
 }
 
-/** Replaces the legacy 2D VIO minimap with the 3D FusionPreviewView whenever VIO or Tags are tracking. */
+/**
+ * Replaces the legacy 2D VIO minimap with the 3D FusionPreviewView whenever VIO or Tags are tracking.
+ * During active laser capture, the 3D minimap is completely stopped: FusionPreviewView runs strictly
+ * in lightweight coarse AR_OVERLAY mode when [arScanOverlayEnabled] is ON, or is fully detached when OFF.
+ */
 internal fun MainActivity.syncMinimapPreview() {
+    val liveMeshOn = isLiveMeshReady && liveMesh.active
+    val laserCaptureOpen = isLaserCaptureSessionOpen()
+    b.fusionPreviewView.minimapSuspended = laserCaptureOpen
+    if (laserCaptureOpen) {
+        if (fusionPreviewExpanded) {
+            fusionPreviewExpanded = false
+            applyCleanChromeVisibility()
+        }
+        val wantArOnly = !liveMeshOn && arScanOverlayEnabled
+        if (wantArOnly) {
+            if (b.fusionPreviewCard.visibility != View.VISIBLE) {
+                setFusionPreviewVisible(true, reset = false)
+            } else {
+                applyFusionPreviewLayout()
+            }
+        } else if (b.fusionPreviewCard.visibility == View.VISIBLE || processor.fusionPreviewListener != null) {
+            setFusionPreviewVisible(false, reset = false)
+        }
+        return
+    }
     val captureOpen = photoDir != null || splatSession != null
     val trackingLive = vio?.initialized == true || tagTracker.latest?.poseValid == true
-    val wantVisible = !liveMesh.active && (captureOpen || trackingLive)
+    val wantVisible = !liveMeshOn && (captureOpen || trackingLive)
     if (wantVisible) {
         if (b.fusionPreviewCard.visibility != View.VISIBLE) {
             setFusionPreviewVisible(true, reset = !captureOpen)
+        } else {
+            applyFusionPreviewLayout()
         }
     } else if (b.fusionPreviewCard.visibility == View.VISIBLE) {
         setFusionPreviewVisible(false)
@@ -214,6 +253,7 @@ internal fun MainActivity.syncMinimapPreview() {
 }
 
 internal fun MainActivity.resolvedFusionPreviewMode(): FusionPreviewView.ViewMode {
+    if (isLaserCaptureSessionOpen()) return FusionPreviewView.ViewMode.AR_OVERLAY
     if (fusionPreviewExpanded) return FusionPreviewView.ViewMode.FULL_ORBIT
     val onCalib = readiness.isCalibStep(wizard.step)
     val onSplat = splatSession != null || wizard.step == Step.SPLAT
@@ -229,16 +269,25 @@ internal fun MainActivity.toggleArScanOverlay() {
     if (arScanOverlayEnabled && fusionPreviewExpanded) {
         fusionPreviewExpanded = false
     }
+    val laserCaptureOpen = isLaserCaptureSessionOpen()
+    syncMinimapPreview()
     applyCleanChromeVisibility()
     if (b.fusionPreviewCard.visibility == View.VISIBLE) {
         applyFusionPreviewLayout()
         updateFusionPreviewBadge()
     }
     renderWizard()
-    status(if (arScanOverlayEnabled) "Full-screen AR scan overlay ON" else "AR scan overlay OFF (3D minimap)")
+    status(
+        if (laserCaptureOpen) {
+            if (arScanOverlayEnabled) "Coarse AR laser overlay ON" else "Coarse AR laser overlay OFF"
+        } else {
+            if (arScanOverlayEnabled) "Full-screen AR scan overlay ON" else "AR scan overlay OFF (3D minimap)"
+        },
+    )
 }
 
 internal fun MainActivity.toggleFusionPreviewExpanded() {
+    if (isLaserCaptureSessionOpen()) return
     if (b.fusionPreviewCard.visibility != View.VISIBLE) return
     fusionPreviewExpanded = !fusionPreviewExpanded
     applyCleanChromeVisibility()
@@ -258,7 +307,8 @@ internal fun MainActivity.applyFusionPreviewLayout() {
     val pfTopNow = if (pfW > 0 && pfH > 0) b.cameraSplitContainer.top + b.previewFrame.top else 0
     val stageW = b.previewStage.width
     val hasPhoto = photoDir != null
-    val layoutKey = "${mode.ordinal}|$pfW|$pfH|$pfLeftNow|$pfTopNow|$topHeaderH|$stageW|$hasPhoto"
+    val laserCaptureOpen = isLaserCaptureSessionOpen()
+    val layoutKey = "${mode.ordinal}|$pfW|$pfH|$pfLeftNow|$pfTopNow|$topHeaderH|$stageW|$hasPhoto|$laserCaptureOpen"
     if (layoutKey == lastFusionLayoutKey) return
     lastFusionLayoutKey = layoutKey
 
@@ -301,6 +351,8 @@ internal fun MainActivity.applyFusionPreviewLayout() {
             b.fusionPreviewBadge.layoutParams = badgeLp
             b.fusionPreviewExpandBtn.layoutParams = expandLp
             b.fusionPreviewBadge.visibility = if (hasPhoto) View.VISIBLE else View.GONE
+            // Hide 3D orbit minimap button during active laser capture so minimap cannot be opened.
+            b.fusionPreviewExpandBtn.visibility = if (laserCaptureOpen) View.GONE else View.VISIBLE
             b.fusionPreviewExpandBtn.text = "3D ⤢"
             b.overlay.avoidBottomRightPx = 0
         }
@@ -319,6 +371,7 @@ internal fun MainActivity.applyFusionPreviewLayout() {
             b.fusionPreviewBadge.layoutParams = badgeLp
             b.fusionPreviewExpandBtn.layoutParams = expandLp
             b.fusionPreviewBadge.visibility = View.VISIBLE
+            b.fusionPreviewExpandBtn.visibility = View.VISIBLE
             b.fusionPreviewExpandBtn.text = "⤡"
             b.overlay.avoidBottomRightPx = 0
         }
@@ -345,6 +398,7 @@ internal fun MainActivity.applyFusionPreviewLayout() {
             b.fusionPreviewBadge.layoutParams = badgeLp
             b.fusionPreviewExpandBtn.layoutParams = expandLp
             b.fusionPreviewBadge.visibility = View.VISIBLE
+            b.fusionPreviewExpandBtn.visibility = View.VISIBLE
             b.fusionPreviewExpandBtn.text = "⤢"
             b.overlay.avoidBottomRightPx = 0
         }
@@ -380,13 +434,12 @@ internal fun MainActivity.updateFusionPreviewBadge() {
         b.fusionPreviewBadge.setIfChanged(label)
         return
     }
-    val pts = b.fusionPreviewView.totalCapturedPoints
-    val kfs = b.fusionPreviewView.totalKeyframes
-    val ptsLabel = if (pts >= 1000) "%.1fk".format(Locale.US, pts / 1000f) else pts.toString()
+    val vox = b.fusionPreviewView.coarseVoxelCount
+    val voxLabel = if (vox >= 1000) "%.1fk".format(Locale.US, vox / 1000f) else vox.toString()
     val fs = activeFusionPhotos ?: fusionStillSession
     val text = when {
-        fs != null && fs.savedCount > 0 -> "$ptsLabel pts · ${fs.savedCount} HD"
-        else -> "$ptsLabel pts"
+        fs != null && fs.savedCount > 0 -> "$voxLabel vox · ${fs.savedCount} HD"
+        else -> "$voxLabel vox"
     }
     val modeTag = if (resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY) " · AR" else ""
     if (resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY) {

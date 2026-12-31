@@ -186,7 +186,7 @@ def _circular_span_deg(angles: np.ndarray) -> float:
 
 
 def _is_plausible(n: np.ndarray, d_mm: float) -> bool:
-    return (15.0 <= -d_mm <= 350.0) and (max(abs(float(n[0])), abs(float(n[1]))) >= 0.85)
+    return (15.0 <= -d_mm <= 350.0) and (max(abs(float(n[0])), abs(float(n[1]))) >= 0.60)
 
 
 def _extract_frame_rs_kinematics(

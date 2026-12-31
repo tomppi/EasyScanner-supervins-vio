@@ -330,6 +330,7 @@ internal fun MainActivity.switchFusionPass(next: FusionPass) {
         processor.liveLaserDriftMonitor.reset()
         scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
         syncSplatCameraMode()
+        fusionPreviewExpanded = false
         processor.recordingActive = true
         processor.command(Cmd.SCAN_START, if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null)
         status(
@@ -531,7 +532,14 @@ internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
                 return@startPhotos
             }
         }
-        setFusionPreviewVisible(true, reset = true)
+        if (isLaserCaptureSessionOpen()) {
+            fusionPreviewExpanded = false
+            b.fusionPreviewView.clearPreview()
+            setFusionPreviewVisible(arScanOverlayEnabled && !liveMesh.active, reset = true)
+        } else {
+            setFusionPreviewVisible(true, reset = true)
+        }
+        syncScanPreviewStreaming()
         if (laserOnly) {
             val scanArg = if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null
             processor.command(Cmd.SCAN_START, scanArg) { msg ->
