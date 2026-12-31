@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Direct monolithic watertight CSG remix of Printables #934616 (`BASE_Threaded.stl` + `SLIDER.STL`)
-for Samsung Galaxy Z Fold5 (15 mm V-jaw) + 35x45 mm adhesive mini-breadboard + breadboard-side
-recessed wire channel + permanently integrated monolithic Ø11.85 x 25.0 mm laser pin (1/4"-20
-tripod hole completely removed!).
+for Samsung Galaxy Z Fold5 (15 mm V-jaw) + 35x45 mm adhesive mini-breadboard + rigid no-spring
+jaw-to-flange block + permanently integrated monolithic Ø11.85 x 80.0 mm laser pin with 20 mm
+reinforced tapered root (1/4"-20 tripod hole and wire channel completely removed!).
 
 Run with the manifold3d venv:
   /home/tomppi/.gemini/antigravity/brain/50c65be5-7b91-46c7-a00f-94f8ec89fcd9/scratch/venv/bin/python remix_934616_15mm.py
@@ -11,12 +11,14 @@ Run with the manifold3d venv:
 Outputs (all Z_min = 0.000 mm, print-bed flat, ZERO supports required, 1 single connected shell):
   1. BASE_15mm_pin_breadboard.stl — single monolithic watertight mesh (connected_components == 1!):
      - 15.60 mm widened V-jaw matching SLIDER_15mm.stl
+     - S-spring dampening & dead dovetail sliding channel completely removed & filled 100% solid (PLA-ready, zero voids!)
      - 1/4"-20 tripod hole completely removed & filled solid
-     - Permanently integrated monolithic Ø11.85 x 25.0 mm solid pin with smooth root flare on X = 0
-     - Flat 45.0 x 36.0 mm side-wing double-sided adhesive breadboard pad on Z = 0 (100% clear of
-       S-springs, floating center dovetail rail, and SLIDER_15mm travel!)
-     - Continuous 5.0 x 3.6 mm recessed wire channel carved on the Z = 0 BREADBOARD-FACING side
-       with alternating flat-on-bed snap-in wire retention clips (press pre-soldered wires straight in!)
+     - Permanently integrated monolithic Ø11.85 x 80.0 mm solid pin with 20 mm reinforced tapered root
+       (Ø21.0 -> Ø11.85 mm over X = 0..20 mm for ~10x root stiffness, 62.5 mm straight Ø11.85 mm clamping
+       zone X = 20..82.5 mm -> 216.0 mm overall length, fits straight on a 220 mm bed, ~50..95 mm baseline!)
+     - Solid unbroken 8.40 mm thick 45.0 x 36.0 mm side-wing breadboard pad on Z = 0 fused directly into
+       D-shaft & rigid V-jaw (wire channel removed; 3.76x stiffer, 100% clear of Fold5 back glass & SLIDER!)
+     - Taller Z-lock bottom stop hooks (Z = 27.0 mm, +6.6 mm longer, 4.5 mm thick + tall outer buttress gussets)
      - 100% bit-exact untouched Ø16.5 mm D-shaft threads!
   2. SLIDER_15mm.stl — widened 15.60 mm V-jaw, untouched D-sleeve & guide hook.
 """
@@ -214,10 +216,57 @@ def build_widened_base_manifold(base_tris):
     orig_thr = sorted(set(p for t in base_tris for p in t if p[0] < -75.0))
     new_thr = sorted(set(p for t in widened for p in t if p[0] < -75.0))
     assert orig_thr == new_thr, "D-shaft threads were unexpectedly modified!"
-    return tris_to_manifold(widened, "BASE_15mm_widened")
+    m_base = tris_to_manifold(widened, "BASE_15mm_widened")
+
+    # Remove the flexing S-spring dampening section (X in [-17.75 .. -6.37], Y in [-20.5 .. +20.5])
+    # and replace it with a 100% solid monolithic arch-topped structural block fusing the fixed V-jaw
+    # straight into the solid end flange (zero creep/flex in PLA, stays >3.4 mm clear behind V-groove apex!).
+    z_bed = -2.540
+    spring_cut = box_manifold(-17.75, -6.37, -20.5, 20.5, z_bed - 1.0, 32.0)
+
+    # Arch-topped YZ profile (in unshifted Z) matching the exact inner envelope of both the V-jaw back
+    # (Y = +/-16.51, Z_shifted = 0..27.6) and the rounded end flange (Y = +/-17.5 -> +/-10.0 at Z_shifted = 26.5):
+    prof_yz = [
+        (-16.50, z_bed),
+        ( 16.50, z_bed),
+        ( 16.50, 15.00 - 2.540),
+        ( 14.50, 19.00 - 2.540),
+        ( 11.50, 23.50 - 2.540),
+        (  9.20, 26.50 - 2.540),
+        ( -9.20, 26.50 - 2.540),
+        (-11.50, 23.50 - 2.540),
+        (-14.50, 19.00 - 2.540),
+        (-16.50, 15.00 - 2.540),
+    ]
+    bx0, bx1 = -19.20, -3.00  # Deeply anchored into V-jaw back (apex at -22.66) and end flange (-6.35..0.00)
+    btris = []
+    for k in range(1, len(prof_yz) - 1):
+        p0, p1, p2 = prof_yz[0], prof_yz[k], prof_yz[k + 1]
+        btris.append(((bx0, p0[0], p0[1]), (bx0, p2[0], p2[1]), (bx0, p1[0], p1[1])))
+        btris.append(((bx1, p0[0], p0[1]), (bx1, p1[0], p1[1]), (bx1, p2[0], p2[1])))
+    for i in range(len(prof_yz)):
+        j = (i + 1) % len(prof_yz)
+        a0 = (bx0, prof_yz[i][0], prof_yz[i][1])
+        a1 = (bx0, prof_yz[j][0], prof_yz[j][1])
+        b0 = (bx1, prof_yz[i][0], prof_yz[i][1])
+        b1 = (bx1, prof_yz[j][0], prof_yz[j][1])
+        btris.append((a0, a1, b1))
+        btris.append((a0, b1, b0))
+    solid_bridge = tris_to_manifold(btris, "Solid_JawToFlange_NoSpring")
+
+    # Fill the dead floating-jaw dovetail sliding channel (X = -59.5 .. -18.0, |Y| <= 5.2, Z_shifted = 0..12.68)
+    # and the under-jaw sliding air tunnels (X = -27.6 .. -18.0, |Y| <= 15.0, Z_shifted = 0..14.40, safely below
+    # the V-groove lower lip at Z = 15.21 mm!) while keeping the X < -72 mm SLIDER D-shaft track 100% untouched!
+    dovetail_fill = box_manifold(-59.5, -18.0, -5.2, 5.2, z_bed, 12.68 - 2.540)
+    jaw_under_fill = box_manifold(-27.6, -18.0, -15.0, 15.0, z_bed, 14.40 - 2.540)
+
+    m_rigid = (m_base - spring_cut) + solid_bridge + dovetail_fill + jaw_under_fill
+    assert m_rigid.status().name == "NoError", f"Solid jaw bridge CSG failed: {m_rigid.status()}"
+    print(f"[Manifold:BASE_15mm_solid_no_spring] verts={m_rigid.num_vert()} tris={m_rigid.num_tri()} vol={m_rigid.volume()/1000:.2f}cm3")
+    return m_rigid
 
 
-# ── Part 2: Tripod Hole Filler + Monolithic Permanently-Fused Ø11.85x25 mm Pin ─
+# ── Part 2: Tripod Hole Filler + Monolithic Permanently-Fused Ø11.85x80 mm Pin ─
 
 def build_monolithic_pin_and_hole_fill():
     """
@@ -226,12 +275,12 @@ def build_monolithic_pin_and_hole_fill():
        To make CSG boolean rock-solid with zero coplanar sliver faces at X = -6.35, we fill the hole
        inside X = -6.35 .. +0.20 with a Ø11.0 mm cylinder intersected with the flange envelope
        (X >= -6.35, Z >= -2.54) so X = -6.35 closes flush and flat!
-    2. Monolithically extrudes the Ø11.85 x 25.0 mm solid pin straight out of X = 0.00:
+    2. Monolithically extrudes the Ø11.85 x 80.0 mm solid pin straight out of X = 0.00 with a 20 mm reinforced base:
        - X = -6.35 ..  0.00 mm: solid Ø11.0 mm fill inside the flange (erases all 3,082 1/4"-20 thread tris!)
-       - X = -1.00 ..  0.00 mm: smooth internal transition into flange (erased internally by union)
-       - X =  0.00 .. +2.50 mm: smooth integrated structural flare Ø16.0 -> Ø11.85 mm (monolithic look & high strength!)
-       - X = +2.50 .. +26.70 mm: 24.2 mm straight Ø11.85 mm cylindrical pin (0.15 mm slip fit for 12 mm clamp)
-       - X = +26.70 .. +27.50 mm: 0.8 mm 45° tip lead-in chamfer -> 25.0 mm clear usable pin!
+       - X = -3.00 ..  0.00 mm: anchored deep inside solid flange
+       - X =  0.00 .. +20.00 mm: 20 mm smooth reinforced tapered root Ø21.0 -> Ø11.85 mm (~10x root bending stiffness!)
+       - X = +20.00 .. +81.70 mm: 61.7 mm straight Ø11.85 mm cylindrical pin (0.15 mm slip fit for 12 mm clamp)
+       - X = +81.70 .. +82.50 mm: 0.8 mm 45° tip lead-in chamfer -> 62.5 mm straight clamping zone (82.5 mm total!)
        Centered at Y = 0.00, Z = +3.00 mm (unshifted -> Z = 5.54 mm shifted), with flat bottom chord
        flush on Z = -2.540 mm (Z_shifted = 0.000 mm) so it prints flat with ZERO supports and full-length fibers!
     """
@@ -284,104 +333,68 @@ def build_monolithic_pin_and_hole_fill():
         "TripodHole_SolidFill",
     )
 
-    # 2. Permanently integrated monolithic pin: smooth flared fillet directly off the X = 0.00 flange face!
+    # 2. Permanently integrated monolithic pin: 20 mm smooth reinforced tapered base (Ø21.0 -> Ø11.85 mm)
+    #    extending off the X = 0.00 flange face (~10x bending stiffness at root, zero stress riser, bed-flat)!
     pin = tris_to_manifold(
         loft_sections([
-            (-2.00, ring_yz(8.00,  cz=pin_cz, z_floor=z_bed)),        # Anchored deep inside solid flange
-            (0.00,  ring_yz(8.00,  cz=pin_cz, z_floor=z_bed)),        # Seamless Ø16.0 mm flared root on X = 0
-            (0.60,  ring_yz(7.15,  cz=pin_cz, z_floor=z_bed)),        # Smooth concave-like fillet curve
-            (1.40,  ring_yz(6.35,  cz=pin_cz, z_floor=z_bed)),
-            (2.50,  ring_yz(5.925, cz=pin_cz, z_floor=z_bed)),        # Enters Ø11.85 mm straight pin
-            (26.70, ring_yz(5.925, cz=pin_cz, z_floor=z_bed)),        # 24.2 mm straight Ø11.85 mm pin (bed-flat!)
-            (27.50, ring_yz(5.125, cz=pin_cz, z_floor=z_bed + 0.40)), # 0.8 mm 45° tip chamfer -> 25.0 mm usable pin!
+            (-3.00, ring_yz(10.50, cz=pin_cz, z_floor=z_bed)),        # Anchored deep inside solid flange
+            (0.00,  ring_yz(10.50, cz=pin_cz, z_floor=z_bed)),        # Wide Ø21.0 mm reinforced root on X = 0
+            (3.00,  ring_yz(9.55,  cz=pin_cz, z_floor=z_bed)),        # Smooth concave structural taper
+            (6.50,  ring_yz(8.55,  cz=pin_cz, z_floor=z_bed)),
+            (10.50, ring_yz(7.55,  cz=pin_cz, z_floor=z_bed)),
+            (14.50, ring_yz(6.70,  cz=pin_cz, z_floor=z_bed)),
+            (17.50, ring_yz(6.20,  cz=pin_cz, z_floor=z_bed)),
+            (20.00, ring_yz(5.925, cz=pin_cz, z_floor=z_bed)),        # Blends smoothly into Ø11.85 mm straight pin
+            (81.70, ring_yz(5.925, cz=pin_cz, z_floor=z_bed)),        # 61.7 mm straight Ø11.85 mm pin (bed-flat!)
+            (82.50, ring_yz(5.125, cz=pin_cz, z_floor=z_bed + 0.40)), # 0.8 mm 45° tip chamfer -> 62.5 mm usable straight pin!
         ]),
-        "Monolithic_Pin_11.85x25mm",
+        "Monolithic_Pin_11.85x80mm_20mmRoot",
     )
     return hole_fill + pin
 
 
-# ── Part 3: Side-Wing 35x45 mm Breadboard Pad + BREADBOARD-SIDE (Z=0) Wire Channel ─
+# ── Part 3: Solid Side-Wing 35x45 mm Breadboard Pad + Taller Z-Lock Hooks ────
 
-def build_breadboard_wing_and_z0_wire_channel():
+def build_breadboard_wing_and_zlock():
     """
-    100% JAM-FREE side-wing 35x45 mm breadboard shelf + wire channel ON THE BREADBOARD SIDE (Z = 0)!
-      - Total solid thickness: Z = -2.540 .. +2.860 mm (5.40 mm thick; 7.30 mm clear below Fold5 back glass!)
-      - Flat adhesive breadboard pad on Z = -2.540 mm (Z_shifted = 0.000 mm):
+    100% SOLID, JAM-FREE side-wing 35x45 mm breadboard shelf + taller Z-lock hooks (wire channel removed!):
+      - Total solid thickness: Z = -2.540 .. +5.860 mm (8.40 mm thick, 3.76x stiffer; 4.60 mm clear below Fold5 back glass!)
+      - Completely flat, unbroken 45.0 x 36.0 mm adhesive breadboard pad on Z = 0.000 mm:
         * X in [-74.5 .. -29.5 mm] (45.0 mm) x Y in [+7.0 .. +43.0 mm] (36.0 mm)
-        * Anchors ONLY into the stationary outer smooth shaft wall (Y in [+4.8 .. +7.0 mm]), staying
-          1.62 mm clear of the floating center dovetail rail slot (|Y| <= 3.18 mm)!
-        * 8.08 mm clear of SLIDER_15mm on a bare Fold5 (4.58 mm clear even at full S-spring compression!).
-        * 1.56 mm air gap before the floating V-jaw (X = -27.94 mm), 2.45 mm air gap outside the S-springs!
-      - Continuous recessed 5.0 mm wide x 3.6 mm deep wire channel carved DIRECTLY INTO THE Z = 0
-        BREADBOARD-FACING SIDE (Z = -2.540 .. +1.060 mm), with a solid 1.80 mm smooth phone-facing roof
-        (Z = +1.060 .. +2.860 mm — bridges 5.0 mm cleanly with ZERO supports!):
-        * Lead-in mouth at X = -32.5 .. -29.5 mm, Y = +24.0 .. +29.0 mm right at the breadboard edge!
-        * Straight outer run X = -29.5 .. -0.2 mm, Y = +24.0 .. +29.0 mm (2.5 mm walls on both sides).
-        * 90° inward turn right beside the solid end flange (X = -5.2 .. -0.2 mm, Y = +16.2 .. +29.0 mm)
-          exiting straight toward +X right beside the monolithic Ø11.85 mm pin root!
-        * 4 alternating snap-in wire retention clips printed 100% flat on the build plate (Z = -2.54..-1.34,
-          1.20 mm thick, leaving a 2.40 mm deep x 5.0 mm wide cavity inside + 2.2 mm zigzag press-in gap):
-          lay pre-soldered red/black laser wires straight in from the breadboard side without desoldering!
+        * Anchors into the stationary outer smooth shaft wall (Y in [+4.8 .. +7.0 mm]), staying
+          1.62 mm clear of the center dovetail rail slot (|Y| <= 3.18 mm), and fuses directly into
+          the rigid fixed V-jaw base (X = -29.8 .. -18.5 mm, Y = 7.0 .. 18.5 mm)!
+        * 8.08 mm clear of SLIDER_15mm on a bare Fold5.
     """
     z_bed = -2.540
-    z_clip = -1.340   # 1.20 mm thick build-plate snap-in retention fingers (zero overhangs, zero supports!)
-    z_roof = 1.060    # 3.60 mm deep recessed channel (2.40 mm clear height inside clips!)
-    z_top = 2.860     # 1.80 mm solid unbroken phone-facing roof (total thickness 5.40 mm, 7.30 mm below phone!)
+    z_top = 5.860     # 8.40 mm solid unbroken breadboard plate (3.76x stiffer, 4.60 mm below Fold5 back glass!)
 
-    # Solid body of shelf + outer spine + flange tie-in
+    # Solid body of breadboard shelf + shaft anchor + rigid V-jaw base tie-in (no wire channel / arm!)
     solid = (
-        # 1. Main 45.0 x 36.0 mm breadboard shelf
+        # 1. Main 45.0 x 36.0 mm solid unbroken breadboard shelf
         box_manifold(-74.5, -29.5, 7.0, 43.0, z_bed, z_top)
         # 2. Anchor fused solidly into stationary outer smooth shaft wall (Y = 4.8..7.5, safely outside |Y|<=3.18!)
         + box_manifold(-74.5, -29.5, 4.8, 7.5, z_bed + 0.40, z_top)
         + box_manifold(-74.5, -29.5, 5.5, 7.5, z_bed, z_top)
-        # 3. Outer wire-channel arm bridging breadboard (X=-29.5) -> end flange (X=-0.2) outside S-springs
-        + box_manifold(-29.8, -0.2, 21.5, 31.5, z_bed, z_top)
-        # 4. End-flange structural tie-in fusing solidly into stationary end flange (X=-6.2..-0.2, Y=9.0..22.0)
-        + box_manifold(-6.2, -0.2, 15.6, 22.0, z_bed, z_top)
-        + box_manifold(-6.2, -0.2, 9.0, 16.0, z_bed + 0.40, z_top)
+        # 3. Direct rigid tie-in fusing breadboard shelf straight into shaft & fixed V-jaw base (zero Z=0 seam!)
+        + box_manifold(-29.8, -18.5, 4.8, 18.5, z_bed, z_top)
     )
 
-    # Carve continuous recessed 5.0 x 3.6 mm wire channel DIRECTLY INTO THE Z = 0 BREADBOARD FACE!
-    # Keep a solid 1.6 mm front corner wall (X = -1.8 .. -0.2, Y = 22.5 .. 31.5) so there is zero hanging
-    # corner flap; wires turn cleanly 90° inward and exit straight toward +X at Y = 17.5 .. 22.5 right
-    # beside the solid end flange and monolithic pin root!
-    z_cut0 = z_bed - 0.50
-    channel_cut = (
-        # Breadboard edge lead-in notch (X = -32.5 .. -29.5, Y = 24.0 .. 29.0)
-        box_manifold(-32.5, -29.0, 24.0, 29.0, z_cut0, z_roof)
-        # Straight arm channel (X = -29.5 .. -1.8, Y = 24.0 .. 29.0)
-        + box_manifold(-29.5, -1.8, 24.0, 29.0, z_cut0, z_roof)
-        # 90° inward elbow (X = -5.6 .. -1.8, Y = 17.5 .. 29.0) -> 3.8 mm wide turn with solid front corner!
-        + box_manifold(-5.6, -1.8, 17.5, 29.0, z_cut0, z_roof)
-        # Clean +X wire exit port beside the end flange (X = -5.6 .. +0.2, Y = 17.5 .. 22.5 -> 5.0 mm exit!)
-        + box_manifold(-5.6, 0.2, 17.5, 22.5, z_cut0, z_roof)
-    )
-
-    # Add back 4 alternating build-plate snap-in retention clips (Z = z_bed .. z_clip = 1.20 mm flat on bed!)
-    # Each finger extends 2.7 mm across the 5.0 mm channel from alternating walls -> press pre-soldered wires right in!
-    clips = (
-        box_manifold(-26.5, -23.5, 23.5, 26.7, z_bed, z_clip)  # Clip 1 (from inner wall)
-        + box_manifold(-19.5, -16.5, 26.3, 29.5, z_bed, z_clip)  # Clip 2 (from outer wall)
-        + box_manifold(-12.5, -9.5,  23.5, 26.7, z_bed, z_clip)  # Clip 3 (from inner wall)
-        + box_manifold(-4.2,  -1.4,  17.0, 20.2, z_bed, z_clip)  # Clip 4 (at pin-root exit!)
-    )
-
-    # 5. Phone Z-Lock bottom edge stop:
-    #    - Extends breadboard flat plate +15.0 mm downward away from screw mount (Y = 43.0 -> 58.0 mm, plus 4.0 mm lip wall to Y = 62.0 mm)
-    #    - Rises +15.0 mm outwards toward the phone (+Z: z_top = 2.86 -> 17.86 unshifted, i.e. Z = 5.40 -> 20.40 mm shifted,
-    #      engaging cleanly onto the Fold5 14.5 mm edge centered in the Z = 15.0..27.6 mm V-jaw!)
+    # 5. Phone Z-Lock bottom edge stop (taller hooks + stiffer 4.5 mm wall + full-height outer buttresses):
+    #    - Extends thickened 8.40 mm breadboard flat plate +15.0 mm downward (Y = 43.0 -> 58.0 mm, plus 4.5 mm lip wall to Y = 62.5 mm)
+    #    - Rises to Z_shifted = 27.00 mm (+18.60 mm above plate top, +6.60 mm longer than previous 20.40 mm hooks!),
+    #      engaging 14.0 mm of the Fold5's 14.5 mm edge (Z = 13.0..27.5 mm) while staying flush just under the screen bezel!
     #    - Centered 19.0 mm USB-C pass-through notch (X = -66.0 .. -47.0 mm, centered at -56.5 mm for bare/cased Fold5)
     #      gives crisp 2-point kinematic edge registration (zero rocking!) while keeping USB-C cable clearance!
-    #    - Support-free 45-deg outer stiffening gussets on +Y back face (Y = 62.0 .. 67.0 mm, flat on Z = 0) for rigid layer-line strength!
-    z_lip_top = z_top + 15.0  # +15.0 mm outwards from shelf top -> Z_shifted = 20.40 mm
+    #    - Support-free tall outer stiffening buttress gussets on +Y back face (Y = 62.5 .. 70.0 mm, flat on Z = 0, up to Z = 24.5 mm)!
+    z_lip_top = 24.460        # Z_shifted = 27.00 mm (+6.60 mm taller Z-lock hooks -> catches 14.0 mm of Fold5 edge!)
     y_ext_end = 58.0          # +15.0 mm downward past Y = 43.0 mm breadboard edge (inner phone contact face!)
-    y_wall_out = 62.0         # 4.0 mm thick vertical stop wall (Y = 58.0 .. 62.0 mm)
+    y_wall_out = 62.5         # 4.5 mm thick vertical stop wall (Y = 58.0 .. 62.5 mm)
 
     def make_outer_gusset(gx0, gx1):
-        # Right-triangular prism on outer +Y face: Y = 62.0..67.5, Z = z_bed..z_lip_top-2.0 (45 deg slope, zero overhangs!)
-        y0, y1 = y_wall_out - 0.5, y_wall_out + 5.5
-        z0, z1 = z_bed, z_top + 11.5
+        # Support-free buttress prism on outer +Y face: Y = 62.5..70.0, Z = z_bed..z_lip_top-2.5 (Z_shifted = 24.5 mm, zero overhangs!)
+        y0, y1 = y_wall_out - 0.5, y_wall_out + 7.5
+        z0, z1 = z_bed, z_lip_top - 2.5
         # Build convex hull from 6 vertices (base on Z=z_bed, vertical back at y0, top shelf at z_top)
         pts = [
             (gx0, y0, z0), (gx0, y1, z0), (gx0, y1, z_top), (gx0, y0, z1),
@@ -422,13 +435,13 @@ def build_breadboard_wing_and_z0_wire_channel():
 
     # 6. Continuous root fillet/gusset reinforcing the 45 mm breadboard-to-screw-mount junction:
     #    - Anchors into solid stationary outer D-shaft wall (Y = 5.2 .. 6.8 mm, 2.0 mm clear of |Y|<=3.18 dovetail slot!)
-    #    - Doubles root thickness from 5.40 mm -> 10.40 mm (~7x bending stiffness!), blending smoothly under the
-    #      D-shaft crown (Z_shifted = 10.7..11.8 mm) and staying 2.60 mm clear below the Fold5 back glass (Z = 13.0 mm)!
-    #    - Slopes cleanly down to the breadboard shelf top (Z_shifted = 5.40 mm) at Y = 15.0 mm (zero overhangs/supports!).
+    #    - Thickens root from 8.40 mm -> 11.40 mm, blending smoothly under the D-shaft crown (Z_shifted = 12.70 mm)
+    #      and staying 1.60 mm clear below the Fold5 back glass (Z = 13.0 mm)!
+    #    - Slopes cleanly down to the breadboard shelf top (Z_shifted = 8.40 mm) at Y = 15.0 mm (zero overhangs/supports!).
     def make_shaft_root_fillet(fx0, fx1):
-        # 4-sided profile in (Y, Z) unshifted: base inside shelf at z_top - 1.0, rising to z_top + 5.0 (Z_shifted = 10.40)
+        # 5-sided profile in (Y, Z) unshifted: base inside shelf at z_top - 1.0, rising to z_top + 3.0 (Z_shifted = 11.40)
         z_lo = z_top - 1.0
-        z_hi = z_top + 5.0  # unshifted 7.86 -> shifted 10.40 mm (2.60 mm below Fold5 back glass!)
+        z_hi = z_top + 3.0  # unshifted 8.86 -> shifted 11.40 mm (1.60 mm below Fold5 back glass!)
         prof = [(5.2, z_lo), (15.0, z_lo), (15.0, z_top), (6.8, z_hi), (5.2, z_hi)]
         tris = []
         # Triangulate convex 5-gon end caps (fan from vertex 0)
@@ -448,9 +461,9 @@ def build_breadboard_wing_and_z0_wire_channel():
 
     shaft_reinforce = make_shaft_root_fillet(-74.5, -29.5)
 
-    wing = (solid - channel_cut) + clips + z_lock + shaft_reinforce
+    wing = solid + z_lock + shaft_reinforce
     assert wing.status().name == "NoError"
-    print(f"[Manifold:BreadboardWing_Z0_WireChannel_ZLock] verts={wing.num_vert()} tris={wing.num_tri()} vol={wing.volume()/1000:.2f}cm3")
+    print(f"[Manifold:BreadboardWing_Solid_ZLock] verts={wing.num_vert()} tris={wing.num_tri()} vol={wing.volume()/1000:.2f}cm3")
     return wing
 
 
@@ -517,46 +530,12 @@ def audit_final_mesh(final_tris, slider_tris):
                 x_hits.append(xv)
     x_hits = sorted(set(x_hits))
     print(f"[AUDIT] Pin centerline raycast (Y=0, Z=5.54, X>-7): X surfaces = {x_hits}")
-    # Should enter solid flange at X = -6.35 and exit pin tip at X = +27.50 with ZERO internal wall at X = 0!
-    seam_hits = [x for x in x_hits if -5.5 < x < 26.5]
+    # Should enter solid flange at X = -6.35 and exit pin tip at X = +82.50 with ZERO internal wall at X = 0!
+    seam_hits = [x for x in x_hits if -5.5 < x < 81.5]
     assert not seam_hits, f"Internal seam found inside monolithic pin at X={seam_hits}!"
+    assert x_hits and abs(x_hits[-1] - 82.50) < 0.05, f"Expected pin tip at X=82.50, got {x_hits}!"
 
-    # 3. Verify wire channel opens ON Z = 0.00 (breadboard side) and is CLOSED on Z = 5.40 (phone side)!
-    ch_hits = []
-    for a, b, c in final_tris:
-        if min(a[0], b[0], c[0]) > -15.0 or max(a[0], b[0], c[0]) < -15.0:
-            continue
-        if min(a[1], b[1], c[1]) > 26.5 or max(a[1], b[1], c[1]) < 26.5:
-            continue
-        x0, y0 = a[0], a[1]
-        x1, y1 = b[0], b[1]
-        x2, y2 = c[0], c[1]
-        den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
-        if abs(den) < 1e-9:
-            continue
-        w0 = ((y1 - y2) * (-15.0 - x2) + (x2 - x1) * (26.5 - y2)) / den
-        w1 = ((y2 - y0) * (-15.0 - x2) + (x0 - x2) * (26.5 - y2)) / den
-        w2 = 1.0 - w0 - w1
-        if w0 >= -1e-5 and w1 >= -1e-5 and w2 >= -1e-5:
-            ch_hits.append(round(w0 * a[2] + w1 * b[2] + w2 * c[2], 2))
-    ch_hits = sorted(set(ch_hits))
-    print(f"[AUDIT] Wire channel raycast (X=-15.0, Y=26.5): Z surfaces = {ch_hits} (expect [3.60, 5.40] = OPEN on Z=0 breadboard side!)")
-    assert ch_hits == [3.6, 5.4], f"Wire channel not open on Z=0 breadboard side! got {ch_hits}"
-
-    # 4. Verify SLIDER_15mm clearance across Fold5 clamping widths
-    for label, pw, comp in [
-        ("Fold5 bare (67.1mm, relaxed)", 67.1, 0.0),
-        ("Fold5 bare (67.1mm, 3.5mm S-spring compressed)", 67.1, 3.5),
-        ("Fold5 cased (72.0mm, relaxed)", 72.0, 0.0),
-        ("Small phone (60.0mm, relaxed)", 60.0, 0.0),
-    ]:
-        sl_m = map_slider_to_base(slider_tris, pw, comp)
-        sl_max_x = max(p[0] for t in sl_m for p in t)
-        gap = -74.50 - sl_max_x
-        print(f"[AUDIT] {label}: SLIDER max_X={sl_max_x:.2f} vs Shelf min_X=-74.50 -> gap={gap:+.2f} mm")
-        assert gap >= 0.9
-
-    # 5. Verify Z-lock downward extension (+15 mm to Y=58.0) and outward stop ears (+15 mm to Z=20.40) + USB-C cutout!
+    # 3. Verify wire channel & side arm are completely removed (breadboard pad solid unbroken [0.0, 8.4], old arm air [])!
     def z_hits_at(xq, yq):
         zh = []
         for a, b, c in final_tris:
@@ -572,20 +551,58 @@ def audit_final_mesh(final_tris, slider_tris):
                 zh.append(round(w0 * a[2] + w1 * b[2] + w2 * c[2], 2))
         return sorted(set(zh))
 
-    z_ext = z_hits_at(-56.0, 50.0)    # Flat 15mm downward extension (expect [0.0, 5.4])
-    z_ear_l = z_hits_at(-70.0, 60.0)  # Left Z-lock stop ear (expect [0.0, 20.4])
-    z_ear_r = z_hits_at(-38.0, 60.0)  # Right Z-lock stop ear (expect [0.0, 20.4])
-    z_usbc = z_hits_at(-56.0, 60.0)   # Centered USB-C notch (expect [0.0, 5.4])
-    z_root = z_hits_at(-52.0, 8.5)    # Reinforced breadboard-to-shaft junction (expect ~9.36 mm, < 11.0 mm clear of Fold5!)
-    z_dovetail = z_hits_at(-52.0, 0.0) # Center floating dovetail rail stays untouched!
-    print(f"[AUDIT] Z-Lock & Root raycasts: flat_ext={z_ext} left_ear={z_ear_l} right_ear={z_ear_r} usbc_notch={z_usbc} root@Y8.5={z_root} dovetail@Y0={z_dovetail}")
-    assert z_ext == [0.0, 5.4], f"Unexpected flat extension Z={z_ext}"
-    assert z_ear_l == [0.0, 20.4], f"Unexpected left Z-lock ear Z={z_ear_l}"
-    assert z_ear_r == [0.0, 20.4], f"Unexpected right Z-lock ear Z={z_ear_r}"
-    assert z_usbc == [0.0, 5.4], f"Unexpected USB-C notch Z={z_usbc}"
-    assert z_root[0] == 0.0 and 8.5 < z_root[-1] < 10.6, f"Unexpected root fillet Z={z_root}"
+    z_bb_edge = z_hits_at(-31.0, 26.5) # Former wire-channel lead-in notch must now be 100% solid [0.0, 8.4]
+    z_old_arm = z_hits_at(-15.0, 26.5) # Removed wire-channel arm must be empty air []
+    print(f"[AUDIT] Wire-channel removal raycasts: bb_edge@X-31Y26.5={z_bb_edge} old_arm@X-15Y26.5={z_old_arm}")
+    assert z_bb_edge == [0.0, 8.4], f"Breadboard edge still notched! Z={z_bb_edge}"
+    assert z_old_arm == [], f"Old wire-channel arm not removed! Z={z_old_arm}"
 
-    print("[AUDIT] ALL MONOLITHIC, HOLE-REMOVAL, WIRE-CHANNEL-SIDE, SLIDER CLEARANCE, ROOT-FILLET & Z-LOCK AUDITS PASSED!")
+    # 4. Verify SLIDER_15mm clearance across Fold5 clamping widths
+    for label, pw, comp in [
+        ("Fold5 bare (67.1mm, relaxed)", 67.1, 0.0),
+        ("Fold5 bare (67.1mm, 3.5mm S-spring compressed)", 67.1, 3.5),
+        ("Fold5 cased (72.0mm, relaxed)", 72.0, 0.0),
+        ("Small phone (60.0mm, relaxed)", 60.0, 0.0),
+    ]:
+        sl_m = map_slider_to_base(slider_tris, pw, comp)
+        sl_max_x = max(p[0] for t in sl_m for p in t)
+        gap = -74.50 - sl_max_x
+        print(f"[AUDIT] {label}: SLIDER max_X={sl_max_x:.2f} vs Shelf min_X=-74.50 -> gap={gap:+.2f} mm")
+        assert gap >= 0.9
+
+    # 5. Verify Z-lock downward extension (+15 mm to Y=58.0) and outward stop ears (+15 mm to Z=27.0) + USB-C cutout!
+    z_ext = z_hits_at(-56.0, 50.0)    # Flat 15mm downward extension (expect [0.0, 8.4])
+    z_ear_l = z_hits_at(-70.0, 60.0)  # Left Z-lock stop ear (expect [0.0, 27.0])
+    z_ear_r = z_hits_at(-38.0, 60.0)  # Right Z-lock stop ear (expect [0.0, 27.0])
+    z_usbc = z_hits_at(-56.0, 60.0)   # Centered USB-C notch (expect [0.0, 8.4])
+    z_root = z_hits_at(-52.0, 8.5)    # Reinforced breadboard-to-shaft junction (expect ~10.78 mm, < 11.5 mm clear of Fold5!)
+    z_dovetail = z_hits_at(-52.0, 0.0) # Former sliding dovetail channel must now be 100% solid [0.0, 12.7]
+    z_slit_chk = z_hits_at(-40.0, 3.2) # Former dovetail side slit must now be 100% solid [0.0, 12.7]
+    z_jaw_und  = z_hits_at(-25.0, 3.2) # Under-jaw sliding tunnel filled; V-groove [18.62..26.19] stays open!
+    z_sl_track = z_hits_at(-90.0, 0.0) # Threaded D-shaft SLIDER_15mm guide channel stays untouched [0.0, 6.35]!
+    z_pin_rt  = z_hits_at(10.0, 0.0)   # Mid-reinforced-root check (expect [0.0, ~13.2])
+    z_pin_mid = z_hits_at(42.0, 0.0)   # Mid-pin bed-flat check (expect [0.0, 11.46..11.47])
+    z_pin_end = z_hits_at(80.0, 0.0)   # Near-tip bed-flat check (expect [0.0, 11.46..11.47])
+    z_nospr_c = z_hits_at(-12.0, 0.0)  # Former S-spring center gap must be 100% solid [0.0, 26.5]
+    z_nospr_s = z_hits_at(-12.0, 12.0) # Former S-spring side must be 100% solid [0.0, ~22.75]
+    print(f"[AUDIT] Z-Lock & Root raycasts: flat_ext={z_ext} left_ear={z_ear_l} right_ear={z_ear_r} usbc_notch={z_usbc} root@Y8.5={z_root} pin@X10={z_pin_rt} pin@X42={z_pin_mid} pin@X80={z_pin_end}")
+    print(f"[AUDIT] Solid-no-spring & solid-channel raycasts: center@X-12Y0={z_nospr_c} side@X-12Y12={z_nospr_s} dovetail@X-52Y0={z_dovetail} slit@X-40Y3.2={z_slit_chk} jaw@X-25Y3.2={z_jaw_und} slider_track@X-90={z_sl_track}")
+    assert z_ext == [0.0, 8.4], f"Unexpected flat extension Z={z_ext}"
+    assert z_ear_l == [0.0, 27.0], f"Unexpected left Z-lock ear Z={z_ear_l}"
+    assert z_ear_r == [0.0, 27.0], f"Unexpected right Z-lock ear Z={z_ear_r}"
+    assert z_usbc == [0.0, 8.4], f"Unexpected USB-C notch Z={z_usbc}"
+    assert z_root[0] == 0.0 and 10.0 < z_root[-1] < 11.6, f"Unexpected root fillet Z={z_root}"
+    assert z_dovetail == [0.0, 12.7], f"Dovetail channel not filled solid! Z={z_dovetail}"
+    assert z_slit_chk == [0.0, 12.7], f"Dovetail side slit not filled solid! Z={z_slit_chk}"
+    assert len(z_jaw_und) == 4 and z_jaw_und[0] == 0.0 and z_jaw_und[1] > 18.0, f"Under-jaw tunnel still open or V-groove intruded! Z={z_jaw_und}"
+    assert z_sl_track == [0.0, 6.35], f"SLIDER D-shaft guide track unexpectedly modified! Z={z_sl_track}"
+    assert z_pin_rt[0] == 0.0 and 12.8 < z_pin_rt[-1] < 13.8, f"Unexpected reinforced pin root Z={z_pin_rt}"
+    assert z_pin_mid[0] == 0.0 and 11.40 < z_pin_mid[-1] < 11.55, f"Unexpected mid-pin Z={z_pin_mid}"
+    assert z_pin_end[0] == 0.0 and 11.40 < z_pin_end[-1] < 11.55, f"Unexpected end-pin Z={z_pin_end}"
+    assert len(z_nospr_c) == 2 and z_nospr_c[0] == 0.0 and abs(z_nospr_c[1] - 26.5) < 0.1, f"Spring zone center not solid! Z={z_nospr_c}"
+    assert len(z_nospr_s) == 2 and z_nospr_s[0] == 0.0 and 21.5 < z_nospr_s[1] < 24.0, f"Spring zone side not solid! Z={z_nospr_s}"
+
+    print("[AUDIT] ALL MONOLITHIC, HOLE-REMOVAL, SOLID-NO-SPRING, CLEAN-BREADBOARD, SLIDER CLEARANCE, ROOT-FILLET & Z-LOCK AUDITS PASSED!")
 
 
 # ── Pure-Python 4-View Shaded Mesh Proof Renderer ───────────────────────────
@@ -725,7 +742,7 @@ def main():
 
     m_base = build_widened_base_manifold(base_orig)
     m_pin = build_monolithic_pin_and_hole_fill()
-    m_wing = build_breadboard_wing_and_z0_wire_channel()
+    m_wing = build_breadboard_wing_and_zlock()
 
     # Exact CSG boolean union into ONE single monolithic solid, then shift Z by +2.540 mm so Z_min = 0.000 mm!
     m_final = (m_base + m_pin + m_wing).translate([0.0, 0.0, 2.540])
@@ -736,11 +753,11 @@ def main():
     audit_final_mesh(final_tris, slider_tris)
 
     out_stl = os.path.join(out_dir, "BASE_15mm_pin_breadboard.stl")
-    write_binary_stl(out_stl, final_tris, "Fold5 #934616 Monolithic: 15.6mm V-Jaw + 35x45 Pad + Z-Lock (+15Y/+15Z) + Solid Pin")
+    write_binary_stl(out_stl, final_tris, "Fold5 #934616 Rigid Solid: 15.6mm V-Jaw + 8.4mm Pad + 27mm Z-Lock + 80mm Pin")
     print("Wrote:", out_stl)
 
-    # 1. Monolithic single-material proof render (shows seamless pin + Z=0 breadboard-side wire channel + Z-lock!)
-    out_png = "/home/tomppi/.gemini/antigravity/brain/50c65be5-7b91-46c7-a00f-94f8ec89fcd9/base_15mm_pin_breadboard_zlock_preview.png"
+    # 1. Monolithic single-material proof render (shows rigid no-spring block + 80mm pin + 8.4mm plate + 27mm Z-lock!)
+    out_png = "/home/tomppi/.gemini/antigravity/brain/50c65be5-7b91-46c7-a00f-94f8ec89fcd9/base_15mm_pin80_solid_final_preview.png"
     render_preview(
         [(final_tris, (62, 102, 148))],  # Single unified PETG slate-blue showing 100% monolithic print!
         out_png,
@@ -757,7 +774,7 @@ def main():
     # Realistic Fold5 (154.9mm long, seated flush against Y = +58.0 mm Z-lock inner face -> Y = -96.9 .. +58.0, Z = 13.0 .. 27.5)
     phone_stub = make_box_tris(-89.33, -22.23, -96.9, 58.0, 13.0, 27.5)
     bb_mock = make_box_tris(-74.5, -29.5, 7.5, 42.5, -9.0, 0.0)
-    out_asm = "/home/tomppi/.gemini/antigravity/brain/50c65be5-7b91-46c7-a00f-94f8ec89fcd9/assembled_fold5_clamp_zlock_preview.png"
+    out_asm = "/home/tomppi/.gemini/antigravity/brain/50c65be5-7b91-46c7-a00f-94f8ec89fcd9/assembled_fold5_clamp_pin80_solid_final_preview.png"
     render_preview(
         [
             (final_tris, (62, 102, 148)),  # Single monolithic BASE with Z-lock
