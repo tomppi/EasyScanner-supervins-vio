@@ -1,0 +1,59 @@
+#version 460
+// Pass: double-tap depth pick for opaque point clouds (Track A).
+// Dispatched only on pick frames (1 workgroup of 256 threads per visible chunk per segment).
+// Appends (depth, dist_px) pairs for visible points near push.pixel into the shared Pick buffer.
+
+layout(local_size_x_id = 0, local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Points { vec4 points[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ChunkList { uint chunk_list[]; };
+
+layout(std140, set = 0, binding = 2) uniform Camera {
+    mat4 view;
+    mat4 proj_view;
+    vec4 cam_pos;
+    vec4 focal_viewport;
+};
+
+layout(std430, set = 0, binding = 3) buffer Pick {
+    uint pick_count;
+    uint pick_pad;
+    float pairs[];  // (depth, dist_px)
+};
+
+layout(push_constant) uniform Push {
+    vec2 pixel;              // framebuffer pixels, y down
+    uint point_count;
+    uint chunk_list_offset;
+    float point_radius_m;
+    float point_size_scale;
+    uint capacity;
+} push;
+
+void main() {
+    uint chunk_id = chunk_list[push.chunk_list_offset + gl_WorkGroupID.x];
+    uint pt_idx = (chunk_id << 8u) | gl_LocalInvocationID.x;
+    if (pt_idx >= push.point_count) return;
+
+    vec3 p = points[pt_idx].xyz;
+    float depth = -(view[0][2] * p.x + view[1][2] * p.y + view[2][2] * p.z + view[3][2]);
+    if (depth <= 0.005) return;
+
+    vec4 clip = proj_view * vec4(p, 1.0);
+    if (clip.w <= 0.0) return;
+    vec3 ndc = clip.xyz / clip.w;
+    if (ndc.z < 0.0 || ndc.z > 1.0 || abs(ndc.x) > 1.05 || abs(ndc.y) > 1.05) return;
+
+    vec2 pt_px = (ndc.xy * 0.5 + 0.5) * focal_viewport.zw;
+    float pt_size = clamp(push.point_radius_m * push.point_size_scale * focal_viewport.y / depth * 2.0,
+                          1.5, 18.0);
+    float dist_px = length(pt_px - push.pixel);
+    float hit_r = max(0.6 * pt_size, 10.0);
+    if (dist_px > hit_r) return;
+
+    uint slot = atomicAdd(pick_count, 1u);
+    if (slot < push.capacity) {
+        pairs[2u * slot] = depth;
+        pairs[2u * slot + 1u] = dist_px;
+    }
+}

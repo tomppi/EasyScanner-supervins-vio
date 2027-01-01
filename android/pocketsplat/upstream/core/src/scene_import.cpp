@@ -140,14 +140,11 @@ Result<ImportReport> import_scene(const fs::path& src, const fs::path& dst, cons
     PlyReadOptions ply_options;
     ply_options.max_sh_degree = options.sh_target;
     ply_options.mark_discarded_nonfinite = true;
+    ply_options.convert_rdf_to_rub = true;
     const int source_degree = probe.value().sh_degree;
     Result<SplatCloud> read = probe.value().kind == "spz" ? read_spz(src) : read_ply(src, ply_options);
     if (!read) return R::failure(read.error());
     SplatCloud& cloud = read.value();
-    if (probe.value().kind != "spz") {
-        // PLY interchange files carry the training convention (RDF); the runtime is RUB.
-        convert_coordinates(cloud, CoordSystem::kRdf, CoordSystem::kRub);
-    }
 
     ImportReport report;
     report.input_count = cloud.count;

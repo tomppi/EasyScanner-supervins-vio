@@ -59,11 +59,26 @@ class SplatSurfaceView(context: Context, private val engine: RenderEngine) :
         },
     )
 
+    private var currentScale = DEFAULT_INTERNAL_SCALE
     private var internalOverride: Pair<Int, Int>? = null
     private var onSizeApplied: (() -> Unit)? = null
 
     init {
         holder.addCallback(this)
+    }
+
+    /** Updates the lossless render resolution scale (clamped 0.50..1.0), resizing only on >= 2% delta. */
+    fun setRenderScale(scale: Float) {
+        val clamped = scale.coerceIn(0.50f, 1.0f)
+        if (abs(clamped - currentScale) < 0.02f) return
+        currentScale = clamped
+        if (internalOverride == null && width > 0 && height > 0 && holder.surface?.isValid == true) {
+            val (iw, ih) = desiredSize()
+            val frame = holder.surfaceFrame
+            if (frame.width() != iw || frame.height() != ih) {
+                holder.setFixedSize(iw, ih)
+            }
+        }
     }
 
     fun setInternalSize(size: Pair<Int, Int>?, onApplied: () -> Unit = {}) {
@@ -80,8 +95,8 @@ class SplatSurfaceView(context: Context, private val engine: RenderEngine) :
 
     private fun desiredSize(): Pair<Int, Int> = internalOverride
         ?: Pair(
-            (width * INTERNAL_SCALE).toInt().coerceAtLeast(1),
-            (height * INTERNAL_SCALE).toInt().coerceAtLeast(1),
+            (width * currentScale).toInt().coerceAtLeast(1),
+            (height * currentScale).toInt().coerceAtLeast(1),
         )
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -200,23 +215,24 @@ class SplatSurfaceView(context: Context, private val engine: RenderEngine) :
                     val span = hypot(x1 - x0, y1 - y0).coerceAtLeast(1f)
                     val angle = atan2(y1 - y0, x1 - x0)
 
-                    // 1) Immediate 1:1 two-finger pan (zero deadzone)
+                    // Coalesce pan + pinch zoom + deliberate twist into ONE render-thread post per MotionEvent.
                     val longSide = maxOf(width, height).coerceAtLeast(1).toFloat()
                     val panDx = (midX - lastMidX) / longSide
                     val panDy = (midY - lastMidY) / longSide
-                    if (abs(panDx) > 1e-6f || abs(panDy) > 1e-6f) {
-                        engine.pan(panDx, panDy)
-                    }
+                    val hasPan = abs(panDx) > 1e-6f || abs(panDy) > 1e-6f
 
-                    // 2) Smooth pinch zoom
+                    var zoomFactor = 1f
+                    var hasZoom = false
                     if (lastSpan >= MIN_PINCH_SPAN_PX && span >= MIN_PINCH_SPAN_PX) {
                         val factor = (lastSpan / span).coerceIn(0.7f, 1.4f)
                         if (abs(factor - 1f) > 1e-4f) {
-                            engine.zoom(factor)
+                            zoomFactor = factor
+                            hasZoom = true
                         }
                     }
 
-                    // 3) Deliberate two-finger twist (gated by 10 deg threshold; off in Level orbit)
+                    var rollDelta = 0f
+                    var hasRoll = false
                     if (!engine.isLevelOrbit) {
                         var delta = angle - lastAngle
                         if (delta > PI) delta -= (2.0 * PI).toFloat()
@@ -227,8 +243,18 @@ class SplatSurfaceView(context: Context, private val engine: RenderEngine) :
                                 twistEngaged = true
                             }
                         } else if (abs(delta) > 1e-4f) {
-                            engine.roll(delta)
+                            rollDelta = delta
+                            hasRoll = true
                         }
+                    }
+
+                    if (hasPan || hasZoom || hasRoll) {
+                        engine.applyTouchGesture(
+                            panDx = if (hasPan) panDx else 0f,
+                            panDy = if (hasPan) panDy else 0f,
+                            zoomFactor = zoomFactor,
+                            rollDeltaRad = rollDelta,
+                        )
                     }
 
                     lastMidX = midX
@@ -269,7 +295,7 @@ class SplatSurfaceView(context: Context, private val engine: RenderEngine) :
 
     private companion object {
         // 0.85x keeps Fold5's 2176x1812 display crisp while sustaining 60 fps on Adreno 740.
-        const val INTERNAL_SCALE = 0.85f
+        const val DEFAULT_INTERNAL_SCALE = 0.85f
         const val MIN_PINCH_SPAN_PX = 24f
         val TWIST_SLOP_RAD = Math.toRadians(10.0).toFloat()
     }

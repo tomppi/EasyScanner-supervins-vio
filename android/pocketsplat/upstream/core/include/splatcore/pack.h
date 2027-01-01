@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <vector>
 
 #include "splatcore/cleaning.h"
@@ -16,6 +17,7 @@ inline constexpr std::uint32_t kPackMinVersion = 2;  // oldest version parse_pac
 inline constexpr std::uint32_t kPackChunkSize = 256;
 inline constexpr std::uint32_t kPackCoordsRub = 1;  // the only coordinate tag we ever write
 inline constexpr int kChunkFloats = 7;              // aabb_min xyz, aabb_max xyz, importance_max
+inline constexpr int kPointCloudChunkFloats = 6;    // aabb_min xyz, aabb_max xyz
 inline constexpr std::uint32_t kPackPaletteCountMask = 0x00FFFFFFu;  // header word 28, low 24 bits
 
 // 64-byte pack header (docs/formats.md §3). Field order is part of the on-disk cache format —
@@ -58,12 +60,41 @@ struct GpuPack {
     std::vector<std::uint8_t> serialize() const;
 };
 
+struct PointCloudVertex {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    std::uint32_t rgba8 = 0xFFFFFFFFu;
+};
+static_assert(sizeof(PointCloudVertex) == 16, "PointCloudVertex is 16 bytes");
+
+struct PointCloudPack {
+    std::uint32_t count = 0;
+    std::vector<PointCloudVertex> points;  // Morton-ordered, 16 B/pt, RUB world space
+    std::vector<float> chunks;             // 6 floats per 256-pt chunk: aabb_min[3], aabb_max[3]
+    float aabb_min[3] = {0.0f, 0.0f, 0.0f};
+    float aabb_max[3] = {0.0f, 0.0f, 0.0f};
+    float src_center[3] = {0.0f, 0.0f, 0.0f};  // original PLY bbox center (cx, cy, cz) for SplatPlyCropper
+    bool swap_flip_yz = false;                 // true when Z-up PLY was transformed via (x-cx, +(z-cz), -(y-cy))
+    float point_radius_m = 0.0005f;            // natural point radius in meters (for screen-space point size)
+    std::size_t chunk_count() const {
+        return (static_cast<std::size_t>(count) + kPackChunkSize - 1) / kPackChunkSize;
+    }
+};
+
 // Packs a cleaned, Morton-ordered SplatCloud (SH degree 0-1, RUB) into the GPU layout. With a
 // palette (trained on this cloud, degree 1), `sh1` holds the palette entries instead of per-splat
 // SH1 and each splat's entry index goes into scale_rot word 2's high 16 bits; sh1_scale is the
 // max-abs coefficient over the entries in use, so every splat decodes to exactly the SH1 a direct
 // pack of the cloud after apply_sh1_palette would hold. The cloud's own SH1 values are ignored.
-Result<GpuPack> build_pack(const SplatCloud& cloud, const Sh1Palette* palette = nullptr);
+// Set `compute_hash = false` to skip the FNV-1a source_hash pass when the caller does not need it.
+Result<GpuPack> build_pack(const SplatCloud& cloud, const Sh1Palette* palette = nullptr,
+                           bool compute_hash = true);
+
+// Fused Morton-order + parallel GPU pack builder: computes the stable 30-bit Morton permutation
+// inside [aabb_min, aabb_max] via 3-pass 10-bit LSD radix sort and writes directly into GpuPack
+// arrays across worker threads without duplicating the SplatCloud.
+Result<GpuPack> build_morton_pack(const SplatCloud& cloud, const float aabb_min[3],
+                                  const float aabb_max[3], bool compute_hash = false,
+                                  const Sh1Palette* palette = nullptr);
 
 // Validates and returns the header of a serialized pack (first 64 bytes).
 Result<PackHeader> parse_pack_header(const std::vector<std::uint8_t>& bytes);
@@ -72,6 +103,9 @@ Result<PackHeader> parse_pack_header(const std::vector<std::uint8_t>& bytes);
 // whose size does not match the header exactly and palette packs with an index outside the
 // palette (the shader would read past the sh1 buffer).
 Result<GpuPack> parse_pack(const std::vector<std::uint8_t>& bytes);
+
+// Streams a serialized .pspk directly from disk into GpuPack vectors (1x RAM peak instead of 2x).
+Result<GpuPack> parse_pack_file(const std::filesystem::path& path);
 
 // The `max_count` most important splats of `pack` - the same choice as prune_budget: importance
 // = alpha x (sx sy + sy sz + sz sx) from the quantized fields, ranked by select_budget with

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -73,15 +74,24 @@ std::atomic<int> g_import_stage{-1};       // ImportStage as int, -1 = no import
 std::atomic<float> g_import_share{-1.0f};  // share of the palette stage done, -1 = not in it
 std::atomic<bool> g_import_cancel{false};
 std::atomic<bool> g_import_active{false};
-std::string g_open_error;  // last nativeOpenScene failure, render thread only
+std::string g_open_error;  // last nativeOpenScene / nativeCommitPreparedScene failure, render thread only
+
+// Owns either a CPU-prepared scene or its preparation error across the background -> render thread
+// handoff without any shared global mutable error state.
+struct PreparedHandle {
+    std::unique_ptr<pocketsplat::PreparedScene> scene;
+    std::string error;
+};
 
 }  // namespace
 
 extern "C" {
 
-JNIEXPORT jlong JNICALL Java_com_pocketsplat_app_SplatEngine_nativeCreate(JNIEnv*, jobject) {
+JNIEXPORT jlong JNICALL Java_com_pocketsplat_app_SplatEngine_nativeCreate(JNIEnv* env, jobject,
+                                                                          jstring cache_dir) {
     auto* host = new pocketsplat::AndroidHost();
-    const splatcore::Status status = host->init();
+    const std::string dir = cache_dir != nullptr ? to_string(env, cache_dir) : std::string();
+    const splatcore::Status status = host->init(dir);
     if (!status.ok()) {
         log_failure("engine init", status);
         delete host;
@@ -92,6 +102,83 @@ JNIEXPORT jlong JNICALL Java_com_pocketsplat_app_SplatEngine_nativeCreate(JNIEnv
 
 JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeDestroy(JNIEnv*, jobject, jlong handle) {
     delete host_of(handle);
+}
+
+JNIEXPORT jlong JNICALL Java_com_pocketsplat_app_SplatEngine_nativeCreateCancelToken(JNIEnv*, jobject) {
+    return reinterpret_cast<jlong>(new std::atomic<bool>(false));
+}
+
+JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeCancel(JNIEnv*, jobject, jlong token) {
+    if (token != 0) {
+        reinterpret_cast<std::atomic<bool>*>(token)->store(true, std::memory_order_relaxed);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeDestroyCancelToken(JNIEnv*, jobject,
+                                                                                     jlong token) {
+    delete reinterpret_cast<std::atomic<bool>*>(token);
+}
+
+// Pure CPU, cancellable scene preparation — safe from any background thread (ZERO Vulkan calls).
+// Always returns a non-zero PreparedHandle* that must be consumed by nativeCommitPreparedScene
+// or freed with nativeFreePreparedScene.
+JNIEXPORT jlong JNICALL Java_com_pocketsplat_app_SplatEngine_nativePrepareScene(JNIEnv* env, jobject,
+                                                                                jstring path,
+                                                                                jlong cancel_token) {
+    const auto* cancel =
+        cancel_token != 0 ? reinterpret_cast<const std::atomic<bool>*>(cancel_token) : nullptr;
+    splatcore::Result<std::unique_ptr<pocketsplat::PreparedScene>> prepared =
+        pocketsplat::AndroidHost::prepare_scene_cpu(to_string(env, path), cancel);
+    auto* box = new PreparedHandle();
+    if (prepared) {
+        box->scene = std::move(prepared.value());
+    } else {
+        box->error = prepared.error();
+    }
+    return reinterpret_cast<jlong>(box);
+}
+
+// Returns null when `prepared_ptr` holds a valid PreparedScene, or its error string otherwise.
+JNIEXPORT jstring JNICALL Java_com_pocketsplat_app_SplatEngine_nativePreparedError(JNIEnv* env, jobject,
+                                                                                   jlong prepared_ptr) {
+    if (prepared_ptr == 0) return env->NewStringUTF("null prepared scene");
+    const auto* box = reinterpret_cast<const PreparedHandle*>(prepared_ptr);
+    if (box->scene) return nullptr;
+    return env->NewStringUTF(box->error.c_str());
+}
+
+// Takes ownership of `prepared_ptr` (always freeing it), commits the scene on the render thread,
+// and returns null on success or the error string on failure.
+JNIEXPORT jstring JNICALL Java_com_pocketsplat_app_SplatEngine_nativeCommitPreparedScene(
+    JNIEnv* env, jobject, jlong handle, jlong prepared_ptr) {
+    std::unique_ptr<PreparedHandle> box(reinterpret_cast<PreparedHandle*>(prepared_ptr));
+    if (!box) {
+        g_open_error = "null prepared scene";
+        return env->NewStringUTF(g_open_error.c_str());
+    }
+    if (!box->scene) {
+        g_open_error = box->error.empty() ? "scene preparation failed" : box->error;
+        if (g_open_error != "cancelled") {
+            __android_log_print(ANDROID_LOG_ERROR, "PocketSplat", "prepare scene: %s", g_open_error.c_str());
+        }
+        return env->NewStringUTF(g_open_error.c_str());
+    }
+    if (handle == 0) {
+        g_open_error = "engine not initialized";
+        return env->NewStringUTF(g_open_error.c_str());
+    }
+    const splatcore::Status status = host_of(handle)->commit_prepared_scene(std::move(box->scene));
+    g_open_error = status.ok() ? "" : status.error();
+    if (!status.ok()) {
+        log_failure("commit scene", status);
+        return env->NewStringUTF(g_open_error.c_str());
+    }
+    return nullptr;
+}
+
+JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeFreePreparedScene(JNIEnv*, jobject,
+                                                                                    jlong prepared_ptr) {
+    delete reinterpret_cast<PreparedHandle*>(prepared_ptr);
 }
 
 JNIEXPORT jboolean JNICALL Java_com_pocketsplat_app_SplatEngine_nativeOpenScene(JNIEnv* env, jobject,
@@ -208,6 +295,44 @@ JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeSetBackgroundC
                                                                                      jfloat r, jfloat g,
                                                                                      jfloat b) {
     host_of(handle)->set_background_color(r, g, b);
+}
+
+JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeSetStatsEnabled(JNIEnv*, jobject,
+                                                                                  jlong handle,
+                                                                                  jboolean enabled) {
+    host_of(handle)->set_stats_enabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeSetPointSizeScale(JNIEnv*, jobject,
+                                                                                    jlong handle,
+                                                                                    jfloat scale) {
+    host_of(handle)->set_point_size_scale(scale);
+}
+
+// [isPointCloud (1/0), srcCx, srcCy, srcCz, swapFlipYz (1/0), pointRadiusM]
+JNIEXPORT jfloatArray JNICALL Java_com_pocketsplat_app_SplatEngine_nativeGetPointCloudInfo(JNIEnv* env,
+                                                                                           jobject,
+                                                                                           jlong handle) {
+    const pocketsplat::AndroidHost* host = host_of(handle);
+    float center[3] = {0.0f, 0.0f, 0.0f};
+    host->point_cloud_src_center(center);
+    const float values[6] = {
+        host->is_point_cloud() ? 1.0f : 0.0f,
+        center[0],
+        center[1],
+        center[2],
+        host->point_cloud_swap_flip_yz() ? 1.0f : 0.0f,
+        host->point_cloud_point_radius_m(),
+    };
+    jfloatArray out = env->NewFloatArray(6);
+    env->SetFloatArrayRegion(out, 0, 6, values);
+    return out;
+}
+
+// Lock-free atomic read safe from any thread.
+JNIEXPORT jfloat JNICALL Java_com_pocketsplat_app_SplatEngine_nativeGetRenderScale(JNIEnv*, jobject,
+                                                                                   jlong handle) {
+    return host_of(handle)->render_scale();
 }
 
 JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeSetQualityParams(JNIEnv*, jobject,
@@ -480,11 +605,11 @@ JNIEXPORT void JNICALL Java_com_pocketsplat_app_SplatEngine_nativeImportCancel(J
 
 // [gpu ms, cull ms, preprocess ms, prepare+sort ms, draw ms, visible, visible chunks, frames,
 //  contribution threshold px, adaptive-quality rung (-1 = off), visible splats not drawn (clipped),
-//  clip guard floor px (0 = inactive)]
+//  clip guard floor px (0 = inactive), render_scale (lossless adaptive scale, default 0.85)]
 JNIEXPORT jfloatArray JNICALL Java_com_pocketsplat_app_SplatEngine_nativeGetStats(JNIEnv* env, jobject,
                                                                                   jlong handle) {
     const pocketsplat::AndroidHost::Stats& stats = host_of(handle)->stats();
-    const float values[12] = {stats.gpu_ms.load(std::memory_order_relaxed),
+    const float values[13] = {stats.gpu_ms.load(std::memory_order_relaxed),
                               stats.cull_ms.load(std::memory_order_relaxed),
                               stats.preprocess_ms.load(std::memory_order_relaxed),
                               stats.sort_ms.load(std::memory_order_relaxed),
@@ -495,9 +620,10 @@ JNIEXPORT jfloatArray JNICALL Java_com_pocketsplat_app_SplatEngine_nativeGetStat
                               stats.min_contribution.load(std::memory_order_relaxed),
                               static_cast<float>(stats.rung.load(std::memory_order_relaxed)),
                               static_cast<float>(stats.clipped.load(std::memory_order_relaxed)),
-                              stats.clip_floor.load(std::memory_order_relaxed)};
-    jfloatArray out = env->NewFloatArray(12);
-    env->SetFloatArrayRegion(out, 0, 12, values);
+                              stats.clip_floor.load(std::memory_order_relaxed),
+                              stats.render_scale.load(std::memory_order_relaxed)};
+    jfloatArray out = env->NewFloatArray(13);
+    env->SetFloatArrayRegion(out, 0, 13, values);
     return out;
 }
 

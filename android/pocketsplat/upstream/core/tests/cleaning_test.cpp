@@ -252,5 +252,60 @@ TEST(Cleaning, RobustAabbIgnoresOutliers) {
     EXPECT_LT(box.max[0], 100.0f);
 }
 
+TEST(Cleaning, RobustAabbStridedLargeCloudAndTruncateShrinks) {
+    SplatCloud cloud = make_cloud(70000, 3);
+    const std::size_t cap_before = cloud.sh.capacity();
+    truncate_sh(cloud, 1);
+    EXPECT_EQ(cloud.sh_degree, 1);
+    EXPECT_LT(cloud.sh.capacity(), cap_before);
+    truncate_sh(cloud, 0);
+    EXPECT_EQ(cloud.sh.size(), 0u);
+    EXPECT_EQ(cloud.sh.capacity(), 0u);
+
+    cloud.positions[3 * 69999] = 1e9f;
+    const Aabb box = robust_aabb(cloud);
+    EXPECT_LT(box.max[0], 1000.0f);
+    EXPECT_GT(box.max[0], 600.0f);
+}
+
+TEST(Cleaning, RadixMortonOrderMatchesStableSortWithTiesAndFlatAxis) {
+    SplatCloud cloud = make_cloud(5000, 0);
+    for (std::size_t i = 0; i < cloud.count; ++i) {
+        // Intentional duplicates + flat Y axis (exercises radix pass skip) + clamped outliers.
+        cloud.positions[3 * i + 0] = static_cast<float>((i * 41) % 300) - 50.0f;
+        cloud.positions[3 * i + 1] = 2.0f;
+        cloud.positions[3 * i + 2] = static_cast<float>((i * 19) % 250) - 20.0f;
+    }
+    const Aabb scene{{0.0f, 2.0f, 0.0f}, {200.0f, 2.0f, 200.0f}};
+    const std::vector<std::uint32_t> order =
+        compute_morton_order(cloud.positions.data(), cloud.count, 3 * sizeof(float), scene);
+    ASSERT_EQ(order.size(), cloud.count);
+
+    // Reference Morton codes + std::stable_sort.
+    const auto part1by2 = [](std::uint32_t x) {
+        x &= 0x3ffu;
+        x = (x | (x << 16)) & 0x030000ffu;
+        x = (x | (x << 8)) & 0x0300f00fu;
+        x = (x | (x << 4)) & 0x030c30c3u;
+        x = (x | (x << 2)) & 0x09249249u;
+        return x;
+    };
+    std::vector<std::uint32_t> code(cloud.count);
+    std::vector<std::uint32_t> ref_order(cloud.count);
+    for (std::size_t i = 0; i < cloud.count; ++i) {
+        std::uint32_t q[3];
+        for (int c = 0; c < 3; ++c) {
+            const float ext = std::max(scene.max[c] - scene.min[c], 1e-9f);
+            const float t = (cloud.positions[3 * i + static_cast<std::size_t>(c)] - scene.min[c]) / ext;
+            q[c] = static_cast<std::uint32_t>(std::clamp(t, 0.0f, 1.0f) * 1023.0f);
+        }
+        code[i] = part1by2(q[0]) | (part1by2(q[1]) << 1) | (part1by2(q[2]) << 2);
+        ref_order[i] = static_cast<std::uint32_t>(i);
+    }
+    std::stable_sort(ref_order.begin(), ref_order.end(),
+                     [&code](std::uint32_t a, std::uint32_t b) { return code[a] < code[b]; });
+    EXPECT_EQ(order, ref_order);
+}
+
 }  // namespace
 }  // namespace splatcore

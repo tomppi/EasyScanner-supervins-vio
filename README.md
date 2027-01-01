@@ -121,7 +121,9 @@ Normal-Steger laser extraction**, and reconstructed via the **1-Fits-All PC Indu
   **Cross3DGS** + **DiffMVS**, board-free **Live TSDF Mesh** (defaulting to root-free native
   **Coarse Plane-Sweep MVS + TSDF** with optional on-demand **CREStereo** hybrid depth, plus
   optional **Depth Anything 3 (DA3)** on rooted Snapdragon 8 Gen 2 / HTP `v73`), native **PocketSplat
-  (Vulkan 1.3)**, **Live Mesh / Cloud Studio (`LiveMeshView`, GLES 3.0)** & **CloudView (GLES 2.0)**
+  (Vulkan 1.3)** (zero-point-drop direct C++ `16 B/pt` hardware-depth point-cloud fast path + `16 B`
+  record / `uint16_t` 16-bit radix-sort / sort-reuse 3DGS viewer with lossless dynamic resolution
+  scaling), **Live Mesh / Cloud Studio (`LiveMeshView`, GLES 3.0)** & **CloudView (GLES 2.0)**
   viewers, on-device **Screened Poisson** binary STL/PLY export, and ready-to-import **PC COLMAP
   `.zip`** export.
 
@@ -269,7 +271,7 @@ EasyScanner/
 ├── scripts/                   ← SHA-256-verified native payload fetchers
 ├── android/
 │   ├── app/                   ← Standalone app shell, Splat Library, Live Mesh/Cloud Studio UI, STL export wrapper
-│   ├── pocketsplat/           ← Native Vulkan 1.3 3D Gaussian Splatting viewer
+│   ├── pocketsplat/           ← Native Vulkan 1.3 3DGS & hardware-depth 16 B/pt point-cloud viewer (zero-drop, 16-bit sort, sort reuse)
 │   ├── easyscanapp/           ← SuperVINS VIO (Unified RaCo+Desc + LighterGlue), VkComputeHub, FocusStabilityGate,
 │   │                            AR coverage overlay, Laser CNN, on-device RaCo+ALIKED+LG+ BA, NativePoissonMesher,
 │   │                            LiveMeshView (GLES 3.0), CloudView (GLES 2.0), Live MVS/CREStereo/DA3 Mesh, ArUco tags

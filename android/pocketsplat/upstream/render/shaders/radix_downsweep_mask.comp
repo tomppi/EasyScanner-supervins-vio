@@ -31,6 +31,7 @@ layout(push_constant) uniform Push {
     uint shift;
     uint elements_per_block;
     uint write_keys;  // 0 = last digit pass of a sort whose caller reads only the values
+    uint identity_values_in;  // 1 = pass 0 where values_in[i] == i
 } push;
 
 shared uint s_spine[256];       // this block's scatter base per digit
@@ -64,8 +65,9 @@ void main() {
     uint begin = block * push.elements_per_block;
     uint end = min(begin + push.elements_per_block, sort_count);
     // Software pipelining as in radix_downsweep.comp: the next batch's loads go out first.
-    uint next_key = begin + lid < end ? keys_in[begin + lid] : 0u;
-    uint next_value = begin + lid < end ? values_in[begin + lid] : 0u;
+    uint first_idx = begin + lid;
+    uint next_key = first_idx < end ? keys_in[first_idx] : 0u;
+    uint next_value = first_idx < end ? (push.identity_values_in != 0u ? first_idx : values_in[first_idx]) : 0u;
     for (uint batch = begin; batch < end; batch += gl_WorkGroupSize.x) {
         uint index = batch + lid;
         bool in_range = index < end;
@@ -74,7 +76,7 @@ void main() {
         uint ahead = index + gl_WorkGroupSize.x;
         if (ahead < end) {
             next_key = keys_in[ahead];
-            next_value = values_in[ahead];
+            next_value = push.identity_values_in != 0u ? ahead : values_in[ahead];
         }
         uint digit = (key >> push.shift) & 0xFFu;
         uint row = digit * 8u;

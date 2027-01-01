@@ -111,8 +111,18 @@ splatcore::Status Pipeline::init_graphics(VkDevice device, const GraphicsPipelin
     }
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = 1;
-    blend.pAttachments = &blend_attachment;
+    if (info.color_format != VK_FORMAT_UNDEFINED) {
+        blend.attachmentCount = 1;
+        blend.pAttachments = &blend_attachment;
+    }
+
+    VkPipelineDepthStencilStateCreateInfo depth_stencil{};
+    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth_stencil.depthTestEnable = info.depth_test ? VK_TRUE : VK_FALSE;
+    depth_stencil.depthWriteEnable = info.depth_write ? VK_TRUE : VK_FALSE;
+    depth_stencil.depthCompareOp = info.depth_compare_op;
+    depth_stencil.depthBoundsTestEnable = VK_FALSE;
+    depth_stencil.stencilTestEnable = VK_FALSE;
 
     const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic{};
@@ -123,8 +133,11 @@ splatcore::Status Pipeline::init_graphics(VkDevice device, const GraphicsPipelin
     VkFormat color_format = info.color_format;
     VkPipelineRenderingCreateInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &color_format;
+    if (color_format != VK_FORMAT_UNDEFINED) {
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &color_format;
+    }
+    rendering.depthAttachmentFormat = info.depth_format;
 
     VkGraphicsPipelineCreateInfo pipeline_info{};
     pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -136,12 +149,14 @@ splatcore::Status Pipeline::init_graphics(VkDevice device, const GraphicsPipelin
     pipeline_info.pViewportState = &viewport;
     pipeline_info.pRasterizationState = &raster;
     pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pDepthStencilState =
+        info.depth_format != VK_FORMAT_UNDEFINED ? &depth_stencil : nullptr;
     pipeline_info.pColorBlendState = &blend;
     pipeline_info.pDynamicState = &dynamic;
     pipeline_info.layout = m_layout;
 
     const VkResult result =
-        vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &m_pipeline);
+        vkCreateGraphicsPipelines(device, info.pipeline_cache, 1, &pipeline_info, nullptr, &m_pipeline);
     vkDestroyShaderModule(device, vertex, nullptr);
     vkDestroyShaderModule(device, fragment, nullptr);
     if (result != VK_SUCCESS) return Status::failure("graphics pipeline creation failed");
@@ -202,7 +217,7 @@ splatcore::Status Pipeline::init_compute(VkDevice device, const ComputePipelineC
     }
     pipeline_info.layout = m_layout;
     const VkResult result =
-        vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &m_pipeline);
+        vkCreateComputePipelines(device, info.pipeline_cache, 1, &pipeline_info, nullptr, &m_pipeline);
     vkDestroyShaderModule(device, shader, nullptr);
     if (result != VK_SUCCESS) return Status::failure("compute pipeline creation failed");
     return Status::success();

@@ -24,7 +24,9 @@ const char* reason_name(QualityReason reason) {
 }
 
 QualityController::QualityController(QualityControllerConfig config) : m_config(std::move(config)) {
-    if (m_config.ladder.empty()) m_config.ladder.push_back(0.0f);
+    if (m_config.ladder.empty()) {
+        m_config.ladder.assign(std::max<std::size_t>(1, m_config.scale_ladder.size()), 0.0f);
+    }
     m_dwell.assign(m_config.ladder.size(), m_config.dwell_s);
 }
 

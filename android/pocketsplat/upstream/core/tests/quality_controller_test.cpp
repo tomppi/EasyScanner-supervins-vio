@@ -403,6 +403,34 @@ TEST(QualityController, CoolSceneNeverLeavesTheBestRung) {
     Plant plant;
     plant.forecast = [&model](double t, int rung) { return model(t, rung); };
     EXPECT_TRUE(simulate(controller, 600.0, plant).empty());
+    EXPECT_FLOAT_EQ(controller.render_scale(), 1.0f);
+}
+
+TEST(QualityController, LosslessScaleLadderStepsWithoutDroppingSplats) {
+    QualityControllerConfig config;
+    config.ladder = {0.0f, 0.0f, 0.0f, 0.0f};
+    config.scale_ladder = {0.85f, 0.75f, 0.65f, 0.55f};
+    QualityController controller(config);
+    EXPECT_EQ(controller.rung_count(), 4);
+    EXPECT_FLOAT_EQ(controller.min_contribution(), 0.0f);
+    EXPECT_FLOAT_EQ(controller.render_scale(), 0.85f);
+
+    Plant plant;
+    plant.misses = [](double, int rung) { return rung < 3; };
+    const std::vector<Event> events = changes(simulate(controller, 30.0, plant));
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(controller.rung(), 3);
+    EXPECT_FLOAT_EQ(controller.min_contribution(), 0.0f);
+    EXPECT_FLOAT_EQ(controller.render_scale(), 0.55f);
+
+    // Shorter scale_ladder clamps cleanly to its last entry, and empty ladder auto-sizes to scale_ladder.
+    QualityControllerConfig short_cfg;
+    short_cfg.ladder.clear();
+    short_cfg.scale_ladder = {1.0f, 0.75f};
+    QualityController auto_sized(short_cfg);
+    EXPECT_EQ(auto_sized.rung_count(), 2);
+    EXPECT_FLOAT_EQ(auto_sized.min_contribution(), 0.0f);
+    EXPECT_FLOAT_EQ(auto_sized.render_scale(), 1.0f);
 }
 
 }  // namespace

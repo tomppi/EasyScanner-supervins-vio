@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,11 +34,13 @@ splatrender::PaletteAssignService& palette_assign_service();
 bool import_blocks_drawing();
 void count_frame_during_import();
 
-// Interactive renderer settings on the phone (ADR-0008): 16-bit sort keys and contribution
-// culling below 0.1 px of full coverage, each inside the measured image-quality budget. The bench
-// sets its own values per run; the desktop host keeps exact keys and no culling (golden images).
+// Interactive renderer settings on the phone: 16-bit log-depth sort keys and 0.0 px contribution
+// threshold (100%-visibility mode — zero visible points/splats dropped). Lossless thermal/frame
+// adaptation steps the render resolution scale along kDefaultInteractiveScaleLadder instead of
+// culling geometry. The bench sets its own values per run.
 inline constexpr int kDefaultKeyBits = 16;
-inline constexpr float kDefaultMinContribution = 0.1f;
+inline constexpr float kDefaultMinContribution = 0.0f;
+inline constexpr float kDefaultInteractiveRenderScale = 0.85f;
 
 // Thermal-adaptive quality in interactive use (ADR-0009): the controller moves the threshold
 // along its ladder (kDefaultMinContribution is its best rung) to hold kInteractiveTargetFps
@@ -51,12 +54,22 @@ inline constexpr bool kDefaultAdaptiveQuality = true;
 inline constexpr float kInteractiveTargetFps = 60.0f;
 inline constexpr double kIdleGapS = 0.25;
 
+// Pure-CPU scene bundle produced off the render thread by AndroidHost::prepare_scene_cpu() and
+// handed to AndroidHost::commit_prepared_scene() on the render thread.
+struct PreparedScene {
+    splatcore::LoadedScene scene;
+    std::optional<std::vector<std::uint32_t>> coverage;
+    int coverage_source = -1;
+    std::string scene_name;
+    std::uint32_t file_splat_count = 0;
+};
+
 // The Android render host: one Vulkan context for the process lifetime of the engine object, a
 // swapchain bound to whatever ANativeWindow the SurfaceView currently provides, and the shared
-// splat pipeline. Every method except the stats getters must be called on the app's single
-// render thread (the Kotlin side owns that contract); stats are atomics readable from any
-// thread. Scene and surface may arrive in either order - the renderer is created when both are
-// present.
+// splat pipeline. Every method except the stats getters and prepare_scene_cpu must be called on
+// the app's single render thread (the Kotlin side owns that contract); stats are atomics readable
+// from any thread. Scene and surface may arrive in either order - the renderer is created when
+// both are present.
 class AndroidHost {
 public:
     AndroidHost() = default;
@@ -64,9 +77,17 @@ public:
     AndroidHost(const AndroidHost&) = delete;
     AndroidHost& operator=(const AndroidHost&) = delete;
 
-    splatcore::Status init();  // Vulkan context; no validation layers on device
+    // Initializes the Vulkan context (no validation layers on device). When `cache_dir` is
+    // non-empty, loads/saves a persistent VkPipelineCache at `<cache_dir>/vk_pipeline_cache.bin`.
+    splatcore::Status init(const std::string& cache_dir = "");
     void destroy();
 
+    // Pure CPU, cancellable scene preparation safe from any background thread (ZERO Vulkan calls).
+    static splatcore::Result<std::unique_ptr<PreparedScene>> prepare_scene_cpu(
+        const std::string& path, const std::atomic<bool>* cancel = nullptr);
+    // Commits a CPU-prepared scene on the render thread (budget check, GPU upload, pipeline cache save).
+    splatcore::Status commit_prepared_scene(std::unique_ptr<PreparedScene> prepared);
+    // Convenience synchronous wrapper (prepare_scene_cpu + commit_prepared_scene).
     splatcore::Status open_scene(const std::string& path);
     // Takes ownership of `window` (released on the next set_surface/destroy); null releases the
     // swapchain and surface (the Kotlin side blocks surfaceDestroyed on this call).
@@ -105,8 +126,14 @@ public:
     void set_coverage_strength(float strength);
     // Background clear color (linear RGB in [0,1]).
     void set_background_color(float r, float g, float b);
+    // Gates GPU timestamp queries (BOTTOM_OF_PIPE drains) when stats HUD, bench, trace, and
+    // adaptive quality are all off.
+    void set_stats_enabled(bool enabled);
+    // Point-cloud screen-space point size multiplier (Track A opaque point-cloud fast path).
+    void set_point_size_scale(float scale);
+    float point_size_scale() const { return m_pc_point_size_scale; }
     // Manual interactive quality settings (used when adaptive quality is OFF): key_bits (16 or 32)
-    // and min_contribution (0.0 = draw every splat, 0.1 = default mobile cull).
+    // and min_contribution (0.0 = draw every splat, 0.1 = legacy mobile cull).
     void set_quality_params(int key_bits, float min_contribution);
     // Testing only (ADR-0018): segment size for scenes opened from now on (a multiple of
     // splatcore::kSegmentGranule); 0 = the device's own.
@@ -166,12 +193,22 @@ public:
     std::string stop_bench();  // writes the CSV; returns a one-line summary ("" = nothing ran)
     bool bench_active() const { return m_bench_active; }
 
-    bool has_scene() const { return m_pack.has_value() || m_renderer_ready; }
+    bool has_scene() const { return m_pack.has_value() || m_point_cloud.has_value() || m_renderer_ready; }
     const splatcore::SceneFraming& framing() const { return m_framing; }
     std::uint32_t splat_count() const { return m_splat_count; }
     // Splats in the scene file; above splat_count() when the GPU limit cut the scene at open.
     std::uint32_t file_splat_count() const { return m_file_splat_count; }
     std::uint32_t sh_degree() const { return m_sh_degree; }
+    // Point-cloud metadata (Track A plain PLY fast path) for SplatPlyCropper transform reconstruction.
+    bool is_point_cloud() const { return m_is_point_cloud; }
+    void point_cloud_src_center(float out[3]) const {
+        out[0] = m_pc_src_center[0];
+        out[1] = m_pc_src_center[1];
+        out[2] = m_pc_src_center[2];
+    }
+    bool point_cloud_swap_flip_yz() const { return m_pc_swap_flip_yz; }
+    float point_cloud_point_radius_m() const { return m_pc_point_radius_m; }
+    float render_scale() const { return m_stats.render_scale.load(std::memory_order_relaxed); }
 
     // Readable from any thread (HUD polling).
     struct Stats {
@@ -187,13 +224,17 @@ public:
         std::atomic<std::uint64_t> frames{0};
         std::atomic<float> min_contribution{0.0f};  // threshold the last frame rendered with
         std::atomic<std::int32_t> rung{-1};         // interactive controller rung, -1 = off
+        std::atomic<float> render_scale{kDefaultInteractiveRenderScale};  // lossless resolution scale
     };
     const Stats& stats() const { return m_stats; }
 
 private:
     splatcore::Status ensure_renderer();  // creates the splat renderer once scene + swapchain exist
+    splatcore::Status ensure_depth_attachment();
+    void destroy_depth_attachment();
     void release_surface();
-    splatcore::QualityControllerConfig controller_config(float target_fps) const;
+    void update_timer_enabled();
+    splatcore::QualityControllerConfig controller_config(float target_fps, bool lossless_interactive = false) const;
     // Reads thermal status, headroom and the kgsl clock at most once per second (AThermal returns
     // NaN when polled faster): even readings take the controller's 30 s forecast, odd ones the
     // current headroom that every earlier bench CSV logged. Returns the bench CSV's
@@ -218,11 +259,25 @@ private:
     ANativeWindow* m_window = nullptr;
     VkSurfaceKHR m_surface = VK_NULL_HANDLE;
 
+    // Transient GMEM-only hardware depth attachment used by Track A point clouds.
+    VkImage m_depth_image = VK_NULL_HANDLE;
+    VmaAllocation m_depth_alloc = VK_NULL_HANDLE;
+    VkImageView m_depth_view = VK_NULL_HANDLE;
+    VkExtent2D m_depth_extent{0, 0};
+    VkFormat m_depth_format = VK_FORMAT_UNDEFINED;
+
     std::optional<splatcore::GpuPack> m_pack;              // held until the renderer can be created
+    std::optional<splatcore::PointCloudPack> m_point_cloud;  // held until point-cloud renderer is created
     std::optional<std::vector<std::uint32_t>> m_coverage;  // the pack's sidecar masks, likewise
     float m_coverage_strength = 0.0f;
     std::uint32_t m_segment_splats = 0;  // set_segment_splats (testing)
     int m_coverage_source = -1;
+    bool m_is_point_cloud = false;
+    float m_pc_src_center[3] = {0.0f, 0.0f, 0.0f};
+    bool m_pc_swap_flip_yz = false;
+    float m_pc_point_radius_m = 0.0005f;
+    float m_pc_point_size_scale = 1.0f;
+    bool m_stats_enabled = false;
     std::string m_scene_name;  // file name of the open scene (trace header)
     splatcore::SceneFraming m_framing{{0.0f, 0.0f, 0.0f}, 1.0f, {-0.5f, -0.5f, -0.5f}, {0.5f, 0.5f, 0.5f}};
     std::uint32_t m_splat_count = 0;

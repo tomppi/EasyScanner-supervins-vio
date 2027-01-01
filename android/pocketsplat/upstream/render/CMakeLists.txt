@@ -17,13 +17,20 @@ pocketsplat_embed_shaders(splatrender
     shaders/splat_chunk_cull.comp
     shaders/splat_prepare_indirect.comp
     shaders/splat_preprocess.comp
+    shaders/splat_preprocess16.comp
+    shaders/splat_reproject.comp
     shaders/splat_pick.comp
     shaders/splat_sorted_copy.comp
     shaders/splat.vert
     shaders/splat.frag
+    shaders/point_cloud.vert
+    shaders/point_cloud.frag
+    shaders/point_pick.comp
     shaders/radix_upsweep.comp
+    shaders/radix_upsweep16.comp
     shaders/radix_spine.comp
     shaders/radix_downsweep.comp
+    shaders/radix_downsweep16.comp
     shaders/radix_downsweep_mask.comp
     shaders/radix_downsweep_staged.comp
     shaders/palette_assign.comp

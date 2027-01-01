@@ -39,6 +39,7 @@ layout(push_constant) uniform Push {
     uint shift;
     uint elements_per_block;
     uint write_keys;  // 0 = last digit pass of a sort whose caller reads only the values
+    uint identity_values_in;  // 1 = pass 0 where values_in[i] == i
 } push;
 
 shared uint s_base[256];     // per digit: global scatter base of this block minus the tile-local start
@@ -157,7 +158,11 @@ void main() {
     barrier();
 
     // 3) Same for the values: read in tile order, staged at the key's slot, written in digit order.
-#define STAGE_VALUE(i) if (item_in_range(uint(i))) s_mem[s##i] = values_in[g_begin + uint(i) * 256u + lid];
+#define STAGE_VALUE(i)                                                                                    \
+    if (item_in_range(uint(i))) {                                                                         \
+        uint vidx = g_begin + uint(i) * 256u + lid;                                                       \
+        s_mem[s##i] = push.identity_values_in != 0u ? vidx : values_in[vidx];                             \
+    }
     FOR_ITEMS(STAGE_VALUE)
     barrier();
 #define WRITE_VALUE(i) if (item_in_range(uint(i))) values_out[d##i] = s_mem[uint(i) * 256u + lid];

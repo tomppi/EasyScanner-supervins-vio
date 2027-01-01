@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <thread>
@@ -85,13 +86,22 @@ float Aabb::diagonal() const {
 
 Aabb robust_aabb(const SplatCloud& cloud) {
     Aabb box;
+    constexpr std::size_t kMaxSamples = 65536;
+    const std::size_t n = cloud.count;
+    const std::size_t stride = n > kMaxSamples ? (n + kMaxSamples - 1) / kMaxSamples : 1;
     std::vector<float> axis;
-    axis.reserve(cloud.count);
+    axis.reserve(stride == 1 ? n : (n + stride - 1) / stride);
     for (int c = 0; c < 3; ++c) {
         axis.clear();
-        for (std::size_t i = 0; i < cloud.count; ++i) {
+        for (std::size_t i = 0; i < n; i += stride) {
             const float v = cloud.positions[3 * i + static_cast<std::size_t>(c)];
             if (std::isfinite(v)) axis.push_back(v);
+        }
+        if (axis.empty() && stride > 1) {
+            for (std::size_t i = 0; i < n; ++i) {
+                const float v = cloud.positions[3 * i + static_cast<std::size_t>(c)];
+                if (std::isfinite(v)) axis.push_back(v);
+            }
         }
         if (axis.empty()) {
             box.min[c] = box.max[c] = 0.0f;
@@ -356,7 +366,12 @@ CleanOpStats truncate_sh(SplatCloud& cloud, int target_degree) {
         }
     }
     cloud.sh_degree = target_degree;
-    cloud.sh.resize(new_block * cloud.count);
+    if (new_block == 0 || cloud.count == 0) {
+        std::vector<float>().swap(cloud.sh);
+    } else {
+        cloud.sh.resize(new_block * cloud.count);
+        cloud.sh.shrink_to_fit();
+    }
     return stats;
 }
 
@@ -446,46 +461,105 @@ CleanOpStats prune_budget(SplatCloud& cloud, std::size_t max_splats, float core_
     return stats;
 }
 
+std::vector<std::uint32_t> compute_morton_order(const void* positions_base, std::size_t count,
+                                                std::size_t stride_bytes, const Aabb& scene,
+                                                const std::atomic<bool>* cancel) {
+    if (count == 0) return {};
+    if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) return {};
+    if (count == 1) return {0u};
+
+    struct MortonEntry {
+        std::uint32_t code;
+        std::uint32_t idx;
+    };
+
+    const float min_x = scene.min[0], min_y = scene.min[1], min_z = scene.min[2];
+    const float ext_x = std::max(scene.max[0] - min_x, 1e-9f);
+    const float ext_y = std::max(scene.max[1] - min_y, 1e-9f);
+    const float ext_z = std::max(scene.max[2] - min_z, 1e-9f);
+
+    std::vector<MortonEntry> a(count);
+    std::uint32_t hist[3][1024] = {};
+    const auto* base = static_cast<const std::uint8_t*>(positions_base);
+    for (std::size_t i = 0; i < count; ++i) {
+        if ((i & 0xFFFFu) == 0 && cancel != nullptr && cancel->load(std::memory_order_relaxed)) return {};
+        float p[3];
+        std::memcpy(p, base + i * stride_bytes, sizeof(p));
+        const std::uint32_t qx =
+            static_cast<std::uint32_t>(std::clamp((p[0] - min_x) / ext_x, 0.0f, 1.0f) * 1023.0f);
+        const std::uint32_t qy =
+            static_cast<std::uint32_t>(std::clamp((p[1] - min_y) / ext_y, 0.0f, 1.0f) * 1023.0f);
+        const std::uint32_t qz =
+            static_cast<std::uint32_t>(std::clamp((p[2] - min_z) / ext_z, 0.0f, 1.0f) * 1023.0f);
+        const std::uint32_t code = part1by2(qx) | (part1by2(qy) << 1) | (part1by2(qz) << 2);
+        a[i] = {code, static_cast<std::uint32_t>(i)};
+        ++hist[0][code & 0x3FFu];
+        ++hist[1][(code >> 10) & 0x3FFu];
+        ++hist[2][(code >> 20) & 0x3FFu];
+    }
+
+    bool skip[3] = {false, false, false};
+    for (int p = 0; p < 3; ++p) {
+        std::uint32_t sum = 0;
+        for (int b = 0; b < 1024; ++b) {
+            const std::uint32_t c = hist[p][b];
+            if (c == static_cast<std::uint32_t>(count)) skip[p] = true;
+            hist[p][b] = sum;
+            sum += c;
+        }
+    }
+
+    std::vector<MortonEntry> b;
+    for (int p = 0; p < 3; ++p) {
+        if (skip[p]) continue;
+        if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) return {};
+        if (b.size() != count) b.resize(count);
+        const unsigned shift = static_cast<unsigned>(p * 10);
+        std::uint32_t* offset = hist[p];
+        for (std::size_t i = 0; i < count; ++i) {
+            const MortonEntry e = a[i];
+            b[offset[(e.code >> shift) & 0x3FFu]++] = e;
+        }
+        a.swap(b);
+    }
+    std::vector<MortonEntry>().swap(b);
+
+    if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) return {};
+    std::vector<std::uint32_t> order(count);
+    for (std::size_t i = 0; i < count; ++i) order[i] = a[i].idx;
+    return order;
+}
+
 CleanOpStats reorder_morton(SplatCloud& cloud, const Aabb& scene) {
     CleanOpStats stats{"reorder_morton", cloud.count, 0, "bits=10/axis"};
     const std::size_t n = cloud.count;
     if (n < 2) return stats;
 
-    std::vector<std::uint32_t> code(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        std::uint32_t q[3];
-        for (int c = 0; c < 3; ++c) {
-            const float extent = std::max(scene.max[c] - scene.min[c], 1e-9f);
-            const float t = (cloud.positions[3 * i + static_cast<std::size_t>(c)] - scene.min[c]) / extent;
-            q[c] = static_cast<std::uint32_t>(std::clamp(t, 0.0f, 1.0f) * 1023.0f);
-        }
-        code[i] = part1by2(q[0]) | (part1by2(q[1]) << 1) | (part1by2(q[2]) << 2);
-    }
-    std::vector<std::uint32_t> order(n);
-    for (std::size_t i = 0; i < n; ++i) order[i] = static_cast<std::uint32_t>(i);
-    std::stable_sort(order.begin(), order.end(),
-                     [&code](std::uint32_t a, std::uint32_t b) { return code[a] < code[b]; });
+    const std::vector<std::uint32_t> order =
+        compute_morton_order(cloud.positions.data(), n, 3 * sizeof(float), scene);
 
     SplatCloud out;
     out.resize(n, cloud.sh_degree);
     out.antialiased = cloud.antialiased;
     const std::size_t rest3 = 3 * static_cast<std::size_t>(sh_rest_coeffs(cloud.sh_degree));
-    for (std::size_t dst = 0; dst < n; ++dst) {
-        const std::size_t src = order[dst];
-        for (int c = 0; c < 3; ++c) {
-            out.positions[3 * dst + static_cast<std::size_t>(c)] =
-                cloud.positions[3 * src + static_cast<std::size_t>(c)];
-            out.log_scales[3 * dst + static_cast<std::size_t>(c)] =
-                cloud.log_scales[3 * src + static_cast<std::size_t>(c)];
-            out.dc[3 * dst + static_cast<std::size_t>(c)] = cloud.dc[3 * src + static_cast<std::size_t>(c)];
+    parallel_for(n, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t dst = begin; dst < end; ++dst) {
+            const std::size_t src = order[dst];
+            for (int c = 0; c < 3; ++c) {
+                out.positions[3 * dst + static_cast<std::size_t>(c)] =
+                    cloud.positions[3 * src + static_cast<std::size_t>(c)];
+                out.log_scales[3 * dst + static_cast<std::size_t>(c)] =
+                    cloud.log_scales[3 * src + static_cast<std::size_t>(c)];
+                out.dc[3 * dst + static_cast<std::size_t>(c)] = cloud.dc[3 * src + static_cast<std::size_t>(c)];
+            }
+            for (int c = 0; c < 4; ++c) {
+                out.rotations[4 * dst + static_cast<std::size_t>(c)] =
+                    cloud.rotations[4 * src + static_cast<std::size_t>(c)];
+            }
+            out.opacities[dst] = cloud.opacities[src];
+            for (std::size_t c = 0; c < rest3; ++c) out.sh[rest3 * dst + c] = cloud.sh[rest3 * src + c];
         }
-        for (int c = 0; c < 4; ++c) {
-            out.rotations[4 * dst + static_cast<std::size_t>(c)] =
-                cloud.rotations[4 * src + static_cast<std::size_t>(c)];
-        }
-        out.opacities[dst] = cloud.opacities[src];
-        for (std::size_t c = 0; c < rest3; ++c) out.sh[rest3 * dst + c] = cloud.sh[rest3 * src + c];
-    }
+    });
     cloud = std::move(out);
     return stats;
 }

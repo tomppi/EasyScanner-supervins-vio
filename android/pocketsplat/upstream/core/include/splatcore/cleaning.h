@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -90,6 +92,14 @@ std::vector<char> select_budget(const float* positions, const std::vector<float>
 // survivors keep their relative order. No-op if the cloud is already within budget.
 CleanOpStats prune_budget(SplatCloud& cloud, std::size_t max_splats = 1000000,
                           float core_quantile = kBudgetDefaultRule);
+
+// Computes the deterministic, stable 30-bit Morton permutation of `count` 3D float positions
+// located at byte offsets `i * stride_bytes` from `positions_base` quantized into `scene`, using
+// a 3-pass 10-bit LSD radix sort (O(N), bit-identical order to stable_sort on Morton codes).
+// Returns an empty vector if cancelled while `count > 0`.
+std::vector<std::uint32_t> compute_morton_order(const void* positions_base, std::size_t count,
+                                                std::size_t stride_bytes, const Aabb& scene,
+                                                const std::atomic<bool>* cancel = nullptr);
 
 // Op 7: reorder splats by 30-bit Morton code of the position quantized inside `scene` (positions
 // outside it clamp to the box). Deterministic; removes nothing.

@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.6.68] - 2027-01-01
+
+### Added
+- **PocketSplat Hardware-Depth Opaque Point-Cloud Fast Path & Direct C++ 16 B/pt PLY Loader (`scene_load.cpp`, `pack.h/.cpp`, `splat_renderer.cpp`, `point_cloud.vert/.frag`, `point_pick.comp`, `android_host.cpp`, `SplatViewerActivity.kt`)**:
+  - Replaced Kotlin's PLY→`.splat` preview converter, temp flash I/O, and `DEFAULT_PLY_MAX_POINTS = 1,000,000` stride cap with a direct C++ binary-LE + ASCII streaming PLY loader (`16 B/pt` Morton-ordered `PointCloudPack` + 256-pt chunk AABBs), keeping **100% of points visible** while preserving exact `SplatPlyCropper` 3D OBB crop coordinates.
+  - Added a dedicated Vulkan 1.3 opaque hardware-depth point renderer using a lazily allocated GMEM depth attachment (`LOAD_OP_CLEAR`, `STORE_OP_DONT_CARE`), front-to-back chunk bucket sorting for Adreno Early-Z, multi-segment SSBOs (removing the 4.19M visible cap), adaptive `>= 1.5 px` point sizing (fixing distant laser-point fade-out), and GPU double-tap picking — bypassing `splat_preprocess`, `m_records`, and `RadixSort` completely.
+- **Heavy Zero-Point-Drop 3DGS Vulkan 1.3 GPU Pipeline Overhaul (`splat_renderer.cpp`, `radix_sort.cpp`, `splat_preprocess*.comp`, `splat_reproject.comp`, `splat.vert`, `splat.frag`, `radix_*16.comp`, `radix_spine.comp`, `splat_chunk_cull.comp`)**:
+  - Packed `RenderSplat` (`m_records`) from `32 B → 16 B` (`uvec4`: `snorm16` NDC center + `half2` NDC axes + `RGBA8`), halving record R/W bandwidth and **doubling Adreno's visible cap (`4.19M → 8.38M`)**.
+  - Added native `uint16_t` 16-bit log-depth radix sort (`storageBuffer16BitAccess`) with pass-0 identity `values[]` elision, 2-barrier `subgroupInclusiveAdd` scans (replacing 16-barrier Hillis-Steele scans), and removal of the duplicate post-sort barrier.
+  - Upgraded `splat_preprocess.comp` with subgroup/workgroup compaction (1 global atomic per 256-thread workgroup, preserving Morton locality), 2×3 EWA covariance (`-70%` ALU), `8 B` direct SH1 (`-33%` bandwidth), and 100%-visibility alpha/extent floors when `min_contribution == 0`.
+  - Upgraded `splat.frag` to `mediump` FP16 with exact unit-circle discard before `exp2()`.
+  - Added **view-direction-gated sort reuse** (`splat_reproject.comp`): skips `chunk_cull`, `preprocess`, `prepare`, and all `RadixSort` passes on pan, pinch-zoom, roll, and `< 1.5°` orbit when all chunks are in-frustum.
+  - Double-buffered compute→draw handoff (`m_records[2]`, `m_values[2]`, `m_draw_cmd[2]`), skipped `chunk_cull` when all 8 scene AABB corners are in-frustum, gated `BOTTOM_OF_PIPE` GPU timestamps behind HUD/bench/adaptive-active, and dropped `TRANSFER_SRC_BIT` on Android swapchain images to preserve UBWC.
+- **Persistent `VkPipelineCache`, UMA Direct Upload, Off-Thread Cancellable Loader & Lossless Render Loop (`vk_context.cpp`, `vk_buffer.cpp`, `vk_pipeline.cpp`, `cleaning.cpp`, `spz_io.cpp`, `quality_controller.h/.cpp`, `android_host.cpp`, `jni_bridge.cpp`, `RenderEngine.kt`, `SplatSurfaceView.kt`, `SplatViewerActivity.kt`)**:
+  - Persisted `VkPipelineCache` in `cacheDir/vk_pipeline_cache.bin`, moved alternate draw modes/probes to lazy pipeline creation, and added UMA direct zero-copy buffer uploads (`UploadBatch`, eliminating staging RAM and per-buffer `vkQueueWaitIdle()`).
+  - Replaced `std::stable_sort` in Morton ordering with a 3-pass 10-bit LSD radix sort fused directly into parallel `build_morton_pack` (eliminating the duplicate `SplatCloud` copy), moved `.spz` arrays zero-copy with `shrink_to_fit()`, and streamed `.pspk` directly into `GpuPack`.
+  - Split scene loading into off-thread cancellable CPU prep + fast render-thread commit (eliminating UI-thread ANRs on rotation/Back), replaced `QualityController` contribution culling with **lossless dynamic resolution scaling** (`0.85 → 0.75 → 0.65 → 0.55`), dropped `SETTLE_FRAMES` `3 → 1`, coalesced 2-finger pan/zoom/roll into 1 JNI call per event, polled atomic `Stats` lock-free, and scoped Compose `cameraState` inside Crop Mode.
+
+### Fixed
+- **Live Use-After-Clear Segfault in `subset_pack` (`pack.cpp`)**: Fixed `imp = {}` clearing importance weights before the chunk-rebuild loop indexed `imp[i]`.
+
 ## [1.6.67] - 2026-12-31
 
 ### Added

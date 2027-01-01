@@ -66,18 +66,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.pocketsplat.app.Quat
 import com.pocketsplat.app.RenderEngine
 import com.pocketsplat.app.SplatSurfaceView
-import java.io.BufferedInputStream
-import java.io.BufferedReader
 import java.io.File
-import java.io.FileInputStream
-import java.io.InputStream
-import java.io.InputStreamReader
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.tan
 
@@ -86,14 +82,6 @@ import kotlin.math.tan
  * with an interactive 3D Oriented Bounding-Box Crop Editor for `.splat` and `.ply` files.
  */
 class SplatViewerActivity : ComponentActivity() {
-
-    private data class PreparedView(
-        val viewFile: File,
-        val transform: SplatPlyCropper.PreviewTransform,
-        val isPointCloudPly: Boolean = false,
-        val displayedPoints: Int = 0,
-        val totalPoints: Int = 0,
-    )
 
     private enum class BgPreset(val label: String, val r: Float, val g: Float, val b: Float, val uiColor: ComposeColor) {
         DARK("Dark", 0.04f, 0.05f, 0.07f, ComposeColor(0xFF0A0D12)),
@@ -164,21 +152,18 @@ class SplatViewerActivity : ComponentActivity() {
     @Volatile private var engineDestroyed = false
 
     @Volatile private var currentSourceFile: File? = null
-    @Volatile private var currentViewFile: File? = null
     @Volatile private var currentTransform: SplatPlyCropper.PreviewTransform = SplatPlyCropper.PreviewTransform.POCKET_SPLAT_RUB
     private val cropInFlight = AtomicBoolean(false)
 
     // Header & status state
     private var headerTitle by mutableStateOf("")
     private var pointSubtitle by mutableStateOf<String?>(null)
-    private var showRawToggle by mutableStateOf(false)
-    private var rawNoLimit by mutableStateOf(false)
-    private var rebuildingRaw by mutableStateOf(false)
     private var loadingScene by mutableStateOf(true)
     private var loadError by mutableStateOf<String?>(null)
     private var canCrop by mutableStateOf(false)
 
     // Loaded scene metadata
+    private var isPointCloud by mutableStateOf(false)
     private var loadedSplatCount by mutableIntStateOf(0)
     private var loadedFileSplatCount by mutableIntStateOf(0)
     private var loadedShDegree by mutableIntStateOf(0)
@@ -187,15 +172,17 @@ class SplatViewerActivity : ComponentActivity() {
     private var sceneAabbMin = floatArrayOf(-0.5f, -0.5f, -0.5f)
     private var sceneAabbMax = floatArrayOf(0.5f, 0.5f, 0.5f)
 
-    // Settings & HUD state
+    // Settings & HUD state (100%-visibility zero-drop defaults: 16-bit log-depth sort + lossless adaptive res)
     private var settingsOpen by mutableStateOf(false)
-    private var fullQuality by mutableStateOf(true)
-    private var userChangedQuality = false
+    private var sort32Bit by mutableStateOf(false)
+    private var adaptiveResolution by mutableStateOf(true)
+    private var pointSizeScale by mutableFloatStateOf(1.0f)
     private var levelOrbit by mutableStateOf(false)
     private var bgPreset by mutableStateOf(BgPreset.DARK)
     private var coverageStrength by mutableFloatStateOf(0f)
     private var showStats by mutableStateOf(true)
     private var statsText by mutableStateOf<String?>(null)
+    private var lastStatsFrameCount = -1L
 
     // Interactive 3D crop overlay state
     private var cropMode by mutableStateOf(false)
@@ -209,14 +196,31 @@ class SplatViewerActivity : ComponentActivity() {
 
     private val statsTicker = object : Runnable {
         override fun run() {
-            if (engineDestroyed || isFinishing || isDestroyed) return
+            if (engineDestroyed || isFinishing || isDestroyed || !showStats) return
             val eng = engine
-            if (eng != null && !loadingScene && loadError == null) {
-                eng.requestStats { s ->
-                    if (s.size >= 10 && loadedSplatCount > 0) {
+            if (eng != null && !loadingScene && loadError == null && loadedSplatCount > 0) {
+                val s = eng.getStatsSnapshot()
+                if (s != null && s.size >= 10) {
+                    val frames = s[7].toLong()
+                    if (s.size >= 13) {
+                        activeSurfaceView?.setRenderScale(s[12])
+                    }
+                    if (frames != lastStatsFrameCount) {
+                        lastStatsFrameCount = frames
                         val gpuMs = s[0]
                         val vis = s[5].toInt()
-                        val shTag = if (loadedShDegree > 0) "SH$loadedShDegree" else "SH0"
+                        val modeTag = if (isPointCloud) {
+                            "Depth"
+                        } else if (loadedShDegree > 0) {
+                            "SH$loadedShDegree"
+                        } else {
+                            "SH0"
+                        }
+                        val scaleTag = if (s.size >= 13 && s[12] < 0.84f) {
+                            " · ${(s[12] * 100f).roundToInt()}%"
+                        } else {
+                            ""
+                        }
                         val cutTag = if (loadedFileSplatCount > loadedSplatCount) {
                             " · ${formatCount(loadedSplatCount)}/${formatCount(loadedFileSplatCount)}"
                         } else {
@@ -224,10 +228,11 @@ class SplatViewerActivity : ComponentActivity() {
                         }
                         statsText = String.format(
                             Locale.US,
-                            "%.1f ms · %s vis · %s%s",
+                            "%.1f ms · %s vis · %s%s%s",
                             gpuMs,
                             formatCount(vis),
-                            shTag,
+                            modeTag,
+                            scaleTag,
                             cutTag,
                         )
                     }
@@ -270,7 +275,11 @@ class SplatViewerActivity : ComponentActivity() {
         eng.onCameraChanged = { snap ->
             cameraState = snap
         }
-        eng.create { ok ->
+        eng.onRenderScaleChanged = { scale ->
+            activeSurfaceView?.setRenderScale(scale)
+        }
+        eng.setCameraCallbackEnabled(false)
+        eng.create(cacheDir.absolutePath) { ok ->
             if (isFinishing || isDestroyed) return@create
             if (!ok) {
                 loadError = "Vulkan 1.3 renderer could not initialize on this device."
@@ -278,8 +287,9 @@ class SplatViewerActivity : ComponentActivity() {
             }
         }
         eng.setBackgroundColor(bgPreset.r, bgPreset.g, bgPreset.b)
-        eng.setAdaptiveQuality(false)
-        eng.setQualityParams(32, 0.0f)
+        eng.setQualityParams(if (sort32Bit) 32 else 16, 0.0f)
+        eng.setAdaptiveQuality(adaptiveResolution)
+        eng.setStatsEnabled(showStats)
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -287,23 +297,22 @@ class SplatViewerActivity : ComponentActivity() {
             }
         }
 
-        // Remove any legacy Aholo cache folder in the background while preparing the scene.
+        // Reclaim legacy Kotlin PLY->.splat preview caches in the background.
         Thread({
             runCatching { File(cacheDir, "aholo-ply").deleteRecursively() }
-            val prepared = prepareViewFile(file, noLimit = false)
-            runOnUiThread {
-                if (isFinishing || isDestroyed || engineDestroyed) return@runOnUiThread
-                applyPreparedMeta(prepared)
-                loadPreparedIntoEngine(prepared, openCrop = startCrop)
-            }
-        }, "splat-prepare").start()
+            runCatching { File(cacheDir, "pocketsplat-ply").deleteRecursively() }
+        }, "splat-cache-cleanup").start()
+
+        openFileInEngine(file, openCrop = startCrop)
     }
 
     override fun onResume() {
         super.onResume()
         engine?.resume()
         mainHandler.removeCallbacks(statsTicker)
-        mainHandler.postDelayed(statsTicker, STATS_POLL_MS)
+        if (showStats) {
+            mainHandler.postDelayed(statsTicker, STATS_POLL_MS)
+        }
     }
 
     override fun onPause() {
@@ -318,6 +327,7 @@ class SplatViewerActivity : ComponentActivity() {
         activeSurfaceView?.touchInterceptor = null
         activeSurfaceView = null
         engine?.onCameraChanged = null
+        engine?.onRenderScaleChanged = null
         engine?.destroy()
         engine = null
         super.onDestroy()
@@ -326,37 +336,50 @@ class SplatViewerActivity : ComponentActivity() {
     private fun isCroppable(file: File): Boolean =
         file.extension.lowercase() in setOf("ply", "splat")
 
-    private fun applyPreparedMeta(prepared: PreparedView) {
-        currentViewFile = prepared.viewFile
-        currentTransform = prepared.transform
-        showRawToggle = prepared.isPointCloudPly
-        canCrop = currentSourceFile?.let { isCroppable(it) } == true
-        pointSubtitle = if (prepared.isPointCloudPly && prepared.totalPoints > 0) {
-            if (prepared.displayedPoints >= prepared.totalPoints) {
-                String.format(Locale.US, "%,d pts (Raw)", prepared.totalPoints)
-            } else {
-                String.format(Locale.US, "%,d / %,d pts (1M cap)", prepared.displayedPoints, prepared.totalPoints)
-            }
+    private fun setCropModeEnabled(enabled: Boolean) {
+        if (enabled) {
+            if (cropBox == null) cropBox = defaultCropBox()
+            cropMode = true
+            settingsOpen = false
+            engine?.setCameraCallbackEnabled(true)
         } else {
-            null
+            cropMode = false
+            draggingHandleIdx = -1
+            cameraState = null
+            engine?.setCameraCallbackEnabled(false)
         }
     }
 
-    private fun loadPreparedIntoEngine(prepared: PreparedView, openCrop: Boolean) {
+    private fun setShowStatsEnabled(enabled: Boolean) {
+        showStats = enabled
+        engine?.setStatsEnabled(enabled)
+        mainHandler.removeCallbacks(statsTicker)
+        if (enabled) {
+            lastStatsFrameCount = -1L
+            mainHandler.post(statsTicker)
+        }
+    }
+
+    private fun openFileInEngine(file: File, openCrop: Boolean) {
         val eng = engine ?: return
+        currentSourceFile = file
+        canCrop = isCroppable(file)
         loadingScene = true
         loadError = null
-        val isGaussianPly = !prepared.isPointCloudPly &&
-            prepared.viewFile.extension.lowercase() == "ply" &&
-            SplatLibrary.isGaussianSplat(prepared.viewFile)
-        eng.openScene(prepared.viewFile.absolutePath, zUp = isGaussianPly) { info ->
+        lastStatsFrameCount = -1L
+        // RenderEngine ignores zUp automatically when C++ loads a plain point cloud (already Y-up RUB).
+        val zUpHint = file.extension.lowercase() == "ply"
+        eng.openScene(file.absolutePath, zUp = zUpHint) { info ->
             if (isFinishing || isDestroyed || engineDestroyed) return@openScene
             loadingScene = false
             if (info == null || info.size < 19) {
                 loadError = eng.lastOpenError?.takeIf { it.isNotBlank() }
-                    ?: "Could not load ${prepared.viewFile.name}"
+                    ?: "Could not load ${file.name}"
                 return@openScene
             }
+            val pcInfo = eng.getPointCloudInfo()
+            val plainCloud = pcInfo?.isPointCloud == true
+            isPointCloud = plainCloud
             loadedSplatCount = info[0].toInt()
             loadedShDegree = info[1].toInt()
             sceneDiag = info[5].coerceAtLeast(1e-3f)
@@ -370,13 +393,33 @@ class SplatViewerActivity : ComponentActivity() {
                 sceneAabbMin = floatArrayOf(info[2] - half, info[3] - half, info[4] - half)
                 sceneAabbMax = floatArrayOf(info[2] + half, info[3] + half, info[4] + half)
             }
-            if (!prepared.isPointCloudPly) {
-                pointSubtitle = String.format(Locale.US, "%,d splats · SH%d", loadedSplatCount, loadedShDegree)
+
+            currentTransform = if (pcInfo != null && pcInfo.isPointCloud) {
+                SplatPlyCropper.PreviewTransform(
+                    offX = pcInfo.srcCx.toDouble(),
+                    offY = pcInfo.srcCy.toDouble(),
+                    offZ = pcInfo.srcCz.toDouble(),
+                    swapFlipYz = pcInfo.swapFlipYz,
+                    flipRub = true,
+                )
+            } else {
+                val ext = file.extension.lowercase()
+                if (ext == "ply" || ext == "splat") {
+                    SplatPlyCropper.PreviewTransform.POCKET_SPLAT_RUB
+                } else {
+                    SplatPlyCropper.PreviewTransform.IDENTITY
+                }
             }
-            if (!userChangedQuality) {
-                val preferFull = loadedSplatCount < FULL_QUALITY_AUTO_THRESHOLD
-                applyQualityMode(preferFull, userInitiated = false)
+
+            pointSubtitle = if (plainCloud) {
+                String.format(Locale.US, "%,d pts", loadedSplatCount)
+            } else {
+                String.format(Locale.US, "%,d splats · SH%d", loadedSplatCount, loadedShDegree)
             }
+            if (plainCloud) {
+                eng.setPointSizeScale(pointSizeScale)
+            }
+
             if (loadedFileSplatCount > loadedSplatCount && loadedSplatCount > 0) {
                 Toast.makeText(
                     this,
@@ -389,11 +432,11 @@ class SplatViewerActivity : ComponentActivity() {
                     Toast.LENGTH_LONG,
                 ).show()
             }
-            cameraState = eng.currentCameraState
             cropBox = defaultCropBox()
             if (openCrop && canCrop) {
-                cropMode = true
-                settingsOpen = false
+                setCropModeEnabled(true)
+            } else {
+                setCropModeEnabled(false)
             }
         }
     }
@@ -409,56 +452,23 @@ class SplatViewerActivity : ComponentActivity() {
         return CropBoxState(cx, cy, cz, hx, hy, hz)
     }
 
-    private fun applyQualityMode(full: Boolean, userInitiated: Boolean) {
-        if (userInitiated) userChangedQuality = true
-        fullQuality = full
-        val eng = engine ?: return
-        if (full) {
-            eng.setAdaptiveQuality(false)
-            eng.setQualityParams(32, 0.0f)
-        } else {
-            eng.setQualityParams(16, 0.1f)
-            eng.setAdaptiveQuality(true)
+    private fun applySortPrecision(use32Bit: Boolean) {
+        sort32Bit = use32Bit
+        // Always keep minContribution = 0.0f (100%-visibility mode — zero splat dropping).
+        engine?.setQualityParams(if (use32Bit) 32 else 16, 0.0f)
+    }
+
+    private fun applyAdaptiveResolution(on: Boolean) {
+        adaptiveResolution = on
+        engine?.setAdaptiveQuality(on)
+        if (!on) {
+            activeSurfaceView?.setRenderScale(0.85f)
         }
     }
 
     private fun applyBgPreset(preset: BgPreset) {
         bgPreset = preset
         engine?.setBackgroundColor(preset.r, preset.g, preset.b)
-    }
-
-    private fun toggleRawNoLimit() {
-        if (rebuildingRaw || loadingScene) return
-        val src = currentSourceFile ?: return
-        val nextRaw = !rawNoLimit
-        rebuildingRaw = true
-        Thread({
-            val outcome = runCatching { prepareViewFile(src, noLimit = nextRaw) }
-            runOnUiThread {
-                rebuildingRaw = false
-                if (isFinishing || isDestroyed || engineDestroyed) return@runOnUiThread
-                val prepared = outcome.getOrNull()
-                if (prepared == null || !prepared.isPointCloudPly) {
-                    val errMsg = if (nextRaw) {
-                        "Could not load full raw point cloud (keeping current view)"
-                    } else {
-                        "Could not rebuild point cloud view"
-                    }
-                    Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
-                    return@runOnUiThread
-                }
-                rawNoLimit = nextRaw
-                applyPreparedMeta(prepared)
-                val msg = if (nextRaw) {
-                    String.format(Locale.US, "Raw mode ON: loaded all %,d pts", prepared.displayedPoints)
-                } else {
-                    String.format(Locale.US, "1M cap ON: %,d / %,d pts", prepared.displayedPoints, prepared.totalPoints)
-                }
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                cropMode = false
-                loadPreparedIntoEngine(prepared, openCrop = false)
-            }
-        }, "splat-raw-toggle").start()
     }
 
     private fun applyCurrentCrop() {
@@ -476,19 +486,15 @@ class SplatViewerActivity : ComponentActivity() {
                     stemHint = headerTitle.substringBeforeLast('.'),
                 )
                 val res = SplatPlyCropper.crop(src, target, cropperBox, xform)
-                val nextPrepared = prepareViewFile(target)
-                Triple(res, target, nextPrepared)
+                res to target
             }
             runOnUiThread {
                 try {
                     croppingNow = false
                     if (isFinishing || isDestroyed || engineDestroyed) return@runOnUiThread
-                    outcome.onSuccess { (res, target, nextPrepared) ->
-                        currentSourceFile = target
-                        applyPreparedMeta(nextPrepared)
+                    outcome.onSuccess { (res, target) ->
                         headerTitle = SplatLibrary.titleOf(target)
-                        cropMode = false
-                        draggingHandleIdx = -1
+                        setCropModeEnabled(false)
                         setResult(RESULT_OK)
                         val faceNote = if (res.originalFaces > 0) " · ${res.keptFaces} faces" else ""
                         val msg = String.format(
@@ -497,7 +503,7 @@ class SplatViewerActivity : ComponentActivity() {
                             target.name, res.keptCount, res.originalCount, faceNote,
                         )
                         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                        loadPreparedIntoEngine(nextPrepared, openCrop = false)
+                        openFileInEngine(target, openCrop = false)
                     }.onFailure { err ->
                         Log.w(TAG, "crop failed", err)
                         val msg = err.message ?: err.javaClass.simpleName
@@ -741,25 +747,9 @@ class SplatViewerActivity : ComponentActivity() {
                         Text(
                             text = sub,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (rawNoLimit) ComposeColor(0xFF5EEAD4) else ComposeColor(0xFF94A3B8),
+                            color = if (isPointCloud) ComposeColor(0xFF5EEAD4) else ComposeColor(0xFF94A3B8),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                if (showRawToggle) {
-                    TextButton(
-                        onClick = { toggleRawNoLimit() },
-                        enabled = !rebuildingRaw && !loadingScene && !croppingNow,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text(
-                            text = when {
-                                rebuildingRaw -> "Loading…"
-                                rawNoLimit -> "Raw: ON"
-                                else -> "Raw: OFF"
-                            },
-                            color = if (rawNoLimit) ComposeColor(0xFF2DD4BF) else ComposeColor(0xFFCFE3F7),
                         )
                     }
                 }
@@ -791,34 +781,21 @@ class SplatViewerActivity : ComponentActivity() {
                     )
                 }
 
-                // 3D Crop Box wireframe & draggable face handles
-                val activeCam = cameraState
-                val activeBox = cropBox
-                if (cropMode && !loadingScene && loadError == null && activeCam != null && activeBox != null) {
-                    CropBoxOverlayCanvas(
-                        cam = activeCam,
-                        box = activeBox,
-                        draggingIdx = draggingHandleIdx,
-                    )
+                // 3D Crop Box wireframe & draggable face handles — cameraState is read ONLY inside
+                // CropBoxOverlayHost when cropMode is active so dragging triggers ZERO recompositions
+                // of SplatViewerScreen when Crop Mode is OFF.
+                if (cropMode && !loadingScene && loadError == null) {
+                    CropBoxOverlayHost()
                 }
 
-                // Top-left live Vulkan stats chip
-                val stats = statsText
-                if (showStats && stats != null && !loadingScene && loadError == null) {
-                    Surface(
-                        color = ComposeColor(0xA60B0F17),
-                        shape = RoundedCornerShape(999.dp),
+                // Top-left live Vulkan stats chip (isolated Composable so 500 ms stats updates never
+                // recompose the rest of SplatViewerScreen or AndroidView).
+                if (showStats && !loadingScene && loadError == null) {
+                    StatsChipOverlay(
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(start = 12.dp, top = 10.dp),
-                    ) {
-                        Text(
-                            text = "PocketSplat · $stats",
-                            color = ComposeColor(0xFFCBD5E1),
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
+                    )
                 }
 
                 // Top-right floating action pills: Crop · Settings · Reset
@@ -833,16 +810,7 @@ class SplatViewerActivity : ComponentActivity() {
                             HudPillButton(
                                 label = if (cropMode) "Cropping" else "Crop",
                                 active = cropMode,
-                                onClick = {
-                                    if (!cropMode) {
-                                        if (cropBox == null) cropBox = defaultCropBox()
-                                        cropMode = true
-                                        settingsOpen = false
-                                    } else {
-                                        cropMode = false
-                                        draggingHandleIdx = -1
-                                    }
-                                },
+                                onClick = { setCropModeEnabled(!cropMode) },
                             )
                         }
                         HudPillButton(
@@ -868,14 +836,17 @@ class SplatViewerActivity : ComponentActivity() {
                 }
 
                 // Bottom Crop dock (when Crop mode is active) OR gesture hint footer
-                if (cropMode && !loadingScene && loadError == null && activeBox != null) {
-                    CropBottomDock(
-                        box = activeBox,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                    )
+                if (cropMode && !loadingScene && loadError == null) {
+                    val activeBox = cropBox
+                    if (activeBox != null) {
+                        CropBottomDock(
+                            box = activeBox,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
                 } else if (!loadingScene && loadError == null) {
                     Text(
                         text = "drag to orbit 360° · pinch to zoom & pan · two-finger twist · double-tap to focus",
@@ -987,23 +958,60 @@ class SplatViewerActivity : ComponentActivity() {
                     fontWeight = FontWeight.SemiBold,
                 )
 
-                // Quality
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Quality", color = ComposeColor(0xFF94A3B8), fontSize = 11.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ChoiceChip(
-                            label = "Full 32-bit",
-                            selected = fullQuality,
-                            onClick = { applyQualityMode(true, userInitiated = true) },
-                            modifier = Modifier.weight(1f),
+                if (isPointCloud) {
+                    // Point-cloud point size multiplier (0.5x - 3.0x)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = String.format(Locale.US, "Point size: %.1f×", pointSizeScale),
+                            color = ComposeColor(0xFF94A3B8),
+                            fontSize = 11.sp,
                         )
-                        ChoiceChip(
-                            label = "Adaptive 60",
-                            selected = !fullQuality,
-                            onClick = { applyQualityMode(false, userInitiated = true) },
-                            modifier = Modifier.weight(1f),
+                        Slider(
+                            value = pointSizeScale,
+                            onValueChange = { v ->
+                                pointSizeScale = v
+                                engine?.setPointSizeScale(v)
+                            },
+                            valueRange = 0.5f..3.0f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = ComposeColor(0xFF2DD4BF),
+                                activeTrackColor = ComposeColor(0xFF2DD4BF),
+                            ),
                         )
                     }
+                } else {
+                    // 3DGS Depth Sort precision (100% visibility in both modes — zero splat dropping)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Depth Sort", color = ComposeColor(0xFF94A3B8), fontSize = 11.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ChoiceChip(
+                                label = "16-bit Fast",
+                                selected = !sort32Bit,
+                                onClick = { applySortPrecision(false) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            ChoiceChip(
+                                label = "32-bit Exact",
+                                selected = sort32Bit,
+                                onClick = { applySortPrecision(true) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                // Lossless adaptive resolution (never drops points/splats)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Adaptive Resolution", color = ComposeColor(0xFF94A3B8), fontSize = 12.sp)
+                    ChoiceChip(
+                        label = if (adaptiveResolution) "Lossless" else "Fixed",
+                        selected = adaptiveResolution,
+                        onClick = { applyAdaptiveResolution(!adaptiveResolution) },
+                    )
                 }
 
                 // Orbit mode
@@ -1078,7 +1086,7 @@ class SplatViewerActivity : ComponentActivity() {
                     ChoiceChip(
                         label = if (showStats) "Shown" else "Hidden",
                         selected = showStats,
-                        onClick = { showStats = !showStats },
+                        onClick = { setShowStatsEnabled(!showStats) },
                     )
                 }
             }
@@ -1112,6 +1120,36 @@ class SplatViewerActivity : ComponentActivity() {
                 maxLines = 1,
             )
         }
+    }
+
+    /** Scopes `statsText` reads to the HUD pill alone. */
+    @Composable
+    private fun StatsChipOverlay(modifier: Modifier = Modifier) {
+        val stats = statsText ?: return
+        Surface(
+            color = ComposeColor(0xA60B0F17),
+            shape = RoundedCornerShape(999.dp),
+            modifier = modifier,
+        ) {
+            Text(
+                text = "PocketSplat · $stats",
+                color = ComposeColor(0xFFCBD5E1),
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+        }
+    }
+
+    /** Scopes `cameraState` reads strictly to the Crop Canvas so orbit/pan never recomposes the screen. */
+    @Composable
+    private fun CropBoxOverlayHost() {
+        val activeCam = cameraState ?: return
+        val activeBox = cropBox ?: return
+        CropBoxOverlayCanvas(
+            cam = activeCam,
+            box = activeBox,
+            draggingIdx = draggingHandleIdx,
+        )
     }
 
     @Composable
@@ -1300,10 +1338,7 @@ class SplatViewerActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     TextButton(
-                        onClick = {
-                            cropMode = false
-                            draggingHandleIdx = -1
-                        },
+                        onClick = { setCropModeEnabled(false) },
                         enabled = !croppingNow,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     ) {
@@ -1370,365 +1405,6 @@ class SplatViewerActivity : ComponentActivity() {
         }
     }
 
-    // ── Plain Point-Cloud PLY -> Cached .splat Preview Conversion ────────────
-
-    private fun prepareViewFile(file: File, noLimit: Boolean = rawNoLimit): PreparedView {
-        val ext = file.extension.lowercase()
-        if (ext == "ply" && !SplatLibrary.isGaussianSplat(file)) {
-            val conv = convertPointCloudPlyToSplat(file, noLimit = noLimit)
-            if (conv != null) return conv
-        }
-        val xform = if (ext == "ply" || ext == "splat") {
-            SplatPlyCropper.PreviewTransform.POCKET_SPLAT_RUB
-        } else {
-            SplatPlyCropper.PreviewTransform.IDENTITY
-        }
-        return PreparedView(file, xform)
-    }
-
-    /**
-     * Converts a plain XYZ(+RGB) point-cloud PLY into a cached 32-byte `.splat` so PocketSplat
-     * renders laser/MVS/mesh PLYs natively on Vulkan, and returns the exact
-     * [SplatPlyCropper.PreviewTransform] (`swapFlipYz = true, flipRub = true`) so 3D box crops
-     * map losslessly back to raw Z-up PLY coordinates.
-     */
-    private fun convertPointCloudPlyToSplat(ply: File, noLimit: Boolean = false): PreparedView? = runCatching {
-        val outDir = File(cacheDir, "pocketsplat-ply").apply { mkdirs() }
-        val modeTag = if (noLimit) "raw" else "1m"
-        val key = "v4_${modeTag}_${ply.absolutePath.hashCode().toUInt()}_${ply.length()}_${ply.lastModified()}"
-        val out = File(outDir, "$key.splat")
-        val xformFile = File(outDir, "$key.xform")
-        if (out.isFile && out.length() >= 32L && xformFile.isFile) {
-            val parts = xformFile.readText().trim().split(",")
-            if (parts.size >= 5) {
-                val ox = parts[0].toDoubleOrNull()
-                val oy = parts[1].toDoubleOrNull()
-                val oz = parts[2].toDoubleOrNull()
-                val dispN = parts[3].toIntOrNull()
-                val totN = parts[4].toIntOrNull()
-                if (ox != null && oy != null && oz != null && dispN != null && totN != null) {
-                    val now = System.currentTimeMillis()
-                    out.setLastModified(now)
-                    xformFile.setLastModified(now)
-                    prunePlyCache(outDir, keepKey = key)
-                    return@runCatching PreparedView(
-                        out,
-                        SplatPlyCropper.PreviewTransform(ox, oy, oz, swapFlipYz = true, flipRub = true),
-                        isPointCloudPly = true,
-                        displayedPoints = dispN,
-                        totalPoints = totN,
-                    )
-                }
-            }
-        }
-
-        data class Prop(val name: String, val type: String, val offset: Int, val size: Int)
-        fun typeSize(t: String): Int = when (t) {
-            "char", "uchar", "int8", "uint8" -> 1
-            "short", "ushort", "int16", "uint16" -> 2
-            "int", "uint", "int32", "uint32", "float", "float32" -> 4
-            "double", "float64" -> 8
-            else -> 0
-        }
-
-        var vertexCount = 0
-        val props = ArrayList<Prop>()
-        var stride = 0
-        var isBinaryLe = false
-        var isAscii = false
-
-        var xs = FloatArray(0)
-        var ys = FloatArray(0)
-        var zs = FloatArray(0)
-        var rs = ByteArray(0)
-        var gs = ByteArray(0)
-        var bs = ByteArray(0)
-        var n = 0
-
-        BufferedInputStream(FileInputStream(ply), 64 * 1024).use { bis ->
-            val lines = ArrayList<String>(32)
-            val lineBuf = StringBuilder(128)
-            var headerBytes = 0
-            var foundEnd = false
-            val maxHeaderBytes = 256 * 1024
-            while (headerBytes < maxHeaderBytes) {
-                val b = bis.read()
-                if (b < 0) break
-                headerBytes++
-                if (b == '\n'.code) {
-                    val trimmed = lineBuf.toString().trim()
-                    lineBuf.setLength(0)
-                    if (trimmed == "end_header") {
-                        foundEnd = true
-                        break
-                    }
-                    if (trimmed.isNotEmpty()) lines.add(trimmed)
-                } else if (b != '\r'.code) {
-                    lineBuf.append(b.toChar())
-                }
-            }
-            if (!foundEnd && lineBuf.toString().trim() == "end_header") {
-                foundEnd = true
-            }
-            if (!foundEnd) return@runCatching null
-
-            isBinaryLe = lines.any { it.startsWith("format binary_little_endian") }
-            isAscii = lines.any { it.startsWith("format ascii") }
-            if (!isBinaryLe && !isAscii) return@runCatching null
-
-            var inVertex = false
-            for (line in lines) {
-                if (line.startsWith("comment ")) continue
-                if (line.startsWith("element ")) {
-                    val parts = line.split(Regex("\\s+"))
-                    inVertex = parts.size >= 3 && parts[1] == "vertex"
-                    if (inVertex) vertexCount = parts[2].toIntOrNull() ?: 0
-                } else if (inVertex && line.startsWith("property ")) {
-                    if (line.startsWith("property list")) return@runCatching null
-                    val parts = line.split(Regex("\\s+"))
-                    if (parts.size >= 3) {
-                        val sz = typeSize(parts[1])
-                        if (sz <= 0) return@runCatching null
-                        props += Prop(parts[2], parts[1], stride, sz)
-                        stride += sz
-                    }
-                }
-            }
-            if (vertexCount <= 0 || props.isEmpty()) return@runCatching null
-
-            val px = props.firstOrNull { it.name == "x" } ?: return@runCatching null
-            val py = props.firstOrNull { it.name == "y" } ?: return@runCatching null
-            val pz = props.firstOrNull { it.name == "z" } ?: return@runCatching null
-            val pr = props.firstOrNull { it.name == "red" || it.name == "r" }
-            val pg = props.firstOrNull { it.name == "green" || it.name == "g" }
-            val pb = props.firstOrNull { it.name == "blue" || it.name == "b" }
-
-            val maxPts = if (noLimit) Int.MAX_VALUE else DEFAULT_PLY_MAX_POINTS
-            val step = if (noLimit || vertexCount <= maxPts) 1 else ((vertexCount.toLong() + maxPts.toLong() - 1L) / maxPts.toLong()).toInt().coerceAtLeast(1)
-            val estCount = ((vertexCount.toLong() + step.toLong() - 1L) / step.toLong()).toInt()
-            xs = FloatArray(estCount)
-            ys = FloatArray(estCount)
-            zs = FloatArray(estCount)
-            rs = ByteArray(estCount)
-            gs = ByteArray(estCount)
-            bs = ByteArray(estCount)
-
-            if (isBinaryLe) {
-                val recBytes = ByteArray(stride)
-                val bb = java.nio.ByteBuffer.wrap(recBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                fun readFloat(p: Prop): Float = when (p.type) {
-                    "float", "float32" -> bb.getFloat(p.offset)
-                    "double", "float64" -> bb.getDouble(p.offset).toFloat()
-                    "char", "int8" -> recBytes[p.offset].toFloat()
-                    "uchar", "uint8" -> (recBytes[p.offset].toInt() and 0xFF).toFloat()
-                    "short", "int16" -> bb.getShort(p.offset).toFloat()
-                    "ushort", "uint16" -> (bb.getShort(p.offset).toInt() and 0xFFFF).toFloat()
-                    "int", "int32" -> bb.getInt(p.offset).toFloat()
-                    "uint", "uint32" -> (bb.getInt(p.offset).toLong() and 0xFFFFFFFFL).toFloat()
-                    else -> 0f
-                }
-                fun readByte(p: Prop?): Byte {
-                    if (p == null) return 0xD8.toByte()
-                    return when (p.type) {
-                        "uchar", "uint8", "char", "int8" -> recBytes[p.offset]
-                        "float", "float32" -> (bb.getFloat(p.offset).coerceIn(0f, 1f) * 255f).toInt().toByte()
-                        else -> 0xD8.toByte()
-                    }
-                }
-                val skipBetween = (step.toLong() - 1L) * stride.toLong()
-                var i = 0
-                while (i < vertexCount && n < estCount) {
-                    if (!readExact(bis, recBytes, stride)) break
-                    val x = readFloat(px)
-                    val y = readFloat(py)
-                    val z = readFloat(pz)
-                    if (x.isFinite() && y.isFinite() && z.isFinite()) {
-                        xs[n] = x; ys[n] = y; zs[n] = z
-                        rs[n] = readByte(pr)
-                        gs[n] = readByte(pg)
-                        bs[n] = readByte(pb)
-                        n++
-                    }
-                    i += step
-                    if (skipBetween > 0L && i < vertexCount && n < estCount) {
-                        if (!skipExact(bis, skipBetween)) break
-                    }
-                }
-            } else {
-                val ix = props.indexOf(px); val iy = props.indexOf(py); val iz = props.indexOf(pz)
-                val ir = pr?.let { props.indexOf(it) } ?: -1
-                val ig = pg?.let { props.indexOf(it) } ?: -1
-                val ib = pb?.let { props.indexOf(it) } ?: -1
-                val reader = BufferedReader(InputStreamReader(bis, Charsets.US_ASCII), 64 * 1024)
-                var idx = 0
-                while (idx < vertexCount && n < estCount) {
-                    val line = reader.readLine() ?: break
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty()) continue
-                    if (idx % step == 0) {
-                        val cols = trimmed.split(Regex("\\s+"))
-                        val x = cols.getOrNull(ix)?.toFloatOrNull()
-                        val y = cols.getOrNull(iy)?.toFloatOrNull()
-                        val z = cols.getOrNull(iz)?.toFloatOrNull()
-                        if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
-                            xs[n] = x; ys[n] = y; zs[n] = z
-                            rs[n] = (cols.getOrNull(ir)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
-                            gs[n] = (cols.getOrNull(ig)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
-                            bs[n] = (cols.getOrNull(ib)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
-                            n++
-                        }
-                    }
-                    idx++
-                }
-            }
-        }
-        if (n == 0) return@runCatching null
-
-        var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
-        var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
-        var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
-        for (i in 0 until n) {
-            if (xs[i] < minX) minX = xs[i]; if (xs[i] > maxX) maxX = xs[i]
-            if (ys[i] < minY) minY = ys[i]; if (ys[i] > maxY) maxY = ys[i]
-            if (zs[i] < minZ) minZ = zs[i]; if (zs[i] > maxZ) maxZ = zs[i]
-        }
-        val cx = (minX + maxX) * 0.5f
-        val cy = (minY + maxY) * 0.5f
-        val cz = (minZ + maxZ) * 0.5f
-
-        val sampleStep = (n / 20_000).coerceAtLeast(1)
-        val sampleCap = (n + sampleStep - 1) / sampleStep
-        val sx = FloatArray(sampleCap); val sy = FloatArray(sampleCap); val sz = FloatArray(sampleCap)
-        var sn = 0
-        var si = 0
-        while (si < n && sn < sampleCap) {
-            sx[sn] = xs[si]; sy[sn] = ys[si]; sz[sn] = zs[si]
-            sn++
-            si += sampleStep
-        }
-        java.util.Arrays.sort(sx, 0, sn)
-        java.util.Arrays.sort(sy, 0, sn)
-        java.util.Arrays.sort(sz, 0, sn)
-        val lo = (sn * 0.05).toInt().coerceIn(0, sn - 1)
-        val hi = (sn * 0.95).toInt().coerceIn(lo, sn - 1)
-        val p95Span = maxOf(sx[hi] - sx[lo], sy[hi] - sy[lo], sz[hi] - sz[lo])
-            .takeIf { it > 1e-4f }
-            ?: maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-3f)
-        // Sized for PocketSplat's EWA + Mip-Splatting energy compensation so dense laser lines stay crisp.
-        val ptScale = (p95Span / kotlin.math.sqrt(n.toFloat()).coerceAtLeast(25f) * 0.35f)
-            .coerceIn(p95Span * 0.0005f, p95Span * 0.005f)
-
-        val tmp = File(outDir, "$key.part")
-        val rec = ByteArray(32)
-        val recBuf = java.nio.ByteBuffer.wrap(rec).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        java.io.BufferedOutputStream(java.io.FileOutputStream(tmp), 64 * 1024).use { bos ->
-            for (i in 0 until n) {
-                recBuf.clear()
-                // Right-handed (det = +1) Z-up -> COLMAP RDF; PocketSplat RDF -> RUB then lands upright Y-up:
-                // (x, y, z) -> RDF (x - cx, -(z - cz), +(y - cy)) -> RUB (x - cx, +(z - cz), -(y - cy)).
-                recBuf.putFloat(xs[i] - cx)
-                recBuf.putFloat(-(zs[i] - cz))
-                recBuf.putFloat(ys[i] - cy)
-                recBuf.putFloat(ptScale); recBuf.putFloat(ptScale); recBuf.putFloat(ptScale)
-                recBuf.put(rs[i]); recBuf.put(gs[i]); recBuf.put(bs[i]); recBuf.put(0xFF.toByte())
-                recBuf.put(0xFF.toByte()); recBuf.put(128.toByte()); recBuf.put(128.toByte()); recBuf.put(128.toByte())
-                bos.write(rec, 0, 32)
-            }
-        }
-        tmp.renameTo(out)
-        xformFile.writeText(
-            String.format(Locale.US, "%.8f,%.8f,%.8f,%d,%d", cx.toDouble(), cy.toDouble(), cz.toDouble(), n, vertexCount),
-        )
-        prunePlyCache(outDir, keepKey = key)
-        PreparedView(
-            out,
-            SplatPlyCropper.PreviewTransform(cx.toDouble(), cy.toDouble(), cz.toDouble(), swapFlipYz = true, flipRub = true),
-            isPointCloudPly = true,
-            displayedPoints = n,
-            totalPoints = vertexCount,
-        )
-    }.onFailure { Log.w(TAG, "PLY -> .splat conversion failed for ${ply.name}", it) }.getOrNull()
-
-    private fun readExact(input: InputStream, dst: ByteArray, len: Int): Boolean {
-        var off = 0
-        while (off < len) {
-            val r = input.read(dst, off, len - off)
-            if (r < 0) return false
-            off += r
-        }
-        return true
-    }
-
-    private fun skipExact(input: InputStream, bytes: Long): Boolean {
-        var rem = bytes
-        while (rem > 0L) {
-            val skipped = input.skip(rem)
-            if (skipped > 0L) {
-                rem -= skipped
-            } else {
-                if (input.read() < 0) return false
-                rem--
-            }
-        }
-        return true
-    }
-
-    private fun prunePlyCache(outDir: File, keepKey: String? = null) {
-        runCatching {
-            val now = System.currentTimeMillis()
-            val keepSplat = keepKey?.let { "$it.splat" }
-            val keepXform = keepKey?.let { "$it.xform" }
-            val keepPart = keepKey?.let { "$it.part" }
-            val allFiles = outDir.listFiles() ?: return
-
-            for (f in allFiles) {
-                if (f.isFile && f.name.endsWith(".part") && f.name != keepPart && now - f.lastModified() > 60_000L) {
-                    f.delete()
-                }
-            }
-
-            val splats = allFiles
-                .filter { it.isFile && it.name.endsWith(".splat") }
-                .sortedByDescending { it.lastModified() }
-
-            var keptFiles = 0
-            var keptBytes = 0L
-            val survivingStems = HashSet<String>()
-
-            if (keepKey != null && keepSplat != null && keepXform != null) {
-                val kf = File(outDir, keepSplat)
-                if (kf.isFile) {
-                    val kx = File(outDir, keepXform)
-                    keptFiles++
-                    keptBytes += kf.length() + (if (kx.isFile) kx.length() else 0L)
-                    survivingStems.add(keepKey)
-                }
-            }
-
-            for (sf in splats) {
-                if (sf.name == keepSplat) continue
-                val stem = sf.name.removeSuffix(".splat")
-                val xf = File(outDir, "$stem.xform")
-                val entryBytes = sf.length() + (if (xf.isFile) xf.length() else 0L)
-                if (keptFiles < MAX_CACHE_FILES && keptBytes + entryBytes <= MAX_CACHE_BYTES) {
-                    keptFiles++
-                    keptBytes += entryBytes
-                    survivingStems.add(stem)
-                } else {
-                    sf.delete()
-                    xf.delete()
-                }
-            }
-
-            for (f in allFiles) {
-                if (f.isFile && f.name.endsWith(".xform")) {
-                    val stem = f.name.removeSuffix(".xform")
-                    if (stem !in survivingStems) f.delete()
-                }
-            }
-        }
-    }
-
     private fun formatCount(n: Int): String = when {
         n >= 1_000_000 -> String.format(Locale.US, "%.2fM", n / 1_000_000.0)
         n >= 1_000 -> String.format(Locale.US, "%.0fk", n / 1_000.0)
@@ -1738,11 +1414,7 @@ class SplatViewerActivity : ComponentActivity() {
     companion object {
         private const val TAG = "SplatViewer"
         private const val STATS_POLL_MS = 500L
-        private const val FULL_QUALITY_AUTO_THRESHOLD = 1_000_000
         private const val NEAR_OVERLAY_CLIP = 0.01f
-        private const val MAX_CACHE_FILES = 6
-        private const val MAX_CACHE_BYTES = 300L * 1024L * 1024L
-        const val DEFAULT_PLY_MAX_POINTS = 1_000_000
         const val EXTRA_FILE = "splat_file"
         const val EXTRA_PATH = "splat_path"
         const val EXTRA_TITLE = "splat_title"

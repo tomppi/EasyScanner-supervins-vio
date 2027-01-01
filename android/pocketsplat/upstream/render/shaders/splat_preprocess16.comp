@@ -1,0 +1,249 @@
+#version 460
+// Pass: splat cull + preprocess with native uint16_t log-depth key writes (storageBuffer16BitAccess).
+// Identical math and layout to splat_preprocess.comp, writing tightly packed 2 B keys[] when
+// key_bits == 16 and storageBuffer16BitAccess is enabled on the device.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x_id = 0, local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Positions { float positions[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ScaleRot { uint scale_rot[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Colors { uint colors[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Sh1 { uint sh1[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Records { uvec4 records[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Keys { uint16_t keys[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer Values { uint values[]; };
+layout(std430, set = 0, binding = 7) buffer Counter { uint visible_count; uint visible_chunks; };
+
+layout(std140, set = 0, binding = 8) uniform Camera {
+    mat4 view;
+    mat4 proj_view;
+    vec4 cam_pos;
+    vec4 focal_viewport;
+};
+
+layout(std430, set = 0, binding = 10) readonly buffer ChunkList { uint chunk_list[]; };
+layout(std430, set = 0, binding = 12) readonly buffer Coverage { uint coverage[]; };
+layout(std430, set = 0, binding = 13) writeonly buffer VisibleIds { uint visible_ids[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint sh_degree;
+    float sh1_scale;
+    float near_clip;
+    uint key_bits;
+    float log_depth_min;
+    float log_depth_inv_range;
+    uint use_chunk_cull;
+    float min_contribution;
+    float coverage_strength;
+    float coverage_cos_full;
+    float coverage_cos_zero;
+    uint capacity;
+    uint sh1_palette;
+    uint list_base;
+    uint splat_base;
+    uint write_values;
+} push;
+
+const float kShC1 = 0.4886025119029199;
+const uint kCoverageGrid = 5u;
+const float kExp4 = 0.0183156393;
+
+shared uint s_sg_counts[16];
+shared uint s_wg_base;
+
+vec3 coverage_cell_center(uint cell) {
+    float g = float(kCoverageGrid);
+    float x = (float(cell % kCoverageGrid) + 0.5) / g * 2.0 - 1.0;
+    float y = (float(cell / kCoverageGrid) + 0.5) / g * 2.0 - 1.0;
+    float z = 1.0 - abs(x) - abs(y);
+    if (z < 0.0) {
+        float fx = (1.0 - abs(y)) * (x >= 0.0 ? 1.0 : -1.0);
+        float fy = (1.0 - abs(x)) * (y >= 0.0 ? 1.0 : -1.0);
+        x = fx;
+        y = fy;
+    }
+    return normalize(vec3(x, y, z));
+}
+
+float coverage_match(uint mask, vec3 dir) {
+    float best = 0.0;
+    while (mask != 0u) {
+        uint cell = uint(findLSB(mask));
+        mask &= mask - 1u;
+        best = max(best, smoothstep(push.coverage_cos_zero, push.coverage_cos_full,
+                                    dot(dir, coverage_cell_center(cell))));
+    }
+    return best;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint idx = push.use_chunk_cull != 0u
+                   ? chunk_list[push.list_base + gl_WorkGroupID.x] * 256u + lid - push.splat_base
+                   : gl_GlobalInvocationID.x;
+
+    vec3 w_r0 = vec3(view[0][0], view[1][0], view[2][0]);
+    vec3 w_r1 = vec3(view[0][1], view[1][1], view[2][1]);
+    vec3 w_r2 = vec3(view[0][2], view[1][2], view[2][2]);
+
+    bool keep = false;
+    uvec4 rec = uvec4(0u);
+    uint key = 0u;
+    uint global_id = push.splat_base + idx;
+
+    do {
+        if (idx >= push.count) break;
+
+        vec3 p = vec3(positions[3u * idx], positions[3u * idx + 1u], positions[3u * idx + 2u]);
+        vec3 t = vec3(dot(w_r0, p) + view[3][0], dot(w_r1, p) + view[3][1], dot(w_r2, p) + view[3][2]);
+        float depth = -t.z;
+        if (depth < push.near_clip) break;
+
+        float fx = focal_viewport.x, fy = focal_viewport.y;
+        float inv_d = 1.0 / depth;
+        vec2 inv_half_vp = 2.0 / focal_viewport.zw;
+        vec2 ndc_xy = vec2(fx * t.x, -fy * t.y) * (inv_d * inv_half_vp);
+        if (abs(ndc_xy.x) > 1.3 || abs(ndc_xy.y) > 1.3) break;
+
+        vec4 col = unpackUnorm4x8(colors[idx]);
+        if (col.a < 1.0 / 255.0) break;
+        if (push.coverage_strength > 0.0) {
+            float match = coverage_match(coverage[idx], normalize(cam_pos.xyz - p));
+            col.a *= 1.0 - push.coverage_strength * (1.0 - match);
+            if (col.a < 1.0 / 255.0) break;
+        }
+
+        uint w0 = scale_rot[3u * idx];
+        uint w1 = scale_rot[3u * idx + 1u];
+        uint w2 = scale_rot[3u * idx + 2u];
+        vec2 sxy = unpackHalf2x16(w0);
+        float sz = unpackHalf2x16(w1).x;
+        vec3 s = exp(vec3(sxy, sz));
+        vec4 q = unpackSnorm4x8((w1 >> 16u) | ((w2 & 0xFFFFu) << 16u));
+        q *= inversesqrt(max(dot(q, q), 1e-12));
+        float qw = q.x, qx = q.y, qy = q.z, qz = q.w;
+        vec3 r0 = vec3(1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz), 2.0 * (qx * qz - qw * qy));
+        vec3 r1 = vec3(2.0 * (qx * qy - qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz + qw * qx));
+        vec3 r2 = vec3(2.0 * (qx * qz + qw * qy), 2.0 * (qy * qz - qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy));
+
+        float j0x = fx * inv_d;
+        float j1y = -fy * inv_d;
+        vec3 jw0 = j0x * (w_r0 + (t.x * inv_d) * w_r2);
+        vec3 jw1 = j1y * (w_r1 + (t.y * inv_d) * w_r2);
+        vec3 m0 = vec3(dot(jw0, r0), dot(jw0, r1), dot(jw0, r2)) * s;
+        vec3 m1 = vec3(dot(jw1, r0), dot(jw1, r1), dot(jw1, r2)) * s;
+        float a0 = dot(m0, m0);
+        float b = dot(m0, m1);
+        float c0 = dot(m1, m1);
+
+        float det_before = max(a0 * c0 - b * b, 0.0);
+        float a = a0 + 0.3;
+        float c = c0 + 0.3;
+        float det = a * c - b * b;
+        if (det <= 0.0) break;
+        col.a *= sqrt(det_before / det);
+
+        bool zero_drop = push.min_contribution <= 0.0;
+        if (zero_drop) {
+            col.a = max(col.a, 2.0 / 255.0);
+        } else {
+            if (col.a < 1.0 / 255.0) break;
+            if (col.a * 6.2831853 * sqrt(det) < push.min_contribution) break;
+        }
+
+        float mid = 0.5 * (a + c);
+        float half_diff = 0.5 * (a - c);
+        float disc = sqrt(half_diff * half_diff + b * b);
+        float lambda1 = mid + disc;
+        float lambda2 = mid - disc;
+        if (lambda2 <= 0.0) break;
+
+        vec2 e1 = abs(b) > 1e-3 ? normalize(vec2(b, lambda1 - a))
+                                : (a >= c ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+        vec2 e2 = vec2(-e1.y, e1.x);
+
+        float a_q = floor(clamp(col.a, 0.0, 1.0) * 255.0 + 0.5) * (1.0 / 255.0);
+        if (!zero_drop && a_q < 2.0 / 255.0) break;
+        float t_cut = min(kExp4 + (1.0 - kExp4) / (255.0 * max(a_q, 1.0 / 255.0)), 1.0);
+        float s_cut = sqrt(max(-2.0 * log(t_cut), 0.0));
+        float ext1 = min(s_cut * sqrt(lambda1), 2048.0);
+        float ext2 = min(s_cut * sqrt(lambda2), 2048.0);
+        if (zero_drop) {
+            ext1 = max(ext1, 0.55);
+            ext2 = max(ext2, 0.55);
+        } else if (max(ext1, ext2) < 0.5) {
+            break;
+        }
+
+        vec3 rgb = col.rgb;
+        if (push.sh_degree >= 1u) {
+            vec3 dir = normalize(p - cam_pos.xyz);
+            uint s0, s1;
+            float b2;
+            if (push.sh1_palette != 0u) {
+                uint row = w2 >> 16u;
+                s0 = sh1[3u * row];
+                s1 = sh1[3u * row + 1u];
+                b2 = unpackSnorm4x8(sh1[3u * row + 2u]).x;
+            } else {
+                s0 = sh1[2u * idx];
+                s1 = sh1[2u * idx + 1u];
+                b2 = unpackSnorm4x8(w2).w;
+            }
+            vec4 b0 = unpackSnorm4x8(s0);
+            vec4 b1 = unpackSnorm4x8(s1);
+            vec3 c0v = b0.xyz * push.sh1_scale;
+            vec3 c1v = vec3(b0.w, b1.xy) * push.sh1_scale;
+            vec3 c2v = vec3(b1.zw, b2) * push.sh1_scale;
+            rgb += kShC1 * (-c0v * dir.y + c1v * dir.z - c2v * dir.x);
+            rgb = clamp(rgb, 0.0, 1.0);
+        }
+
+        float tk = (log(depth) - push.log_depth_min) * push.log_depth_inv_range;
+        key = 65535u - uint(clamp(tk, 0.0, 1.0) * 65535.0 + 0.5);
+
+        rec.x = packSnorm2x16(clamp(ndc_xy * 0.5, -1.0, 1.0));
+        rec.y = packHalf2x16((e1 * ext1) * inv_half_vp);
+        rec.z = packHalf2x16((e2 * ext2) * inv_half_vp);
+        rec.w = packUnorm4x8(vec4(rgb, a_q));
+        keep = true;
+    } while (false);
+
+    uvec4 ballot = subgroupBallot(keep);
+    uint lane_off = subgroupBallotExclusiveBitCount(ballot);
+    uint sg_total = subgroupBallotBitCount(ballot);
+    if (subgroupElect()) {
+        s_sg_counts[gl_SubgroupID] = sg_total;
+    }
+    barrier();
+
+    if (gl_SubgroupID == 0u) {
+        uint c = gl_SubgroupInvocationID < gl_NumSubgroups ? s_sg_counts[gl_SubgroupInvocationID] : 0u;
+        uint exc = subgroupExclusiveAdd(c);
+        uint wg_total = subgroupAdd(c);
+        if (gl_SubgroupInvocationID < gl_NumSubgroups) {
+            s_sg_counts[gl_SubgroupInvocationID] = exc;
+        }
+        if (gl_SubgroupInvocationID == 0u) {
+            s_wg_base = wg_total > 0u ? atomicAdd(visible_count, wg_total) : 0u;
+        }
+    }
+    barrier();
+
+    if (keep) {
+        uint slot = s_wg_base + s_sg_counts[gl_SubgroupID] + lane_off;
+        if (slot < push.capacity) {
+            records[slot] = rec;
+            keys[slot] = uint16_t(key);
+            if (push.write_values != 0u) values[slot] = slot;
+            visible_ids[slot] = global_id;
+        }
+    }
+}

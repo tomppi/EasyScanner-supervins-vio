@@ -26,6 +26,16 @@ public:
     splatcore::Status init(Context& context);
     void destroy();
 
+    // Enables or disables GPU timestamp queries (default true). When disabled, begin_frame(),
+    // stamp(), and end_frame() are instant no-ops (avoiding BOTTOM_OF_PIPE pipeline drains), and
+    // read_slot() returns false cleanly.
+    void set_enabled(bool enabled);
+    bool enabled() const { return m_enabled; }
+
+    // Resolves timestamps recorded on `slot` into last_gpu_ms()/segment_ms(). Returns false when
+    // disabled or when fewer than 2 timestamps are available.
+    bool read_slot(std::uint32_t slot);
+
     // Call with the slot's fresh command buffer: resolves the slot's previous results (its
     // submission has completed - FrameRing::begin waited for it), then resets and stamps "start".
     void begin_frame(VkCommandBuffer cmd, std::uint32_t slot);
@@ -43,6 +53,7 @@ private:
     double m_segments[kTimerStamps - 1] = {};
     std::size_t m_segment_count = 0;
     double m_last_gpu_ms = 0.0;
+    bool m_enabled = true;
 };
 
 }  // namespace splatrender

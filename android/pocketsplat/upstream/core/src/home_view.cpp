@@ -414,4 +414,52 @@ HomeView estimate_home_view(const GpuPack& pack, const HomeViewFrame& frame) {
     return view;
 }
 
+HomeView estimate_home_view(const PointCloudPack& pack, const HomeViewFrame& frame) {
+    (void)frame;
+    HomeView view{{0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 1.0f, false, 1.0f};
+    const std::size_t n = std::min<std::size_t>(pack.count, pack.points.size());
+    if (n == 0) return view;
+
+    constexpr std::size_t kMaxRobustSamples = 65536;
+    const std::size_t stride = n > kMaxRobustSamples ? (n + kMaxRobustSamples - 1) / kMaxRobustSamples : 1;
+    std::vector<float> axis;
+    axis.reserve((n + stride - 1) / stride);
+
+    float lo[3] = {}, hi[3] = {};
+    for (int c = 0; c < 3; ++c) {
+        axis.clear();
+        for (std::size_t i = 0; i < n; i += stride) {
+            const PointCloudVertex& pt = pack.points[i];
+            const float v = c == 0 ? pt.x : (c == 1 ? pt.y : pt.z);
+            if (std::isfinite(v)) axis.push_back(v);
+        }
+        if (axis.empty()) {
+            lo[c] = -0.5f;
+            hi[c] = 0.5f;
+        } else {
+            const std::size_t m = axis.size();
+            const std::size_t p_lo = m / 20;
+            const std::size_t p_hi = m - 1 - m / 20;
+            std::nth_element(axis.begin(), axis.begin() + static_cast<std::ptrdiff_t>(p_lo), axis.end());
+            lo[c] = axis[p_lo];
+            std::nth_element(axis.begin(), axis.begin() + static_cast<std::ptrdiff_t>(p_hi), axis.end());
+            hi[c] = axis[p_hi];
+        }
+        view.focus[c] = 0.5f * (lo[c] + hi[c]);
+    }
+    const float span[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+    const float diagonal = std::max(std::sqrt(dot3(span, span)), 1e-3f);
+    const float distance = 1.15f * diagonal;
+    float dir[3] = {0.35f, 0.30f, 0.89f};
+    normalize3(dir);
+    for (int c = 0; c < 3; ++c) {
+        view.up[c] = (c == 1) ? 1.0f : 0.0f;
+        view.eye[c] = view.focus[c] + distance * dir[c];
+    }
+    view.distance = distance;
+    view.full_distance = distance;
+    view.plane_found = false;
+    return view;
+}
+
 }  // namespace splatcore

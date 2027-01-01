@@ -1,0 +1,42 @@
+#version 460
+// Pass: radix sort upsweep for native 16-bit keys (storageBuffer16BitAccess, 2 B/key).
+// Inputs:  keys[] (uint16_t, current ping-pong side), args {count, num_blocks}, push constants.
+// Outputs: histograms[bin * num_blocks + block] - per-block digit counts, bin-major.
+// Sync:    caller barriers between upsweep -> spine -> downsweep.
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x_id = 0, local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Keys { uint16_t keys[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Histograms { uint histograms[]; };
+layout(std430, set = 0, binding = 2) readonly buffer SortArgs { uint sort_count; uint num_blocks; };
+
+layout(push_constant) uniform Push {
+    uint shift;  // 0 or 8
+    uint elements_per_block;
+    uint write_keys;
+    uint identity_values_in;
+} push;
+
+shared uint s_hist[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    for (uint i = lid; i < 256u; i += gl_WorkGroupSize.x) s_hist[i] = 0u;
+    barrier();
+
+    uint begin = block * push.elements_per_block;
+    uint end = min(begin + push.elements_per_block, sort_count);
+    for (uint i = begin + lid; i < end; i += gl_WorkGroupSize.x) {
+        uint digit = (uint(keys[i]) >> push.shift) & 0xFFu;
+        atomicAdd(s_hist[digit], 1u);
+    }
+    barrier();
+
+    for (uint i = lid; i < 256u; i += gl_WorkGroupSize.x) {
+        histograms[i * num_blocks + block] = s_hist[i];
+    }
+}

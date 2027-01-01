@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -158,6 +161,19 @@ splatcore::Status Context::init(const ContextCreateInfo& info) {
     // Optional (EXT, multi-vendor): lets VMA report the OS's real budget for the scene-size limit.
     vkb::PhysicalDevice physical = *physical_result;
     m_memory_budget_ext = physical.enable_extension_if_present(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+
+    // Optional (Vulkan 1.1 core feature): enables 16-bit storage buffer access when supported.
+    VkPhysicalDeviceVulkan11Features features11{};
+    features11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    features11.storageBuffer16BitAccess = VK_TRUE;
+    m_has_16bit_storage = physical.enable_extension_features_if_present(features11);
+
+    // Optional (Vulkan 1.0 core feature): enables largePoints so point_cloud.vert gl_PointSize > 1.0
+    // is validation-clean on devices that support it (non-fatal if absent).
+    VkPhysicalDeviceFeatures optional_features{};
+    optional_features.largePoints = VK_TRUE;
+    (void)physical.enable_features_if_present(optional_features);
+
     auto device_result = vkb::DeviceBuilder(physical).build();
     if (!device_result) {
         return Status::failure("device creation failed: " + device_result.error().message());
@@ -186,7 +202,46 @@ splatcore::Status Context::init(const ContextCreateInfo& info) {
     m_timestamp_period_ns = properties.limits.timestampPeriod;
     m_max_storage_buffer_range = properties.limits.maxStorageBufferRange;
     m_max_workgroup_count_x = properties.limits.maxComputeWorkGroupCount[0];
+    m_vendor_id = properties.vendorID;
+    m_device_id = properties.deviceID;
+    std::memcpy(m_pipeline_cache_uuid, properties.pipelineCacheUUID, VK_UUID_SIZE);
     std::snprintf(m_device_name, sizeof(m_device_name), "%s", properties.deviceName);
+
+    // Detect unified memory (UMA): true when every device-local heap has a host-visible memory
+    // type, or when the device is an integrated GPU exposing a DEVICE_LOCAL | HOST_VISIBLE type.
+    {
+        VkPhysicalDeviceMemoryProperties mem_props{};
+        vkGetPhysicalDeviceMemoryProperties(m_physical_device, &mem_props);
+        bool has_device_local_host_visible = false;
+        bool heap_has_host_visible[VK_MAX_MEMORY_HEAPS] = {};
+        for (std::uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            const VkMemoryType& type = mem_props.memoryTypes[i];
+            const VkMemoryPropertyFlags flags = type.propertyFlags;
+            constexpr VkMemoryPropertyFlags kUmaFlags =
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            if ((flags & kUmaFlags) == kUmaFlags) {
+                has_device_local_host_visible = true;
+            }
+            if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 &&
+                type.heapIndex < VK_MAX_MEMORY_HEAPS) {
+                heap_has_host_visible[type.heapIndex] = true;
+            }
+        }
+        std::uint32_t device_local_heaps = 0;
+        bool all_device_local_heaps_host_visible = true;
+        for (std::uint32_t h = 0; h < mem_props.memoryHeapCount; ++h) {
+            if ((mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                ++device_local_heaps;
+                if (!heap_has_host_visible[h]) all_device_local_heaps_host_visible = false;
+            }
+        }
+        m_is_uma = (device_local_heaps > 0 && all_device_local_heaps_host_visible &&
+                    has_device_local_host_visible) ||
+                   (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+                    has_device_local_host_visible);
+    }
+
+    m_depth_format = find_depth_format();
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -201,7 +256,119 @@ splatcore::Status Context::init(const ContextCreateInfo& info) {
     if (vmaCreateAllocator(&allocator_info, &m_allocator) != VK_SUCCESS) {
         return Status::failure("VMA allocator creation failed");
     }
+
+    init_pipeline_cache(info.pipeline_cache_path != nullptr ? std::string(info.pipeline_cache_path)
+                                                            : std::string());
     return Status::success();
+}
+
+VkFormat Context::find_depth_format() const {
+    if (m_physical_device == VK_NULL_HANDLE) return VK_FORMAT_UNDEFINED;
+    constexpr VkFormat kCandidates[] = {
+        VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_D24_UNORM_S8_UINT,
+        VK_FORMAT_D16_UNORM,
+    };
+    for (VkFormat fmt : kCandidates) {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(m_physical_device, fmt, &props);
+        if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0) {
+            return fmt;
+        }
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+void Context::init_pipeline_cache(const std::string& cache_path) {
+    if (m_device == VK_NULL_HANDLE) return;
+    m_pipeline_cache_path = cache_path;
+
+    std::vector<std::uint8_t> initial_data;
+    if (!cache_path.empty()) {
+        std::ifstream file(cache_path, std::ios::binary | std::ios::ate);
+        if (file) {
+            const std::ifstream::pos_type end = file.tellg();
+            constexpr std::size_t kMaxCacheBytes = 64u * 1024u * 1024u;
+            if (end >= static_cast<std::ifstream::pos_type>(sizeof(VkPipelineCacheHeaderVersionOne)) &&
+                static_cast<std::uint64_t>(end) <= kMaxCacheBytes) {
+                std::vector<std::uint8_t> bytes(static_cast<std::size_t>(end));
+                file.seekg(0, std::ios::beg);
+                if (file.read(reinterpret_cast<char*>(bytes.data()),
+                              static_cast<std::streamsize>(bytes.size()))) {
+                    VkPipelineCacheHeaderVersionOne header{};
+                    std::memcpy(&header, bytes.data(), sizeof(header));
+                    if (header.headerSize >= sizeof(VkPipelineCacheHeaderVersionOne) &&
+                        header.headerSize <= bytes.size() &&
+                        header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                        header.vendorID == m_vendor_id && header.deviceID == m_device_id &&
+                        std::memcmp(header.pipelineCacheUUID, m_pipeline_cache_uuid, VK_UUID_SIZE) == 0) {
+                        initial_data = std::move(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    VkPipelineCacheCreateInfo cache_info{};
+    cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    cache_info.initialDataSize = initial_data.size();
+    cache_info.pInitialData = initial_data.empty() ? nullptr : initial_data.data();
+
+    VkPipelineCache new_cache = VK_NULL_HANDLE;
+    VkResult res = vkCreatePipelineCache(m_device, &cache_info, nullptr, &new_cache);
+    if (res != VK_SUCCESS && !initial_data.empty()) {
+        cache_info.initialDataSize = 0;
+        cache_info.pInitialData = nullptr;
+        res = vkCreatePipelineCache(m_device, &cache_info, nullptr, &new_cache);
+    }
+    if (res != VK_SUCCESS) return;
+
+    if (m_pipeline_cache != VK_NULL_HANDLE) {
+        vkMergePipelineCaches(m_device, new_cache, 1, &m_pipeline_cache);
+        vkDestroyPipelineCache(m_device, m_pipeline_cache, nullptr);
+    }
+    m_pipeline_cache = new_cache;
+}
+
+void Context::save_pipeline_cache() const {
+    if (m_device == VK_NULL_HANDLE || m_pipeline_cache == VK_NULL_HANDLE ||
+        m_pipeline_cache_path.empty()) {
+        return;
+    }
+    std::size_t data_size = 0;
+    if (vkGetPipelineCacheData(m_device, m_pipeline_cache, &data_size, nullptr) != VK_SUCCESS ||
+        data_size == 0) {
+        return;
+    }
+    std::vector<std::uint8_t> data(data_size);
+    if (vkGetPipelineCacheData(m_device, m_pipeline_cache, &data_size, data.data()) != VK_SUCCESS ||
+        data_size == 0) {
+        return;
+    }
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path target(m_pipeline_cache_path);
+    if (target.has_parent_path()) {
+        fs::create_directories(target.parent_path(), ec);
+    }
+    const fs::path tmp_path(m_pipeline_cache_path + ".tmp");
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data_size));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp_path, ec);
+            return;
+        }
+    }
+    fs::rename(tmp_path, target, ec);
+    if (ec) {
+        fs::remove(tmp_path, ec);
+    }
 }
 
 void Context::wait_idle() const {
@@ -211,6 +378,14 @@ void Context::wait_idle() const {
 }
 
 void Context::destroy() {
+    if (m_pipeline_cache != VK_NULL_HANDLE) {
+        save_pipeline_cache();
+        if (m_device != VK_NULL_HANDLE) {
+            vkDestroyPipelineCache(m_device, m_pipeline_cache, nullptr);
+        }
+        m_pipeline_cache = VK_NULL_HANDLE;
+    }
+    m_pipeline_cache_path.clear();
     if (m_allocator != VK_NULL_HANDLE) {
         vmaDestroyAllocator(m_allocator);
         m_allocator = VK_NULL_HANDLE;
@@ -227,6 +402,14 @@ void Context::destroy() {
         vkDestroyInstance(m_instance, nullptr);
         m_instance = VK_NULL_HANDLE;
     }
+    m_physical_device = VK_NULL_HANDLE;
+    m_queue = VK_NULL_HANDLE;
+    m_has_16bit_storage = false;
+    m_is_uma = false;
+    m_depth_format = VK_FORMAT_UNDEFINED;
+    m_vendor_id = 0;
+    m_device_id = 0;
+    std::memset(m_pipeline_cache_uuid, 0, sizeof(m_pipeline_cache_uuid));
 }
 
 std::uint32_t Context::largest_device_local_heap() const {

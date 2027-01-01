@@ -16,8 +16,20 @@ object SplatEngine {
     /** [nativeImportScene] sh1Palette: size the palette by the imported splat count (splatcore). */
     const val SH1_PALETTE_BY_COUNT = -1
 
-    external fun nativeCreate(): Long
+    external fun nativeCreate(cacheDir: String?): Long
     external fun nativeDestroy(handle: Long)
+
+    /** Cancellable pure-CPU scene preparation (safe from any background thread; zero Vulkan calls). */
+    external fun nativeCreateCancelToken(): Long
+    external fun nativeCancel(token: Long)
+    external fun nativeDestroyCancelToken(token: Long)
+    external fun nativePrepareScene(path: String, cancelToken: Long): Long
+    external fun nativePreparedError(preparedPtr: Long): String?
+
+    /** Consumes [preparedPtr] on the render thread; returns null on success or error message on failure. */
+    external fun nativeCommitPreparedScene(handle: Long, preparedPtr: Long): String?
+    external fun nativeFreePreparedScene(preparedPtr: Long)
+
     external fun nativeOpenScene(handle: Long, path: String): Boolean
 
     /** The error of the last failed [nativeOpenScene] (render thread), "" if none. */
@@ -57,6 +69,18 @@ object SplatEngine {
     /** Background clear color (linear RGB in [0, 1]). */
     external fun nativeSetBackgroundColor(handle: Long, r: Float, g: Float, b: Float)
 
+    /** Gates GPU timestamp queries (BOTTOM_OF_PIPE drains) when stats/bench/trace/adaptive are off. */
+    external fun nativeSetStatsEnabled(handle: Long, enabled: Boolean)
+
+    /** Screen-space point size scale multiplier for Track A point clouds (clamped 0.25..8.0). */
+    external fun nativeSetPointSizeScale(handle: Long, scale: Float)
+
+    /** [isPointCloud (1/0), srcCx, srcCy, srcCz, swapFlipYz (1/0), pointRadiusM]. */
+    external fun nativeGetPointCloudInfo(handle: Long): FloatArray
+
+    /** Lock-free atomic read of the active lossless render scale (safe from any thread). */
+    external fun nativeGetRenderScale(handle: Long): Float
+
     /** Interactive quality parameters (keyBits = 16 or 32; minContribution >= 0, 0 = draw all). */
     external fun nativeSetQualityParams(handle: Long, keyBits: Int, minContribution: Float)
 
@@ -86,7 +110,8 @@ object SplatEngine {
 
     /**
      * [gpu ms, cull ms, preprocess ms, prepare+sort ms, draw ms, visible, visible chunks, frames,
-     *  contribution threshold px, adaptive-quality rung (-1 = off)]
+     *  contribution threshold px, adaptive-quality rung (-1 = off), clipped, clip floor px,
+     *  render scale]
      */
     external fun nativeGetStats(handle: Long): FloatArray
 

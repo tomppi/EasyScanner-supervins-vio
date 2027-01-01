@@ -222,5 +222,30 @@ TEST(HomeView, EmptyPackGivesTheDefault) {
     EXPECT_GT(view.distance, 0.0f);
 }
 
+TEST(HomeView, PointCloudPackFramesCenterAndEmptyGivesDefault) {
+    const HomeView empty = estimate_home_view(PointCloudPack{});
+    EXPECT_FALSE(empty.plane_found);
+    EXPECT_GT(empty.distance, 0.0f);
+
+    PointCloudPack pc;
+    for (int i = 0; i < 1000; ++i) {
+        const float t = static_cast<float>(i) / 999.0f;
+        pc.points.push_back({10.0f + 2.0f * t, -4.0f + 4.0f * t, 6.0f + 2.0f * t, 0xFFFFFFFFu});
+    }
+    pc.count = static_cast<std::uint32_t>(pc.points.size());
+    const HomeView view = estimate_home_view(pc);
+    EXPECT_FALSE(view.plane_found);
+    EXPECT_FLOAT_EQ(view.up[0], 0.0f);
+    EXPECT_FLOAT_EQ(view.up[1], 1.0f);
+    EXPECT_FLOAT_EQ(view.up[2], 0.0f);
+    EXPECT_NEAR(view.focus[0], 11.0f, 0.1f);
+    EXPECT_NEAR(view.focus[1], -2.0f, 0.1f);
+    EXPECT_NEAR(view.focus[2], 7.0f, 0.1f);
+    const float d[3] = {view.eye[0] - view.focus[0], view.eye[1] - view.focus[1],
+                        view.eye[2] - view.focus[2]};
+    EXPECT_NEAR(std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), view.distance, 1e-4f);
+    EXPECT_EQ(view.distance, view.full_distance);
+}
+
 }  // namespace
 }  // namespace splatcore

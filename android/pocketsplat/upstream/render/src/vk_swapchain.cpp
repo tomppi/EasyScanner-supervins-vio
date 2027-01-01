@@ -97,9 +97,17 @@ splatcore::Status Swapchain::recreate(std::uint32_t width, std::uint32_t height)
         return Status::failure("surface does not support the composite alpha mode");
     }
 
+    // Omit TRANSFER_SRC on Android so Adreno keeps UBWC compression on swapchain images;
+    // keep it on desktop for screenshot readback.
+#if defined(__ANDROID__)
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if ((caps.supportedUsageFlags & usage) != usage)
+        return Status::failure("surface lacks color attachment usage");
+#else
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if ((caps.supportedUsageFlags & usage) != usage)
         return Status::failure("surface lacks color+transfer-src usage");
+#endif
 
     VkSwapchainCreateInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;

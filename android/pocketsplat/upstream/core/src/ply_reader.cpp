@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -182,9 +183,19 @@ Result<SplatCloud> read_ply(std::istream& in, const PlyReadOptions& options) {
     SplatCloud cloud;
     cloud.resize(count, degree);
 
+    constexpr std::array<bool, 15> kRdfToRubShFlip = {
+        true,  true,  false,                     // band 1
+        true,  false, false, true,  false,       // band 2
+        true,  false, true,  true,  false, true, false,  // band 3
+    };
+
+    const bool flip_rub = options.convert_rdf_to_rub;
     constexpr std::size_t kChunkRows = 65536;
     std::vector<float> buffer(std::min(kChunkRows, count == 0 ? std::size_t{1} : count) * ncols);
     for (std::size_t start = 0; start < count; start += kChunkRows) {
+        if (options.cancel != nullptr && options.cancel->load(std::memory_order_relaxed)) {
+            return R::failure("cancelled");
+        }
         const std::size_t rows = std::min(kChunkRows, count - start);
         const std::streamsize bytes = static_cast<std::streamsize>(rows * ncols * sizeof(float));
         in.read(reinterpret_cast<char*>(buffer.data()), bytes);
@@ -194,19 +205,42 @@ Result<SplatCloud> read_ply(std::istream& in, const PlyReadOptions& options) {
         for (std::size_t r = 0; r < rows; ++r) {
             const float* row = buffer.data() + r * ncols;
             const std::size_t i = start + r;
+            const float px = row[map.pos[0]];
+            const float py = row[map.pos[1]];
+            const float pz = row[map.pos[2]];
+            cloud.positions[3 * i + 0] = px;
+            cloud.positions[3 * i + 1] = flip_rub ? -py : py;
+            cloud.positions[3 * i + 2] = flip_rub ? -pz : pz;
             for (int c = 0; c < 3; ++c) {
-                cloud.positions[3 * i + c] = row[map.pos[c]];
                 cloud.log_scales[3 * i + c] = row[map.scale[c]];
                 cloud.dc[3 * i + c] = row[map.dc[c]];
             }
             cloud.opacities[i] = row[map.opacity];
-            for (int c = 0; c < 4; ++c) cloud.rotations[4 * i + c] = row[map.rot[c]];
+
+            // Normalize quaternion in-register (and fuse optional RDF->RUB y/z sign flip).
+            float q0 = row[map.rot[0]];
+            float q1 = row[map.rot[1]];
+            float q2 = row[map.rot[2]];
+            float q3 = row[map.rot[3]];
+            const float norm = std::sqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+            if (std::isfinite(norm) && norm > 1e-12f) {
+                q0 /= norm;
+                q1 /= norm;
+                q2 /= norm;
+                q3 /= norm;
+            }
+            cloud.rotations[4 * i + 0] = q0;
+            cloud.rotations[4 * i + 1] = q1;
+            cloud.rotations[4 * i + 2] = flip_rub ? -q2 : q2;
+            cloud.rotations[4 * i + 3] = flip_rub ? -q3 : q3;
+
             // Planar per channel in the file (all R coefficients, then G, then B) to
             // coefficient-major in memory (c0.rgb, c1.rgb, ...).
             float* dst = cloud.sh.data() + 3 * static_cast<std::size_t>(rest_per_channel) * i;
             for (int ch = 0; ch < 3; ++ch) {
                 for (int k = 0; k < rest_per_channel; ++k) {
-                    dst[k * 3 + ch] = row[map.rest[static_cast<std::size_t>(ch) * file_rest + k]];
+                    const float val = row[map.rest[static_cast<std::size_t>(ch) * file_rest + k]];
+                    dst[k * 3 + ch] = (flip_rub && kRdfToRubShFlip[static_cast<std::size_t>(k)]) ? -val : val;
                 }
                 if (options.mark_discarded_nonfinite) {
                     for (int k = rest_per_channel; k < file_rest; ++k) {
@@ -216,14 +250,6 @@ Result<SplatCloud> read_ply(std::istream& in, const PlyReadOptions& options) {
                     }
                 }
             }
-        }
-    }
-
-    for (std::size_t i = 0; i < count; ++i) {
-        float* q = cloud.rotations.data() + 4 * i;
-        const float norm = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-        if (std::isfinite(norm) && norm > 1e-12f) {
-            for (int c = 0; c < 4; ++c) q[c] /= norm;
         }
     }
     return R::success(std::move(cloud));

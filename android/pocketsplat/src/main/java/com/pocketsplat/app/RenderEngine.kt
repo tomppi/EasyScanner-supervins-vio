@@ -8,7 +8,12 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.math.abs
 import kotlin.math.sqrt
 import kotlin.math.tan
 
@@ -25,14 +30,75 @@ class RenderEngine {
     private val thread = HandlerThread("SplatRender").apply { start() }
     private val handler = Handler(thread.looper)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val loaderExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "SplatLoader").apply { isDaemon = true }
+    }
 
-    // Render-thread state only (mutated exclusively inside posted lambdas).
+    // Guards native handle teardown against concurrent lock-free getStatsSnapshot() reads from any thread.
+    private val handleLock = ReentrantReadWriteLock()
+
+    // Render-thread state (handle is also read under handleLock.readLock() by getStatsSnapshot()).
+    @Volatile
     private var handle = 0L
     private var surfaceReady = false
     private var rendering = false
     private var frameScheduled = false
     private var pendingFrames = 0 // frames still owed to the last change (on-demand rendering)
     private var lastFrameNanos = 0L // vsync time of the last interactive frame
+    private var adaptiveQualityEnabled = true
+    private var lastReportedRenderScale = DEFAULT_RENDER_SCALE
+
+    // Off-thread scene loading & cancellation state (guarded by loadStateLock).
+    private data class LoadRequest(
+        val path: String,
+        val zUp: Boolean,
+        val onDone: (FloatArray?) -> Unit,
+    )
+
+    private class CancelToken {
+        @Volatile
+        var cancelled: Boolean = false
+            private set
+        private var ptr: Long = SplatEngine.nativeCreateCancelToken()
+
+        fun rawPtr(): Long = ptr
+
+        @Synchronized
+        fun cancel() {
+            cancelled = true
+            if (ptr != 0L) SplatEngine.nativeCancel(ptr)
+        }
+
+        @Synchronized
+        fun destroy() {
+            if (ptr != 0L) {
+                SplatEngine.nativeDestroyCancelToken(ptr)
+                ptr = 0L
+            }
+        }
+    }
+
+    private val loadStateLock = Any()
+    private var activeLoadToken: CancelToken? = null
+    private var activeLoadRequest: LoadRequest? = null
+    private var interruptedLoad: LoadRequest? = null
+    private val loadGeneration = AtomicLong(0L)
+    private val destroyed = AtomicBoolean(false)
+
+    /** Point-cloud metadata reported by the native Track A loader for SplatPlyCropper alignment. */
+    data class PointCloudInfo(
+        val isPointCloud: Boolean,
+        val srcCx: Float,
+        val srcCy: Float,
+        val srcCz: Float,
+        val swapFlipYz: Boolean,
+        val pointRadiusM: Float,
+    )
+
+    @Volatile
+    private var lastPointCloudInfo: PointCloudInfo? = null
+
+    fun getPointCloudInfo(): PointCloudInfo? = lastPointCloudInfo
 
     // Benchmark state (render thread). While active, frames free-run (handler.post instead of
     // Choreographer) - the native side switched the swapchain off vsync, so the GPU paces the loop.
@@ -79,7 +145,37 @@ class RenderEngine {
     @Volatile
     var onCameraChanged: ((CameraState) -> Unit)? = null
 
+    @Volatile
+    var onRenderScaleChanged: ((Float) -> Unit)? = null
+
+    @Volatile
+    private var cameraCallbackEnabled: Boolean = false
+
     private val cameraNotifyPending = AtomicBoolean(false)
+
+    /** Enables/disables per-frame CameraState snapshot allocations and main-thread notifications. */
+    fun setCameraCallbackEnabled(enabled: Boolean) {
+        cameraCallbackEnabled = enabled
+        if (enabled) {
+            handler.post {
+                val snap = CameraState(
+                    eye = eye(),
+                    orientation = orientation.copyOf(),
+                    pivot = pivot.copyOf(),
+                    distance = distance,
+                    fovRad = fovRad,
+                )
+                currentCameraState = snap
+                if (onCameraChanged != null && cameraNotifyPending.compareAndSet(false, true)) {
+                    mainHandler.post {
+                        cameraNotifyPending.set(false)
+                        val latest = currentCameraState
+                        if (latest != null && cameraCallbackEnabled) onCameraChanged?.invoke(latest)
+                    }
+                }
+            }
+        }
+    }
 
     /** Eye fixed; the view turns to the new pivot and the distance becomes the eye-pivot distance. */
     private class PivotAnimation(
@@ -91,18 +187,36 @@ class RenderEngine {
         val startNanos: Long,
     )
 
-    fun create(onDone: ((Boolean) -> Unit)? = null) = handler.post {
-        if (handle == 0L) handle = SplatEngine.nativeCreate()
+    fun create(cacheDir: String? = null, onDone: ((Boolean) -> Unit)? = null) = handler.post {
+        if (handle == 0L && !destroyed.get()) {
+            handle = SplatEngine.nativeCreate(cacheDir)
+        }
         val ok = handle != 0L
         if (onDone != null) mainHandler.post { onDone(ok) }
     }
 
+    fun release() = destroy()
+
     fun destroy() {
+        if (!destroyed.compareAndSet(false, true)) return
+        synchronized(loadStateLock) {
+            loadGeneration.incrementAndGet()
+            activeLoadToken?.cancel()
+            activeLoadRequest = null
+            interruptedLoad = null
+        }
+        loaderExecutor.shutdown()
         handler.post {
             handler.removeCallbacks(thermalTick)
-            if (handle != 0L) {
-                SplatEngine.nativeDestroy(handle)
-                handle = 0L
+            val lock = handleLock.writeLock()
+            lock.lock()
+            try {
+                if (handle != 0L) {
+                    SplatEngine.nativeDestroy(handle)
+                    handle = 0L
+                }
+            } finally {
+                lock.unlock()
             }
         }
         thread.quitSafely()
@@ -111,7 +225,7 @@ class RenderEngine {
     fun resume() = handler.post {
         rendering = true
         handler.removeCallbacks(thermalTick)
-        handler.postDelayed(thermalTick, THERMAL_TICK_MS)
+        if (adaptiveQualityEnabled) handler.postDelayed(thermalTick, THERMAL_TICK_MS)
         requestRender()
     }
 
@@ -193,8 +307,12 @@ class RenderEngine {
     }
 
     fun setAdaptiveQuality(on: Boolean) = handler.post {
+        adaptiveQualityEnabled = on
+        handler.removeCallbacks(thermalTick)
         if (handle != 0L) {
             SplatEngine.nativeSetAdaptive(handle, on)
+            if (rendering && on) handler.postDelayed(thermalTick, THERMAL_TICK_MS)
+            notifyRenderScaleIfChanged()
             requestRender()
         }
     }
@@ -206,6 +324,17 @@ class RenderEngine {
         }
     }
 
+    fun setStatsEnabled(enabled: Boolean) = handler.post {
+        if (handle != 0L) SplatEngine.nativeSetStatsEnabled(handle, enabled)
+    }
+
+    fun setPointSizeScale(scale: Float) = handler.post {
+        if (handle != 0L) {
+            SplatEngine.nativeSetPointSizeScale(handle, scale)
+            requestRender()
+        }
+    }
+
     fun setQualityParams(keyBits: Int, minContribution: Float) = handler.post {
         if (handle != 0L) {
             SplatEngine.nativeSetQualityParams(handle, keyBits, minContribution)
@@ -213,29 +342,60 @@ class RenderEngine {
         }
     }
 
+    private fun notifyRenderScaleIfChanged() {
+        if (handle == 0L) return
+        val scale = SplatEngine.nativeGetRenderScale(handle)
+        if (abs(scale - lastReportedRenderScale) >= 0.01f) {
+            lastReportedRenderScale = scale
+            mainHandler.post { onRenderScaleChanged?.invoke(scale) }
+        }
+    }
+
     /**
-     * About once a second while resumed, drawn or not: the native quality controller reads the
-     * platform's thermal headroom (Android drops its forecast history after 10 s without a call),
-     * and a phone that cooled while idle steps back up - the still image is redrawn at the new rung.
+     * About once a second while resumed and adaptive quality is enabled: reads platform thermal
+     * headroom (Android drops forecast history after 10 s without a call) and adjusts lossless
+     * render scale when the phone cools or heats up.
      */
     private val thermalTick = object : Runnable {
         override fun run() {
-            if (!rendering || handle == 0L) return
-            if (SplatEngine.nativeThermalTick(handle)) requestRender()
+            if (!rendering || !adaptiveQualityEnabled || handle == 0L) return
+            if (SplatEngine.nativeThermalTick(handle)) {
+                notifyRenderScaleIfChanged()
+                requestRender()
+            }
             handler.postDelayed(this, THERMAL_TICK_MS)
         }
     }
 
     /** Blocking: after this returns with null the native side no longer touches the surface. */
     fun setSurface(surface: Surface?) {
+        if (surface == null) {
+            synchronized(loadStateLock) {
+                if (activeLoadToken != null) {
+                    activeLoadToken?.cancel()
+                    if (!destroyed.get()) {
+                        interruptedLoad = activeLoadRequest
+                    }
+                    loadGeneration.incrementAndGet()
+                }
+            }
+        }
         val latch = CountDownLatch(1)
-        handler.post {
+        val posted = handler.post {
             if (handle != 0L) SplatEngine.nativeSetSurface(handle, surface)
             surfaceReady = surface != null
             if (surfaceReady) requestRender()
             latch.countDown()
         }
-        latch.await()
+        if (posted) latch.await()
+        if (surface != null && !destroyed.get()) {
+            val resumeReq = synchronized(loadStateLock) {
+                val pending = interruptedLoad
+                interruptedLoad = null
+                pending
+            }
+            if (resumeReq != null) startLoad(resumeReq)
+        }
     }
 
     /** Why the last [openScene] failed (the native status text), null after a success. */
@@ -243,36 +403,147 @@ class RenderEngine {
     var lastOpenError: String? = null
         private set
 
-    fun openScene(path: String, zUp: Boolean = false, onDone: (FloatArray?) -> Unit) = handler.post {
-        val ok = handle != 0L && SplatEngine.nativeOpenScene(handle, path)
-        lastOpenError = if (ok) null else SplatEngine.nativeLastOpenError()
-        val info = if (ok) SplatEngine.nativeSceneInfo(handle) else null
-        if (info != null && info.size >= 16) {
-            sceneDiag = info[5].coerceAtLeast(1e-3f)
-            // Center on the outlier-resistant 5th-95th percentile bounding box and frame the whole object.
-            pivot = if (info.size >= 25) {
-                floatArrayOf(
-                    0.5f * (info[19] + info[22]),
-                    0.5f * (info[20] + info[23]),
-                    0.5f * (info[21] + info[24]),
-                )
-            } else {
-                floatArrayOf(info[2], info[3], info[4])
-            }
-            distance = 1.15f * sceneDiag
-            // EasyScanner Z-up Gaussian .ply files land with physical +Z up at (0, 0, -1) after RDF -> RUB.
-            sceneUp = if (zUp) floatArrayOf(0f, 0f, -1f) else floatArrayOf(0f, 1f, 0f)
-            val initBack = if (zUp) floatArrayOf(0.35f, -0.89f, -0.30f) else floatArrayOf(0.35f, 0.30f, 0.89f)
-            orientation = Quat.fromLookAt(initBack, sceneUp)
-            homePivot = pivot.copyOf()
-            homeOrientation = orientation.copyOf()
-            homeDistance = distance
-            pivotAnimation = null
-            pickPending = false
-            pushCamera()
+    /**
+     * Parses and packs [path] on a dedicated background loader thread (cancellable on a new
+     * [openScene], [setSurface](null), or [destroy]), then posts only the fast GPU upload/commit
+     * onto `SplatRender` so `surfaceDestroyed` is never blocked by multi-second CPU parses.
+     */
+    fun openScene(path: String, zUp: Boolean = false, onDone: (FloatArray?) -> Unit) {
+        if (destroyed.get()) {
+            mainHandler.post { onDone(null) }
+            return
         }
-        requestRender() // a failed open still clears the old scene's image
-        mainHandler.post { onDone(info) }
+        startLoad(LoadRequest(path, zUp, onDone))
+    }
+
+    private fun startLoad(req: LoadRequest) {
+        val token = CancelToken()
+        val gen = loadGeneration.incrementAndGet()
+        synchronized(loadStateLock) {
+            if (destroyed.get()) {
+                token.destroy()
+                return
+            }
+            activeLoadToken?.cancel()
+            activeLoadToken = token
+            activeLoadRequest = req
+            interruptedLoad = null
+        }
+        try {
+            loaderExecutor.execute {
+                var preparedPtr = 0L
+                try {
+                    if (token.cancelled || destroyed.get() || loadGeneration.get() != gen) return@execute
+                    preparedPtr = SplatEngine.nativePrepareScene(req.path, token.rawPtr())
+                    if (token.cancelled || destroyed.get() || loadGeneration.get() != gen) {
+                        SplatEngine.nativeFreePreparedScene(preparedPtr)
+                        preparedPtr = 0L
+                        return@execute
+                    }
+                    val prepErr = SplatEngine.nativePreparedError(preparedPtr)
+                    if (prepErr != null) {
+                        SplatEngine.nativeFreePreparedScene(preparedPtr)
+                        preparedPtr = 0L
+                        if (token.cancelled || destroyed.get() || loadGeneration.get() != gen) return@execute
+                        synchronized(loadStateLock) {
+                            if (activeLoadToken === token) {
+                                activeLoadToken = null
+                                activeLoadRequest = null
+                            }
+                        }
+                        lastOpenError = prepErr
+                        handler.post { requestRender() }
+                        mainHandler.post { req.onDone(null) }
+                        return@execute
+                    }
+                    val ptrToCommit = preparedPtr
+                    preparedPtr = 0L
+                    val posted = handler.post {
+                        if (destroyed.get() || loadGeneration.get() != gen) {
+                            SplatEngine.nativeFreePreparedScene(ptrToCommit)
+                            return@post
+                        }
+                        synchronized(loadStateLock) {
+                            if (activeLoadToken === token) {
+                                activeLoadToken = null
+                                activeLoadRequest = null
+                            }
+                        }
+                        val commitErr = if (handle != 0L) {
+                            SplatEngine.nativeCommitPreparedScene(handle, ptrToCommit)
+                        } else {
+                            SplatEngine.nativeFreePreparedScene(ptrToCommit)
+                            "engine not initialized"
+                        }
+                        val ok = commitErr == null
+                        lastOpenError = commitErr
+                        val info = if (ok && handle != 0L) SplatEngine.nativeSceneInfo(handle) else null
+                        val pcRaw = if (ok && handle != 0L) SplatEngine.nativeGetPointCloudInfo(handle) else null
+                        val pcInfo = if (pcRaw != null && pcRaw.size >= 6) {
+                            PointCloudInfo(
+                                isPointCloud = pcRaw[0] > 0.5f,
+                                srcCx = pcRaw[1],
+                                srcCy = pcRaw[2],
+                                srcCz = pcRaw[3],
+                                swapFlipYz = pcRaw[4] > 0.5f,
+                                pointRadiusM = pcRaw[5],
+                            )
+                        } else {
+                            null
+                        }
+                        lastPointCloudInfo = pcInfo
+                        if (info != null && info.size >= 16) {
+                            sceneDiag = info[5].coerceAtLeast(1e-3f)
+                            // Center on the outlier-resistant 5th-95th percentile bounding box and frame the whole object.
+                            pivot = if (info.size >= 25) {
+                                floatArrayOf(
+                                    0.5f * (info[19] + info[22]),
+                                    0.5f * (info[20] + info[23]),
+                                    0.5f * (info[21] + info[24]),
+                                )
+                            } else {
+                                floatArrayOf(info[2], info[3], info[4])
+                            }
+                            distance = 1.15f * sceneDiag
+                            // Plain point clouds are already transformed to upright Y-up RUB in C++;
+                            // EasyScanner Z-up Gaussian .ply files land with physical +Z up at (0, 0, -1).
+                            val effectiveZUp = req.zUp && (pcInfo?.isPointCloud != true)
+                            sceneUp = if (effectiveZUp) floatArrayOf(0f, 0f, -1f) else floatArrayOf(0f, 1f, 0f)
+                            val initBack = if (effectiveZUp) floatArrayOf(0.35f, -0.89f, -0.30f) else floatArrayOf(0.35f, 0.30f, 0.89f)
+                            orientation = Quat.fromLookAt(initBack, sceneUp)
+                            homePivot = pivot.copyOf()
+                            homeOrientation = orientation.copyOf()
+                            homeDistance = distance
+                            pivotAnimation = null
+                            pickPending = false
+                            pushCamera(forceSnapshot = true)
+                        }
+                        notifyRenderScaleIfChanged()
+                        requestRender() // a failed open still clears the old scene's image
+                        mainHandler.post { req.onDone(info) }
+                    }
+                    if (!posted) {
+                        SplatEngine.nativeFreePreparedScene(ptrToCommit)
+                    }
+                } finally {
+                    if (preparedPtr != 0L) SplatEngine.nativeFreePreparedScene(preparedPtr)
+                    synchronized(loadStateLock) {
+                        if (activeLoadToken === token) {
+                            activeLoadToken = null
+                        }
+                    }
+                    token.destroy()
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            synchronized(loadStateLock) {
+                if (activeLoadToken === token) {
+                    activeLoadToken = null
+                    activeLoadRequest = null
+                }
+            }
+            token.destroy()
+        }
     }
 
     /**
@@ -330,6 +601,28 @@ class RenderEngine {
         val right = Quat.rotate(orientation, 1f, 0f, 0f)
         val up = Quat.rotate(orientation, 0f, 1f, 0f)
         for (c in 0..2) pivot[c] += (-right[c] * dx + up[c] * dy) * worldPerLongSide
+        pushCamera()
+    }
+
+    /**
+     * Coalesces two-finger pan, pinch zoom, and twist from one MotionEvent into a single
+     * render-thread runnable and a single native camera pose push.
+     */
+    fun applyTouchGesture(panDx: Float, panDy: Float, zoomFactor: Float, rollDeltaRad: Float) = handler.post {
+        stopPivotAnimation()
+        if (abs(panDx) > 1e-6f || abs(panDy) > 1e-6f) {
+            val worldPerLongSide = 2f * distance * tan(0.5f * fovRad)
+            val right = Quat.rotate(orientation, 1f, 0f, 0f)
+            val up = Quat.rotate(orientation, 0f, 1f, 0f)
+            for (c in 0..2) pivot[c] += (-right[c] * panDx + up[c] * panDy) * worldPerLongSide
+        }
+        if (abs(zoomFactor - 1f) > 1e-4f) {
+            distance = (distance * zoomFactor).coerceIn(MIN_DIST_FRAC * sceneDiag, MAX_DIST_FRAC * sceneDiag)
+        }
+        if (abs(rollDeltaRad) > 1e-4f) {
+            val rollStep = Quat.axisAngle(0f, 0f, 1f, rollDeltaRad)
+            orientation = Quat.normalize(Quat.mul(orientation, rollStep))
+        }
         pushCamera()
     }
 
@@ -409,14 +702,28 @@ class RenderEngine {
     /** Ends a running benchmark early; the CSV still covers everything recorded so far. */
     fun stopBench() = handler.post { benchEndAt = 0L }
 
-    fun requestStats(onStats: (FloatArray) -> Unit) = handler.post {
-        if (handle != 0L) {
-            val stats = SplatEngine.nativeGetStats(handle)
+    /** Lock-free atomic stats read safe from any thread without hopping to `SplatRender`. */
+    fun getStatsSnapshot(): FloatArray? {
+        val lock = handleLock.readLock()
+        lock.lock()
+        return try {
+            val h = handle
+            if (h != 0L) SplatEngine.nativeGetStats(h) else null
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun requestStats(onStats: (FloatArray) -> Unit) {
+        val stats = getStatsSnapshot() ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            onStats(stats)
+        } else {
             mainHandler.post { onStats(stats) }
         }
     }
 
-    private fun pushCamera() {
+    private fun pushCamera(forceSnapshot: Boolean = false) {
         val eye = eye()
         if (handle != 0L) {
             SplatEngine.nativeSetCameraPose(
@@ -424,18 +731,20 @@ class RenderEngine {
                 orientation[0], orientation[1], orientation[2], orientation[3], fovRad,
             )
         }
-        currentCameraState = CameraState(
-            eye = eye,
-            orientation = orientation.copyOf(),
-            pivot = pivot.copyOf(),
-            distance = distance,
-            fovRad = fovRad,
-        )
-        if (onCameraChanged != null && cameraNotifyPending.compareAndSet(false, true)) {
-            mainHandler.post {
-                cameraNotifyPending.set(false)
-                val snap = currentCameraState
-                if (snap != null) onCameraChanged?.invoke(snap)
+        if (cameraCallbackEnabled || forceSnapshot) {
+            currentCameraState = CameraState(
+                eye = eye,
+                orientation = orientation.copyOf(),
+                pivot = pivot.copyOf(),
+                distance = distance,
+                fovRad = fovRad,
+            )
+            if (cameraCallbackEnabled && onCameraChanged != null && cameraNotifyPending.compareAndSet(false, true)) {
+                mainHandler.post {
+                    cameraNotifyPending.set(false)
+                    val snap = currentCameraState
+                    if (snap != null && cameraCallbackEnabled) onCameraChanged?.invoke(snap)
+                }
             }
         }
         requestRender()
@@ -496,7 +805,8 @@ class RenderEngine {
             pendingFrames = SETTLE_FRAMES // the vsync-on swapchain gets fresh frames, then idles
         }
         if (applyFade()) pendingFrames = maxOf(pendingFrames, 1) // the release ramp needs frames
-        val wantsMore = SplatEngine.nativeRender(handle) // the clip guard settling (ADR-0016)
+        val wantsMore = SplatEngine.nativeRender(handle) // clip guard / swapchain retry
+        if (adaptiveQualityEnabled) notifyRenderScaleIfChanged()
         if (pendingFrames > 0) pendingFrames--
         if (wantsMore) pendingFrames = maxOf(pendingFrames, 1)
         if (pickPending) {
@@ -521,7 +831,8 @@ class RenderEngine {
     }
 
     private companion object {
-        const val SETTLE_FRAMES = 3 // frames in flight (2) + 1
+        const val SETTLE_FRAMES = 1 // single draw per change; extra frames only when pickPending/wantsMore
+        const val DEFAULT_RENDER_SCALE = 0.85f
         const val FADE_RELEASE_NS = 250_000_000L // backside fade eases out this long after a gesture
         const val TAG = "PocketSplat"
         const val THERMAL_TICK_MS = 1000L

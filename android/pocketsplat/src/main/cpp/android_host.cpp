@@ -59,6 +59,13 @@ std::uint64_t phone_max_splats(const splatrender::Context& context, std::uint64_
                                                   available > 0 ? available : 1);
 }
 
+std::uint64_t phone_max_point_cloud_points(const splatrender::Context& context) {
+    std::uint64_t available = context.device_local_available();
+    const std::uint64_t ram = mem_available_bytes() / 2;
+    if (ram > 0) available = std::min(available, ram);
+    return splatrender::SplatRenderer::max_point_cloud_points(context, available > 0 ? available : 1);
+}
+
 // Highest clock kgsl offers (MHz), the reference of the controller's step-up gate; 0 = unreadable.
 std::int32_t read_max_gpu_mhz() {
     if (std::FILE* f = std::fopen("/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies", "r")) {
@@ -203,10 +210,11 @@ float csv3(double value) {
 
 constexpr int kForecastSeconds = 30;  // ADR-0009: the thermal loop acts on the 30 s forecast
 
-// Swapchain-image layout transition via synchronization2 (same shape as the desktop host's).
+// Image layout transition via synchronization2 (swapchain color or transient depth attachment).
 void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
                    VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-                   VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+                   VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                   VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
     VkImageMemoryBarrier2 barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     barrier.srcStageMask = src_stage;
@@ -218,7 +226,7 @@ void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkIma
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    barrier.subresourceRange = {aspect, 0, 1, 0, 1};
     VkDependencyInfo dependency{};
     dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dependency.imageMemoryBarrierCount = 1;
@@ -228,10 +236,17 @@ void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkIma
 
 }  // namespace
 
-splatcore::Status AndroidHost::init() {
+splatcore::Status AndroidHost::init(const std::string& cache_dir) {
     splatrender::ContextCreateInfo info;
     info.app_name = "pocketsplat-android";
     info.enable_validation = false;  // no validation layers shipped in the APK
+    std::string cache_path;
+    if (!cache_dir.empty()) {
+        cache_path = cache_dir;
+        if (cache_path.back() != '/') cache_path += '/';
+        cache_path += "vk_pipeline_cache.bin";
+        info.pipeline_cache_path = cache_path.c_str();
+    }
     splatcore::Status s = m_context.init(info);
     if (!s.ok()) return s;
     m_context_ready = true;
@@ -245,7 +260,8 @@ splatcore::Status AndroidHost::init() {
     LOGI(
         "Vulkan ready: %s, maxStorageBufferRange %u B, maxComputeWorkGroupCount.x %u, device-local heap "
         "%llu MB, available %llu MB (VK_EXT_memory_budget %s), MemAvailable %llu MB -> scene limit %llu "
-        "splats at 29 B (SH 0 / palette), %llu at 45 B, visible capacity %llu",
+        "splats at 29 B (SH 0 / palette), %llu at 45 B, point cloud %llu pts, visible capacity %llu, "
+        "16bit_storage=%s, uma=%s, depth_fmt=%d, cache=%s",
         m_context.device_name(), m_context.max_storage_buffer_range(),
         m_context.max_compute_workgroup_count_x(),
         static_cast<unsigned long long>(m_context.device_local_heap_size() >> 20),
@@ -255,7 +271,11 @@ splatcore::Status AndroidHost::init() {
         static_cast<unsigned long long>(phone_max_splats(m_context, 29)),
         static_cast<unsigned long long>(
             phone_max_splats(m_context, splatrender::SplatRenderer::kMaxBytesPerSplat)),
-        static_cast<unsigned long long>(splatrender::SplatRenderer::max_visible(m_context)));
+        static_cast<unsigned long long>(phone_max_point_cloud_points(m_context)),
+        static_cast<unsigned long long>(splatrender::SplatRenderer::max_visible(m_context)),
+        m_context.has_16bit_storage() ? "yes" : "no", m_context.is_uma() ? "yes" : "no",
+        static_cast<int>(m_context.depth_format()),
+        cache_path.empty() ? "(in-memory)" : cache_path.c_str());
 
     // Controller inputs found at run time: the platform's LIGHT threshold, else ADR-0009's
     // (40 C - 15) / 30 for the Samsung skin sensor, and the highest kgsl clock.
@@ -267,31 +287,58 @@ splatcore::Status AndroidHost::init() {
     m_light_headroom =
         std::isfinite(platform_light) ? platform_light : splatcore::QualityControllerConfig{}.light_headroom;
     set_adaptive_quality(kDefaultAdaptiveQuality);
+    update_timer_enabled();
     return splatcore::Status::success();
 }
 
-splatcore::QualityControllerConfig AndroidHost::controller_config(float target_fps) const {
+splatcore::QualityControllerConfig AndroidHost::controller_config(float target_fps,
+                                                                  bool lossless_interactive) const {
     splatcore::QualityControllerConfig config;
     config.target_fps = target_fps;
     config.light_headroom = m_light_headroom;
     config.max_gpu_mhz = m_max_gpu_mhz;
+    if (lossless_interactive) {
+        // Lossless interactive mode: NEVER drop splats/points; adapt render resolution scale instead.
+        config.ladder = {0.0f, 0.0f, 0.0f, 0.0f};
+        config.scale_ladder = {0.85f, 0.75f, 0.65f, 0.55f};
+    }
     return config;
+}
+
+void AndroidHost::update_timer_enabled() {
+    m_timer.set_enabled(m_stats_enabled || m_bench_active || m_trace.is_open() || m_adaptive.has_value());
+}
+
+void AndroidHost::set_stats_enabled(bool enabled) {
+    if (m_stats_enabled == enabled) return;
+    m_stats_enabled = enabled;
+    update_timer_enabled();
+}
+
+void AndroidHost::set_point_size_scale(float scale) {
+    m_pc_point_size_scale = std::clamp(scale, 0.25f, 8.0f);
+    if (m_renderer_ready && m_splats.is_point_cloud()) {
+        m_splats.set_point_size_scale(m_pc_point_size_scale);
+    }
 }
 
 void AndroidHost::set_adaptive_quality(bool on) {
     if (on == m_adaptive.has_value()) return;
     if (on) {
-        m_adaptive.emplace(controller_config(kInteractiveTargetFps));
+        m_adaptive.emplace(controller_config(kInteractiveTargetFps, /*lossless_interactive=*/true));
     } else {
         m_adaptive.reset();
     }
     m_has_last_frame = false;
     const float threshold = m_adaptive ? m_adaptive->min_contribution() : m_interactive_min_contribution;
+    const float scale = m_adaptive ? m_adaptive->render_scale() : kDefaultInteractiveRenderScale;
     if (m_renderer_ready && !m_bench_active) m_splats.set_min_contribution(threshold);
     m_stats.min_contribution.store(threshold, std::memory_order_relaxed);
     m_stats.rung.store(m_adaptive ? m_adaptive->rung() : -1, std::memory_order_relaxed);
-    LOGI("adaptive quality %s (light %.3f from %s, max_gpu_mhz %d)", on ? "on" : "off", m_light_headroom,
-         m_light_source, m_max_gpu_mhz);
+    m_stats.render_scale.store(scale, std::memory_order_relaxed);
+    update_timer_enabled();
+    LOGI("adaptive quality %s (scale %.2f, light %.3f from %s, max_gpu_mhz %d)", on ? "on" : "off", scale,
+         m_light_headroom, m_light_source, m_max_gpu_mhz);
     if (m_trace.is_open()) {  // a new controller: a replay of the trace diverges from here on
         flush_trace();
         m_trace << "# adaptive quality " << (on ? "on" : "off") << " at "
@@ -333,11 +380,11 @@ bool AndroidHost::interactive_update(std::chrono::steady_clock::time_point now, 
         decision = m_adaptive->update(sample);
         if (decision.reason != splatcore::QualityReason::kNone) {
             LOGI(
-                "adaptive quality: t=%.1f s %s -> rung %d (c %.2f), forecast %.3f, slope %+.4f/min, clock "
-                "%.0f MHz",
+                "adaptive quality: t=%.1f s %s -> rung %d (c %.2f, scale %.2f), forecast %.3f, slope "
+                "%+.4f/min, clock %.0f MHz",
                 sample.t_s, splatcore::reason_name(decision.reason), decision.rung,
-                m_adaptive->min_contribution(), m_adaptive->forecast(), m_adaptive->slope_per_min(),
-                m_adaptive->clock_mhz());
+                m_adaptive->min_contribution(), m_adaptive->render_scale(), m_adaptive->forecast(),
+                m_adaptive->slope_per_min(), m_adaptive->clock_mhz());
         }
     }
     if (m_trace.is_open()) {
@@ -370,6 +417,7 @@ bool AndroidHost::interactive_update(std::chrono::steady_clock::time_point now, 
         if (m_renderer_ready) m_splats.set_min_contribution(m_adaptive->min_contribution());
         m_stats.min_contribution.store(m_adaptive->min_contribution(), std::memory_order_relaxed);
         m_stats.rung.store(m_adaptive->rung(), std::memory_order_relaxed);
+        m_stats.render_scale.store(m_adaptive->render_scale(), std::memory_order_relaxed);
     }
     return decision.changed;
 }
@@ -394,10 +442,12 @@ splatcore::Status AndroidHost::start_trace(const std::string& path) {
     const auto now = std::chrono::steady_clock::now();
     m_epoch = m_trace_flushed_at = now;
     if (m_adaptive) {
-        m_adaptive.emplace(controller_config(kInteractiveTargetFps));
+        m_adaptive.emplace(controller_config(kInteractiveTargetFps, /*lossless_interactive=*/true));
         if (m_renderer_ready && !m_bench_active)
             m_splats.set_min_contribution(m_adaptive->min_contribution());
+        m_stats.render_scale.store(m_adaptive->render_scale(), std::memory_order_relaxed);
     }
+    update_timer_enabled();
     m_has_last_frame = false;
     m_thermal_sampled = false;
     m_thermal_tick = 0;
@@ -431,6 +481,7 @@ void AndroidHost::stop_trace() {
     if (!m_trace.is_open()) return;
     flush_trace();
     m_trace.close();
+    update_timer_enabled();
     LOGI("interactive trace closed: %zu rows", m_trace_written);
 }
 
@@ -456,59 +507,122 @@ std::uint8_t AndroidHost::sample_platform(std::chrono::steady_clock::time_point 
     return reading;
 }
 
-splatcore::Status AndroidHost::open_scene(const std::string& path) {
-    splatcore::Result<splatcore::GpuPack> pack = splatcore::load_scene_pack(path, 1);
-    if (!pack) return splatcore::Status::failure(pack.error());
-    if (m_renderer_ready) {  // replacing a scene: tear the old renderer down first
-        m_context.wait_idle();
-        m_splats.destroy();
-        m_renderer_ready = false;
+splatcore::Result<std::unique_ptr<PreparedScene>> AndroidHost::prepare_scene_cpu(
+    const std::string& path, const std::atomic<bool>* cancel) {
+    using R = splatcore::Result<std::unique_ptr<PreparedScene>>;
+    if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+        return R::failure("cancelled");
     }
-    // Coverage sidecar (ADR-0013): <stem>.pscov next to the scene. A file that does not belong to
-    // this scene is logged and ignored - the scene still opens, without the fade.
-    m_coverage.reset();
-    {
-        const std::string cov_path = path.substr(0, path.find_last_of('.')) + ".pscov";
+    splatcore::Result<splatcore::LoadedScene> loaded = splatcore::load_scene_any(path, 1, cancel);
+    if (!loaded) return R::failure(loaded.error());
+    if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+        return R::failure("cancelled");
+    }
+
+    auto prepared = std::make_unique<PreparedScene>();
+    prepared->scene = std::move(loaded.value());
+    const std::size_t slash = path.find_last_of('/');
+    prepared->scene_name = slash == std::string::npos ? path : path.substr(slash + 1);
+
+    if (prepared->scene.is_point_cloud()) {
+        prepared->file_splat_count = prepared->scene.point_cloud->count;
+    } else if (prepared->scene.splats.has_value()) {
+        const splatcore::GpuPack& pack = *prepared->scene.splats;
+        prepared->file_splat_count = pack.header.count;
+        // Coverage sidecar (ADR-0013): <stem>.pscov next to the scene. A file that does not belong
+        // to this scene is logged and ignored - the scene still opens, without the fade.
+        const std::size_t dot = path.find_last_of('.');
+        const std::string cov_path = (dot != std::string::npos ? path.substr(0, dot) : path) + ".pscov";
         std::ifstream file(cov_path, std::ios::binary);
         if (file) {
             const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)),
                                                   std::istreambuf_iterator<char>());
-            splatcore::Result<std::vector<std::uint32_t>> masks =
-                splatcore::parse_coverage(bytes, pack.value());
+            splatcore::Result<std::vector<std::uint32_t>> masks = splatcore::parse_coverage(bytes, pack);
             if (masks) {
-                m_coverage = std::move(masks.value());
+                prepared->coverage = std::move(masks.value());
                 splatcore::CoverageHeader header;
                 std::memcpy(&header, bytes.data(), sizeof(header));  // parse_coverage checked the size
-                m_coverage_source = static_cast<int>(header.source);
-                LOGI("coverage: %s (source %d, %u cameras)", cov_path.c_str(), m_coverage_source,
+                prepared->coverage_source = static_cast<int>(header.source);
+                LOGI("coverage: %s (source %d, %u cameras)", cov_path.c_str(), prepared->coverage_source,
                      header.camera_count);
             } else {
                 LOGE("coverage %s ignored: %s", cov_path.c_str(), masks.error().c_str());
             }
         }
+    } else {
+        return R::failure("loaded scene contained neither splats nor point cloud");
     }
-    // A scene larger than the GPU's memory budget holds opens as its most important splats (the
-    // import budget's choice), with the sidecar's masks cut the same way, and the UI shows a
-    // warning (S27, owner: a peek beats a refusal; ADR-0018: the limit is memory, not a binding).
-    m_file_splat_count = pack.value().header.count;
-    const std::uint64_t limit = phone_max_splats(
-        m_context, splatcore::gpu_bytes_per_splat(pack.value().header, m_coverage.has_value()));
-    if (limit > 0 && pack.value().header.count > limit) {
-        std::vector<std::uint32_t> kept;
-        splatcore::GpuPack partial =
-            splatcore::subset_pack(pack.value(), static_cast<std::size_t>(limit), &kept);
-        if (m_coverage) {
-            std::vector<std::uint32_t> masks(kept.size());
-            for (std::size_t k = 0; k < kept.size(); ++k) masks[k] = (*m_coverage)[kept[k]];
-            m_coverage = std::move(masks);
+    return R::success(std::move(prepared));
+}
+
+splatcore::Status AndroidHost::commit_prepared_scene(std::unique_ptr<PreparedScene> prepared) {
+    using splatcore::Status;
+    if (!prepared) return Status::failure("null prepared scene");
+    if (!m_context_ready) return Status::failure("engine not initialized");
+
+    if (m_renderer_ready) {  // replacing a scene: SplatRenderer::destroy() waits idle once
+        m_splats.destroy();
+        m_renderer_ready = false;
+        if (!prepared->scene.is_point_cloud() && m_depth_image != VK_NULL_HANDLE) {
+            destroy_depth_attachment();
         }
-        LOGI("scene has %u splats, this GPU's memory budget holds %llu: opening the most important ones",
-             pack.value().header.count, static_cast<unsigned long long>(limit));
-        pack = splatcore::Result<splatcore::GpuPack>::success(std::move(partial));
     }
-    m_framing = splatcore::robust_framing(pack.value());
-    m_splat_count = pack.value().header.count;
-    m_sh_degree = pack.value().header.sh_degree;
+    m_pack.reset();
+    m_point_cloud.reset();
+    m_coverage.reset();
+    m_coverage_source = -1;
+    m_is_point_cloud = false;
+    m_pc_src_center[0] = m_pc_src_center[1] = m_pc_src_center[2] = 0.0f;
+    m_pc_swap_flip_yz = false;
+    m_pc_point_radius_m = 0.0005f;
+    m_file_splat_count = prepared->file_splat_count;
+
+    if (prepared->scene.is_point_cloud()) {
+        splatcore::PointCloudPack pc = std::move(*prepared->scene.point_cloud);
+        const std::uint64_t limit = phone_max_point_cloud_points(m_context);
+        if (limit > 0 && pc.count > limit) {
+            return Status::failure("point cloud (" + std::to_string(pc.count) +
+                                   " pts) exceeds this GPU's memory budget (" + std::to_string(limit) +
+                                   " pts)");
+        }
+        m_is_point_cloud = true;
+        std::memcpy(m_pc_src_center, pc.src_center, sizeof(m_pc_src_center));
+        m_pc_swap_flip_yz = pc.swap_flip_yz;
+        m_pc_point_radius_m = pc.point_radius_m;
+        m_framing = prepared->scene.framing;
+        m_splat_count = pc.count;
+        m_sh_degree = 0;
+        m_point_cloud = std::move(pc);
+    } else {
+        splatcore::GpuPack pack = std::move(*prepared->scene.splats);
+        m_coverage = std::move(prepared->coverage);
+        m_coverage_source = m_coverage ? prepared->coverage_source : -1;
+        // A scene larger than the GPU's memory budget holds opens as its most important splats
+        // (the import budget's choice), with the sidecar's masks cut the same way, and the UI
+        // shows a warning (S27, ADR-0018: the limit is memory, not a binding).
+        const std::uint64_t limit = phone_max_splats(
+            m_context, splatcore::gpu_bytes_per_splat(pack.header, m_coverage.has_value()));
+        if (limit > 0 && pack.header.count > limit) {
+            std::vector<std::uint32_t> kept;
+            splatcore::GpuPack partial =
+                splatcore::subset_pack(pack, static_cast<std::size_t>(limit), &kept);
+            if (m_coverage) {
+                std::vector<std::uint32_t> masks(kept.size());
+                for (std::size_t k = 0; k < kept.size(); ++k) masks[k] = (*m_coverage)[kept[k]];
+                m_coverage = std::move(masks);
+            }
+            LOGI("scene has %u splats, this GPU's memory budget holds %llu: opening the most important ones",
+                 pack.header.count, static_cast<unsigned long long>(limit));
+            pack = std::move(partial);
+            m_framing = splatcore::robust_framing(pack);
+        } else {
+            m_framing = prepared->scene.framing;
+        }
+        m_splat_count = pack.header.count;
+        m_sh_degree = pack.header.sh_degree;
+        m_pack = std::move(pack);
+    }
+
     m_yaw = 0.6f;
     m_pitch = 0.3f;
     m_distance = 1.15f * m_framing.diagonal;
@@ -539,17 +653,136 @@ splatcore::Status AndroidHost::open_scene(const std::string& path) {
         m_home_orientation[3] = q.z;
         std::memcpy(m_orientation, m_home_orientation, sizeof(m_orientation));
     }
-    LOGI("framing: target %.3f %.3f %.3f, diag %.3f, distance %.3f",
-         m_framing.target[0], m_framing.target[1], m_framing.target[2], m_framing.diagonal, m_distance);
-    m_pack = std::move(pack.value());
-    m_scene_name = path.substr(path.find_last_of('/') + 1);
-    LOGI("scene: %s, %u splats, SH %u", path.c_str(), m_splat_count, m_sh_degree);
+    m_scene_name = std::move(prepared->scene_name);
+    LOGI("framing: target %.3f %.3f %.3f, diag %.3f, distance %.3f", m_framing.target[0], m_framing.target[1],
+         m_framing.target[2], m_framing.diagonal, m_distance);
+    if (m_is_point_cloud) {
+        LOGI("scene (point cloud): %s, %u pts, radius %.5f m, src_center (%.3f, %.3f, %.3f)",
+             m_scene_name.c_str(), m_splat_count, m_pc_point_radius_m, m_pc_src_center[0], m_pc_src_center[1],
+             m_pc_src_center[2]);
+    } else {
+        LOGI("scene (3DGS): %s, %u splats, SH %u", m_scene_name.c_str(), m_splat_count, m_sh_degree);
+    }
     return ensure_renderer();
+}
+
+splatcore::Status AndroidHost::open_scene(const std::string& path) {
+    splatcore::Result<std::unique_ptr<PreparedScene>> prepared = prepare_scene_cpu(path, nullptr);
+    if (!prepared) return splatcore::Status::failure(prepared.error());
+    return commit_prepared_scene(std::move(prepared.value()));
+}
+
+splatcore::Status AndroidHost::ensure_depth_attachment() {
+    using splatcore::Status;
+    if (!m_context_ready || !m_swapchain_ready) return Status::success();
+    const VkFormat fmt = m_context.depth_format();
+    if (fmt == VK_FORMAT_UNDEFINED) return Status::success();
+    const VkExtent2D extent = m_swapchain.extent();
+    if (extent.width == 0 || extent.height == 0) return Status::success();
+    if (m_depth_image != VK_NULL_HANDLE && m_depth_extent.width == extent.width &&
+        m_depth_extent.height == extent.height && m_depth_format == fmt) {
+        return Status::success();
+    }
+    if (m_depth_image != VK_NULL_HANDLE) {
+        m_context.wait_idle();
+        destroy_depth_attachment();
+    }
+
+    VkImageCreateInfo img_info{};
+    img_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    img_info.imageType = VK_IMAGE_TYPE_2D;
+    img_info.format = fmt;
+    img_info.extent = {extent.width, extent.height, 1};
+    img_info.mipLevels = 1;
+    img_info.arrayLayers = 1;
+    img_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    img_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    img_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    img_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo alloc_info{};
+    alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    alloc_info.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+
+    VkResult res = vmaCreateImage(m_context.allocator(), &img_info, &alloc_info, &m_depth_image,
+                                  &m_depth_alloc, nullptr);
+    if (res != VK_SUCCESS) {
+        // Fallback for drivers that reject TRANSIENT_ATTACHMENT without lazy memory.
+        img_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        alloc_info.preferredFlags = 0;
+        res = vmaCreateImage(m_context.allocator(), &img_info, &alloc_info, &m_depth_image, &m_depth_alloc,
+                             nullptr);
+    }
+    if (res != VK_SUCCESS) {
+        m_depth_image = VK_NULL_HANDLE;
+        m_depth_alloc = VK_NULL_HANDLE;
+        return Status::failure("depth attachment image creation failed");
+    }
+
+    VkImageViewCreateInfo view_info{};
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = m_depth_image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = fmt;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(m_context.device(), &view_info, nullptr, &m_depth_view) != VK_SUCCESS) {
+        vmaDestroyImage(m_context.allocator(), m_depth_image, m_depth_alloc);
+        m_depth_image = VK_NULL_HANDLE;
+        m_depth_alloc = VK_NULL_HANDLE;
+        m_depth_view = VK_NULL_HANDLE;
+        return Status::failure("depth attachment view creation failed");
+    }
+
+    m_depth_extent = extent;
+    m_depth_format = fmt;
+    VkMemoryPropertyFlags mem_flags = 0;
+    vmaGetAllocationMemoryProperties(m_context.allocator(), m_depth_alloc, &mem_flags);
+    LOGI("depth attachment %ux%u fmt=%d lazily_allocated=%s", extent.width, extent.height,
+         static_cast<int>(fmt),
+         (mem_flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0 ? "yes (GMEM)" : "no (DRAM)");
+    return Status::success();
+}
+
+void AndroidHost::destroy_depth_attachment() {
+    if (m_depth_view != VK_NULL_HANDLE && m_context_ready) {
+        vkDestroyImageView(m_context.device(), m_depth_view, nullptr);
+        m_depth_view = VK_NULL_HANDLE;
+    }
+    if (m_depth_image != VK_NULL_HANDLE && m_context_ready) {
+        vmaDestroyImage(m_context.allocator(), m_depth_image, m_depth_alloc);
+        m_depth_image = VK_NULL_HANDLE;
+        m_depth_alloc = VK_NULL_HANDLE;
+    }
+    m_depth_extent = {0, 0};
+    m_depth_format = VK_FORMAT_UNDEFINED;
 }
 
 splatcore::Status AndroidHost::ensure_renderer() {
     using splatcore::Status;
-    if (m_renderer_ready || !m_pack.has_value() || !m_swapchain_ready) return Status::success();
+    if (m_renderer_ready || (!m_pack.has_value() && !m_point_cloud.has_value()) || !m_swapchain_ready) {
+        return Status::success();
+    }
+    if (m_point_cloud.has_value()) {
+        Status s = m_splats.init_point_cloud(m_context, *m_point_cloud, m_swapchain.format(),
+                                             m_context.depth_format());
+        if (!s.ok()) return s;
+        m_splats.set_point_size_scale(m_pc_point_size_scale);
+        if (m_context.depth_format() != VK_FORMAT_UNDEFINED) {
+            s = ensure_depth_attachment();
+            if (!s.ok()) return s;
+        }
+        m_renderer_ready = true;
+        m_point_cloud.reset();
+        m_context.save_pipeline_cache();
+        if (m_trace.is_open()) write_trace_scene();
+        return Status::success();
+    }
+
+    if (!m_bench_active) {
+        // Set key_bits before init() so only the active preprocess pipeline (16-bit by default) is compiled.
+        m_splats.set_key_bits(m_interactive_key_bits);
+    }
     Status s = m_splats.init(m_context, *m_pack, m_swapchain.format(), m_coverage ? &*m_coverage : nullptr, 0,
                              m_segment_splats);
     if (!s.ok()) return s;
@@ -558,10 +791,12 @@ splatcore::Status AndroidHost::ensure_renderer() {
         m_splats.set_key_bits(m_interactive_key_bits);
         m_splats.set_min_contribution(m_adaptive ? m_adaptive->min_contribution()
                                                  : m_interactive_min_contribution);
+        m_splats.set_clip_floor_enabled(false);  // zero visible splat drops in interactive mode
     }
     m_renderer_ready = true;
     m_pack.reset();  // renderer holds device copies; free the CPU arrays
     m_coverage.reset();
+    m_context.save_pipeline_cache();
     if (m_trace.is_open()) write_trace_scene();
     return Status::success();
 }
@@ -601,10 +836,12 @@ void AndroidHost::write_trace_scene() {
 
 void AndroidHost::release_surface() {
     if (m_swapchain_ready) {
-        m_context.wait_idle();
-        m_swapchain.destroy();
+        m_swapchain.destroy();  // waits idle internally
         m_swapchain_ready = false;
+    } else if (m_depth_image != VK_NULL_HANDLE) {
+        m_context.wait_idle();
     }
+    destroy_depth_attachment();
     if (m_surface != VK_NULL_HANDLE) {
         vkDestroySurfaceKHR(m_context.instance(), m_surface, nullptr);
         m_surface = VK_NULL_HANDLE;
@@ -684,9 +921,16 @@ bool AndroidHost::render() {
         const auto height = static_cast<std::uint32_t>(ANativeWindow_getHeight(m_window));
         if (width == 0 || height == 0) return false;
         if (!m_swapchain.recreate(width, height).ok()) return false;
+        destroy_depth_attachment();
         m_needs_recreate = false;
         LOGI("swapchain recreated %ux%u, %s", m_swapchain.extent().width, m_swapchain.extent().height,
              transform_name(m_swapchain.pre_transform()));
+    }
+
+    const bool use_depth =
+        m_renderer_ready && m_splats.is_point_cloud() && m_context.depth_format() != VK_FORMAT_UNDEFINED;
+    if (use_depth) {
+        if (!ensure_depth_attachment().ok()) return false;
     }
 
     VkCommandBuffer cmd = m_ring.begin();
@@ -696,7 +940,7 @@ bool AndroidHost::render() {
     if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
         m_needs_recreate = true;
         vkEndCommandBuffer(cmd);  // abandon this frame's recording
-        return false;
+        return true;              // request immediate retry so SETTLE_FRAMES = 1 never leaves a blank frame
     }
     if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) return false;
 
@@ -760,6 +1004,22 @@ bool AndroidHost::render() {
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
+    if (use_depth) {
+        const VkImageAspectFlags depth_aspect =
+            VK_IMAGE_ASPECT_DEPTH_BIT |
+            (m_depth_format == VK_FORMAT_D24_UNORM_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+        image_barrier(cmd, m_depth_image, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                      depth_aspect);
+    }
+
     VkRenderingAttachmentInfo color_attachment{};
     color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_attachment.imageView = m_swapchain.view(image_index);
@@ -767,12 +1027,24 @@ bool AndroidHost::render() {
     color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     color_attachment.clearValue.color = {{m_bg_color[0], m_bg_color[1], m_bg_color[2], 1.0f}};
+
+    VkRenderingAttachmentInfo depth_attachment{};
+    if (use_depth) {
+        depth_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        depth_attachment.imageView = m_depth_view;
+        depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depth_attachment.clearValue.depthStencil = {1.0f, 0};
+    }
+
     VkRenderingInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     rendering.renderArea = {{0, 0}, m_swapchain.extent()};
     rendering.layerCount = 1;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachments = &color_attachment;
+    if (use_depth) rendering.pDepthAttachment = &depth_attachment;
     vkCmdBeginRendering(cmd, &rendering);
     VkViewport viewport{0.0f, 0.0f, width, height, 0.0f, 1.0f};
     VkRect2D scissor{{0, 0}, m_swapchain.extent()};
@@ -809,7 +1081,10 @@ bool AndroidHost::render() {
     }
     m_stats.min_contribution.store(m_splats.min_contribution(), std::memory_order_relaxed);
     m_stats.rung.store(m_adaptive && !m_bench_active ? m_adaptive->rung() : -1, std::memory_order_relaxed);
-    return m_renderer_ready && m_splats.wants_frame();
+    m_stats.render_scale.store(
+        m_adaptive && !m_bench_active ? m_adaptive->render_scale() : kDefaultInteractiveRenderScale,
+        std::memory_order_relaxed);
+    return (present == VK_ERROR_OUT_OF_DATE_KHR) || (m_renderer_ready && m_splats.wants_frame());
 }
 
 splatcore::Status AndroidHost::start_bench(const BenchConfig& config) {
@@ -822,6 +1097,7 @@ splatcore::Status AndroidHost::start_bench(const BenchConfig& config) {
     m_interactive_draw_mode = m_splats.draw_mode();
     m_splats.set_key_bits(config.key_bits);
     m_splats.set_min_contribution(config.min_contribution);
+    m_splats.set_clip_floor_enabled(true);
     // draw_mode = DrawMode + kDrawModeCount x DrawProbe (the probe is a diagnostic, BenchConfig).
     using Renderer = splatrender::SplatRenderer;
     const int draw_value = std::max(config.draw_mode, 0);
@@ -837,6 +1113,7 @@ splatcore::Status AndroidHost::start_bench(const BenchConfig& config) {
     m_swapchain.set_vsync(false);
     Status s = m_swapchain.recreate(m_swapchain.extent().width, m_swapchain.extent().height);
     if (!s.ok()) return s;
+    destroy_depth_attachment();
 
     // Deterministic start pose: the framing default the desktop --bench orbit starts from.
     m_yaw = 0.6f;
@@ -866,6 +1143,7 @@ splatcore::Status AndroidHost::start_bench(const BenchConfig& config) {
     }
 
     m_bench_active = true;
+    update_timer_enabled();
     vote_frame_rate();
     LOGI(
         "bench start: scene=%s key_bits=%d min_contribution=%.3f target_fps=%.1f %ux%u gpu_mhz=%d "
@@ -990,6 +1268,7 @@ void AndroidHost::write_csv_rows(std::ostream& csv, const std::vector<BenchRow>&
 std::string AndroidHost::stop_bench() {
     if (!m_bench_active) return "";
     m_bench_active = false;
+    update_timer_enabled();
     m_has_last_frame = false;  // the interactive controller resumes with an uncounted frame
     vote_frame_rate();
     const char* present_mode = m_swapchain.present_mode() == VK_PRESENT_MODE_MAILBOX_KHR     ? "mailbox"
@@ -1001,11 +1280,13 @@ std::string AndroidHost::stop_bench() {
     m_splats.set_key_bits(m_interactive_key_bits);
     m_splats.set_min_contribution(m_adaptive ? m_adaptive->min_contribution()
                                              : m_interactive_min_contribution);
+    m_splats.set_clip_floor_enabled(false);
     m_splats.set_draw_mode(m_interactive_draw_mode);
     m_splats.set_draw_probe(splatrender::SplatRenderer::DrawProbe::kNone);
     if (m_swapchain_ready) {
         m_swapchain.set_vsync(true);
         m_swapchain.recreate(m_swapchain.extent().width, m_swapchain.extent().height);
+        destroy_depth_attachment();
     }
     if (m_bench_rows.empty()) return "";
 
@@ -1104,15 +1385,19 @@ void AndroidHost::destroy() {
         thermal_release(m_thermal);
         m_thermal = nullptr;
     }
-    m_context.wait_idle();
-    m_splats.destroy();
-    m_renderer_ready = false;
-    m_timer.destroy();
+    // Subsystems wait_idle internally when tearing down active GPU resources; avoid redundant
+    // consecutive vkDeviceWaitIdle calls here.
+    if (m_renderer_ready) {
+        m_splats.destroy();
+        m_renderer_ready = false;
+    }
     if (m_ring_ready) {
+        m_timer.destroy();
         m_ring.destroy();
         m_ring_ready = false;
     }
     release_surface();
+    destroy_depth_attachment();
     m_context.destroy();
     m_context_ready = false;
 }

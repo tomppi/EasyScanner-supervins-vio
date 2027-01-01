@@ -12,7 +12,7 @@ Result<SplatCloud> read_spz(const std::filesystem::path& path) {
     using R = Result<SplatCloud>;
     spz::UnpackOptions options;
     options.to = spz::CoordinateSystem::RUB;  // SPZ native; explicit no-op conversion
-    const spz::GaussianCloud gaussians = spz::loadSpz(path.string(), options);
+    spz::GaussianCloud gaussians = spz::loadSpz(path.string(), options);
     if (gaussians.numPoints <= 0) {
         // The library returns an empty cloud (and logs) on any failure; it cannot distinguish a
         // genuinely empty file, which we treat as an error too.
@@ -24,30 +24,37 @@ Result<SplatCloud> read_spz(const std::filesystem::path& path) {
     }
 
     const std::size_t n = static_cast<std::size_t>(gaussians.numPoints);
-    SplatCloud cloud;
-    cloud.resize(n, gaussians.shDegree);
-    cloud.antialiased = gaussians.antialiased;
+    const std::size_t expected_sh = 3 * static_cast<std::size_t>(sh_rest_coeffs(gaussians.shDegree)) * n;
     if (gaussians.positions.size() != 3 * n || gaussians.scales.size() != 3 * n ||
         gaussians.rotations.size() != 4 * n || gaussians.alphas.size() != n ||
-        gaussians.colors.size() != 3 * n || gaussians.sh.size() != cloud.sh.size()) {
+        gaussians.colors.size() != 3 * n || gaussians.sh.size() != expected_sh) {
         return R::failure("SPZ '" + path.string() + "' has inconsistent array sizes");
     }
-    // Same conventions on both sides (log scales, logit alphas, f_dc colors, coefficient-major SH
-    // with channel fastest); only the quaternion order differs: spz (x,y,z,w) -> ours (w,x,y,z).
-    std::memcpy(cloud.positions.data(), gaussians.positions.data(), 3 * n * sizeof(float));
-    std::memcpy(cloud.log_scales.data(), gaussians.scales.data(), 3 * n * sizeof(float));
-    std::memcpy(cloud.opacities.data(), gaussians.alphas.data(), n * sizeof(float));
+
+    // Zero-copy steal of every array from spz::GaussianCloud (1x RAM instead of 2x for SH3):
+    // same conventions on both sides (log scales, logit alphas, f_dc colors, coefficient-major SH
+    // with channel fastest); only opacity clamping and quaternion (x,y,z,w)->(w,x,y,z) run in place.
+    SplatCloud cloud;
+    cloud.count = n;
+    cloud.sh_degree = gaussians.shDegree;
+    cloud.antialiased = gaussians.antialiased;
+    cloud.positions = std::move(gaussians.positions);
+    cloud.log_scales = std::move(gaussians.scales);
+    cloud.opacities = std::move(gaussians.alphas);
+    cloud.dc = std::move(gaussians.colors);
+    cloud.sh = std::move(gaussians.sh);
+    cloud.rotations = std::move(gaussians.rotations);
     // spz's invSigmoid returns +-inf for alphas that saturate the 8-bit encoding (byte 0 or 255).
     // Those are legitimate fully-transparent/fully-opaque splats, not garbage - clamp to a finite
     // logit far beyond the format's resolution (sigmoid(15) differs from 1 by ~3e-7).
     for (float& opacity : cloud.opacities) opacity = std::clamp(opacity, -15.0f, 15.0f);
-    std::memcpy(cloud.dc.data(), gaussians.colors.data(), 3 * n * sizeof(float));
-    std::memcpy(cloud.sh.data(), gaussians.sh.data(), cloud.sh.size() * sizeof(float));
     for (std::size_t i = 0; i < n; ++i) {
-        cloud.rotations[4 * i + 0] = gaussians.rotations[4 * i + 3];
-        cloud.rotations[4 * i + 1] = gaussians.rotations[4 * i + 0];
-        cloud.rotations[4 * i + 2] = gaussians.rotations[4 * i + 1];
-        cloud.rotations[4 * i + 3] = gaussians.rotations[4 * i + 2];
+        float* q = cloud.rotations.data() + 4 * i;
+        const float w = q[3];
+        q[3] = q[2];
+        q[2] = q[1];
+        q[1] = q[0];
+        q[0] = w;
     }
     return R::success(std::move(cloud));
 }

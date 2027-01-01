@@ -1,7 +1,7 @@
 #version 460
 // Pass: radix sort upsweep (one of 3 passes per 8-bit digit; see docs/sorting.md §4)
-// Inputs:  keys[] (current ping-pong side), args {count, num_blocks} written by the CPU (direct
-//          path) or the prepare_indirect pass (GPU-driven path), push constants (digit shift).
+// Inputs:  keys[] (current ping-pong side, uint32), args {count, num_blocks} written by the CPU
+//          (direct path) or the prepare_indirect pass (GPU-driven path), push constants.
 // Outputs: histograms[bin * num_blocks + block] - per-block digit counts, bin-major so the
 //          spine pass scans one contiguous array.
 // Sync:    caller barriers between upsweep -> spine -> downsweep. No inter-workgroup
@@ -16,6 +16,8 @@ layout(std430, set = 0, binding = 2) readonly buffer SortArgs { uint sort_count;
 layout(push_constant) uniform Push {
     uint shift;  // 0, 8, 16, 24
     uint elements_per_block;
+    uint write_keys;
+    uint identity_values_in;
 } push;
 
 shared uint s_hist[256];

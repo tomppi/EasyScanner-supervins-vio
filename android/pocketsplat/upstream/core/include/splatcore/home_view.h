@@ -29,11 +29,11 @@ namespace splatcore {
 //    (HomeViewFrame); a square one picked views a portrait phone crops at the sides.
 // Deterministic: the same pack always gives the same view (ties go to the first candidate).
 struct HomeView {
-    float focus[3];              // orbit pivot, RUB world
-    float up[3];                 // unit; +y when no plane was found
-    float eye[3];                // camera position, looking at the focus
-    float distance;              // |eye - focus|, > 0
-    bool plane_found;            // false: up is +y
+    float focus[3] = {0.0f, 0.0f, 0.0f};  // orbit pivot, RUB world
+    float up[3] = {0.0f, 1.0f, 0.0f};     // unit; +y when no plane was found
+    float eye[3] = {0.0f, 0.0f, 1.0f};    // camera position, looking at the focus
+    float distance = 1.0f;                // |eye - focus|, > 0
+    bool plane_found = false;             // false: up is +y
     float full_distance = 1.0f;  // 2.3 x the half-detail radius (capped at the box diagonal): the
                                  // farthest candidate eye; ~1 ring radius on orbit captures (ADR-0012)
 };
@@ -48,5 +48,6 @@ struct HomeViewFrame {
     float fov_long_rad = 1.0471976f;  // FOV across the long side
 };
 HomeView estimate_home_view(const GpuPack& pack, const HomeViewFrame& frame = {});
+HomeView estimate_home_view(const PointCloudPack& pack, const HomeViewFrame& frame = {});
 
 }  // namespace splatcore

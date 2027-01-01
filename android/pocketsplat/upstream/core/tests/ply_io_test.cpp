@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "splatcore/cleaning.h"
+#include "splatcore/coords.h"
 
 namespace splatcore {
 namespace {
@@ -362,6 +363,28 @@ TEST(PlyReader, MarksRowsWithNonFiniteDiscardedCoefficients) {
         Result<SplatCloud> cloud = read_ply(in, options);
         ASSERT_TRUE(cloud.ok());
         for (std::size_t i = 0; i < 4; ++i) EXPECT_EQ(std::isfinite(cloud.value().opacities[i]), i != 2) << i;
+    }
+}
+
+TEST(PlyReader, FusedRdfToRubMatchesConvertCoordinates) {
+    for (int degree : {0, 1, 2, 3}) {
+        PlyBuilder b;
+        b.count = 64;
+        b.degree = degree;
+        b.with_normals = true;
+        const std::string bytes = b.bytes();
+
+        Result<SplatCloud> ref = read_from_string(bytes);
+        ASSERT_TRUE(ref.ok()) << ref.error();
+        convert_coordinates(ref.value(), CoordSystem::kRdf, CoordSystem::kRub);
+
+        PlyReadOptions opts;
+        opts.convert_rdf_to_rub = true;
+        std::istringstream in(bytes, std::ios::binary);
+        Result<SplatCloud> fused = read_ply(in, opts);
+        ASSERT_TRUE(fused.ok()) << fused.error();
+
+        expect_clouds_equal(ref.value(), fused.value());
     }
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <limits>
@@ -52,6 +53,11 @@ struct QualityControllerConfig {
     // SplatRenderer::set_min_contribution), best quality first. Rung order rule: each step down
     // saves the most energy per frame for each dB it costs (ADR-0009 decision 1).
     std::vector<float> ladder{0.1f, 0.2f, 0.5f};
+    // Optional per-rung render resolution scale (<= 1.0), best quality first. Empty = legacy
+    // behavior (render_scale() always returns 1.0f). When non-empty, render_scale() returns
+    // scale_ladder[min(rung, scale_ladder.size() - 1)], enabling lossless zero-drop thermal
+    // adaptation when paired with ladder = {0, 0, ...}.
+    std::vector<float> scale_ladder;
     float target_fps = 60.0f;  // frame-guard target; <= 0 turns the frame guard off
 
     // Frame guard.
@@ -127,6 +133,12 @@ public:
     int rung() const { return m_rung; }
     int rung_count() const { return static_cast<int>(m_config.ladder.size()); }
     float min_contribution() const { return m_config.ladder[static_cast<std::size_t>(m_rung)]; }
+    float render_scale() const {
+        if (m_config.scale_ladder.empty()) return 1.0f;
+        const std::size_t idx =
+            std::min(static_cast<std::size_t>(m_rung), m_config.scale_ladder.size() - 1);
+        return m_config.scale_ladder[idx];
+    }
     const QualityControllerConfig& config() const { return m_config; }
 
     // Diagnostics for the decision log; NaN until known.

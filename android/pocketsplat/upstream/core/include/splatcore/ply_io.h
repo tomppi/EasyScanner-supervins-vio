@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <iosfwd>
 
@@ -19,10 +20,13 @@ namespace splatcore {
 // `options.mark_discarded_nonfinite`, a row whose discarded coefficients are not all finite
 // gets a NaN opacity, so drop_invalid removes it just as it would with those coefficients kept
 // (import_scene's pipeline stays byte-identical); without it they are simply discarded, like
-// truncate_sh does.
+// truncate_sh does. With `options.convert_rdf_to_rub`, the RDF->RUB coordinate flip is fused
+// directly into the read pass without a second memory traversal.
 struct PlyReadOptions {
     int max_sh_degree = 3;
     bool mark_discarded_nonfinite = false;
+    bool convert_rdf_to_rub = false;
+    const std::atomic<bool>* cancel = nullptr;
 };
 Result<SplatCloud> read_ply(std::istream& in, const PlyReadOptions& options = {});
 Result<SplatCloud> read_ply(const std::filesystem::path& path, const PlyReadOptions& options = {});

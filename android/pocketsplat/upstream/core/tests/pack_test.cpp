@@ -4,6 +4,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 #include "splatcore/cleaning.h"
 
@@ -202,12 +204,14 @@ TEST(PackSubset, KeepsTheMostImportantInPackOrderAndRebuildsChunks) {
         EXPECT_EQ(sub.color[k], pack.color[kept[k]]);
     }
     EXPECT_EQ(sub.chunk_count(), 2u);
-    // Chunk bounds cover every kept splat's 3-sigma extent.
+    // Chunk bounds cover every kept splat's 3-sigma extent, and importance_max is populated.
     for (std::size_t k = 0; k < sub.header.count; ++k) {
         const float* chunk = sub.chunks.data() + kChunkFloats * (k / kPackChunkSize);
         EXPECT_LE(chunk[0], sub.positions[3 * k] - 0.29f);
         EXPECT_GE(chunk[3], sub.positions[3 * k] + 0.29f);
     }
+    EXPECT_GT(sub.chunks[6], 0.0f);
+    EXPECT_GT(sub.chunks[kChunkFloats + 6], 0.0f);
     // Within the limit: unchanged.
     const GpuPack same = subset_pack(pack, 5000, &kept);
     EXPECT_EQ(same.header.count, 1000u);
@@ -474,6 +478,93 @@ TEST(PackSegments, MemoryBound) {
     EXPECT_EQ(max_splats_for_memory(1000, 100, 30), 30u);
     EXPECT_EQ(max_splats_for_memory(100, 100, 30), 0u);
     EXPECT_EQ(max_splats_for_memory(1ull << 50, 0, 1), kMaxGpuSplats);
+}
+
+TEST(Pack, BuildMortonPackMatchesReorderMortonPlusBuildPack) {
+    // > 16,384 splats exercises the multi-threaded chunk packer as well as small clouds.
+    for (const std::size_t n : {std::size_t{300}, std::size_t{20000}}) {
+        for (const int degree : {0, 1}) {
+            SplatCloud cloud = make_cloud(n, degree);
+            for (std::size_t i = 0; i < n; ++i) {
+                cloud.positions[3 * i + 0] = static_cast<float>((i * 97) % 1021) * 0.01f - 5.0f;
+                cloud.positions[3 * i + 1] = static_cast<float>((i * 53) % 997) * 0.01f - 5.0f;
+                cloud.positions[3 * i + 2] = static_cast<float>((i * 31) % 1009) * 0.01f - 5.0f;
+            }
+            const Aabb scene = robust_aabb(cloud);
+
+            Result<GpuPack> fused =
+                build_morton_pack(cloud, scene.min.data(), scene.max.data(), /*compute_hash=*/true);
+            ASSERT_TRUE(fused.ok()) << fused.error();
+
+            Result<GpuPack> fused_no_hash =
+                build_morton_pack(cloud, scene.min.data(), scene.max.data(), /*compute_hash=*/false);
+            ASSERT_TRUE(fused_no_hash.ok()) << fused_no_hash.error();
+            EXPECT_EQ(fused_no_hash.value().header.source_hash, 0u);
+
+            SplatCloud reordered = cloud;
+            reorder_morton(reordered, scene);
+            Result<GpuPack> ref = build_pack(reordered);
+            ASSERT_TRUE(ref.ok()) << ref.error();
+
+            EXPECT_EQ(fused.value().serialize(), ref.value().serialize())
+                << "n=" << n << " degree=" << degree;
+            EXPECT_EQ(fused_no_hash.value().positions, ref.value().positions);
+            EXPECT_EQ(fused_no_hash.value().scale_rot, ref.value().scale_rot);
+            EXPECT_EQ(fused_no_hash.value().color, ref.value().color);
+            EXPECT_EQ(fused_no_hash.value().sh1, ref.value().sh1);
+            EXPECT_EQ(fused_no_hash.value().chunks, ref.value().chunks);
+        }
+    }
+
+    // Also verify build_morton_pack with an SH1 palette.
+    const std::size_t n = 600;
+    SplatCloud cloud = make_cloud(n, 1);
+    for (std::size_t i = 0; i < n; ++i) {
+        cloud.positions[3 * i + 0] = static_cast<float>((i * 37) % 100);
+        cloud.positions[3 * i + 1] = static_cast<float>((i * 19) % 100);
+        cloud.positions[3 * i + 2] = static_cast<float>((i * 71) % 100);
+    }
+    const Sh1Palette palette = make_palette(n, false);
+    const Aabb scene = robust_aabb(cloud);
+    const std::vector<std::uint32_t> order =
+        compute_morton_order(cloud.positions.data(), n, 3 * sizeof(float), scene);
+    Result<GpuPack> fused_pal =
+        build_morton_pack(cloud, scene.min.data(), scene.max.data(), /*compute_hash=*/true, &palette);
+    ASSERT_TRUE(fused_pal.ok()) << fused_pal.error();
+    SplatCloud reordered = cloud;
+    reorder_morton(reordered, scene);
+    Sh1Palette reordered_pal = palette;
+    for (std::size_t dst = 0; dst < n; ++dst) reordered_pal.labels[dst] = palette.labels[order[dst]];
+    Result<GpuPack> ref_pal = build_pack(reordered, &reordered_pal);
+    ASSERT_TRUE(ref_pal.ok()) << ref_pal.error();
+    EXPECT_EQ(fused_pal.value().serialize(), ref_pal.value().serialize());
+}
+
+TEST(Pack, ParsePackFileStreamsDirectAndValidates) {
+    namespace fs = std::filesystem;
+    const SplatCloud cloud = make_cloud(300, 1);
+    const Sh1Palette palette = make_palette(300, false);
+    const GpuPack built = build_pack(cloud, &palette).value();
+    const std::vector<std::uint8_t> bytes = built.serialize();
+
+    const fs::path p = fs::temp_directory_path() / "pocketsplat_stream_test.pspk";
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    Result<GpuPack> streamed = parse_pack_file(p);
+    ASSERT_TRUE(streamed.ok()) << streamed.error();
+    EXPECT_EQ(streamed.value().serialize(), bytes);
+
+    // Truncated file is rejected before allocation.
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size() - 8));
+    }
+    EXPECT_FALSE(parse_pack_file(p).ok());
+    fs::remove(p);
+    EXPECT_FALSE(parse_pack_file(p).ok());
 }
 
 }  // namespace

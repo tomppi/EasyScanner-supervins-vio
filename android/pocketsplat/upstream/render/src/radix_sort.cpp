@@ -3,10 +3,12 @@
 #include <span>
 #include <string>
 
+#include "radix_downsweep16_comp.spv.h"
 #include "radix_downsweep_comp.spv.h"
 #include "radix_downsweep_mask_comp.spv.h"
 #include "radix_downsweep_staged_comp.spv.h"
 #include "radix_spine_comp.spv.h"
+#include "radix_upsweep16_comp.spv.h"
 #include "radix_upsweep_comp.spv.h"
 
 namespace splatrender {
@@ -19,7 +21,8 @@ constexpr std::uint32_t kDefaultCountRows = 16;
 struct SortPush {
     std::uint32_t shift;
     std::uint32_t elements_per_block;
-    std::uint32_t write_keys;  // downsweep only
+    std::uint32_t write_keys;          // downsweep only
+    std::uint32_t identity_values_in;  // downsweep only: 1 = value = index (elide values_in load)
 };
 
 void compute_barrier(VkCommandBuffer cmd) {
@@ -41,11 +44,13 @@ void compute_barrier(VkCommandBuffer cmd) {
 splatcore::Status RadixSort::init(Context& context, std::uint32_t max_elements, std::uint32_t count_rows,
                                   RadixRanking ranking, RadixScatter scatter, std::uint32_t force_subgroup) {
     using splatcore::Status;
+    destroy();
     m_context = &context;
     m_max_elements = max_elements;
-    // The downsweep keeps one shared count row per possible subgroup (workgroup / minimum size).
-    // A GPU whose subgroup size varies below 16 lanes (Intel: 8-32) runs the downsweep with a
-    // required 16-lane subgroup (1.3 core subgroup size control); fixed sizes are used as they are.
+    // The spine and downsweep use 2-barrier subgroup scans (up to 16 subgroups -> >= 16 lanes),
+    // and the ballot downsweep keeps one shared count row per possible subgroup. A GPU whose
+    // subgroup size varies below 16 lanes (Intel: 8-32) runs them with a required 16-lane subgroup
+    // (1.3 core subgroup size control); fixed sizes (Adreno 64, NVIDIA 32) run as they are.
     std::uint32_t min_subgroup = context.min_subgroup_size();
     std::uint32_t required_subgroup = 0;
     if (force_subgroup != 0) {
@@ -116,15 +121,19 @@ splatcore::Status RadixSort::init(Context& context, std::uint32_t max_elements, 
     if (s.ok()) s = m_downsweep_layout.init(context.device(), downsweep_bindings);
     if (!s.ok()) return s;
 
-    const VkDescriptorPoolSize pool_sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * 3 + 3 + 2 * 7}};
-    s = m_pool.init(context.device(), pool_sizes, 5);
+    constexpr std::uint32_t kTotalSets = kMaxBindingSlots * 4u + 1u;
+    constexpr std::uint32_t kTotalStorage = kMaxBindingSlots * (2u * 3u + 2u * 7u) + 3u;
+    const VkDescriptorPoolSize pool_sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kTotalStorage}};
+    s = m_pool.init(context.device(), pool_sizes, kTotalSets);
     if (!s.ok()) return s;
-    for (int dir = 0; dir < 2; ++dir) {
-        splatcore::Result<VkDescriptorSet> up = m_pool.allocate(m_upsweep_layout.handle());
-        splatcore::Result<VkDescriptorSet> down = m_pool.allocate(m_downsweep_layout.handle());
-        if (!up || !down) return Status::failure("sort descriptor allocation failed");
-        m_upsweep_sets[dir] = up.value();
-        m_downsweep_sets[dir] = down.value();
+    for (std::uint32_t slot = 0; slot < kMaxBindingSlots; ++slot) {
+        for (int dir = 0; dir < 2; ++dir) {
+            splatcore::Result<VkDescriptorSet> up = m_pool.allocate(m_upsweep_layout.handle());
+            splatcore::Result<VkDescriptorSet> down = m_pool.allocate(m_downsweep_layout.handle());
+            if (!up || !down) return Status::failure("sort descriptor allocation failed");
+            m_upsweep_sets[slot][dir] = up.value();
+            m_downsweep_sets[slot][dir] = down.value();
+        }
     }
     splatcore::Result<VkDescriptorSet> spine = m_pool.allocate(m_spine_layout.handle());
     if (!spine) return Status::failure("sort descriptor allocation failed");
@@ -139,17 +148,21 @@ splatcore::Status RadixSort::init(Context& context, std::uint32_t max_elements, 
     ComputePipelineCreateInfo info;
     info.push_constant_bytes = sizeof(SortPush);
     info.workgroup_size = kWorkgroupSize;
+    info.pipeline_cache = context.pipeline_cache();
     const VkDescriptorSetLayout up_layouts[] = {m_upsweep_layout.handle()};
     info.spirv = std::span(k_radix_upsweep_comp_spv);
     info.set_layouts = up_layouts;
     s = m_upsweep.init_compute(context.device(), info);
     if (!s.ok()) return s;
+
     const VkDescriptorSetLayout spine_layouts[] = {m_spine_layout.handle()};
     info.spirv = std::span(k_radix_spine_comp_spv);
     info.set_layouts = spine_layouts;
     info.push_constant_bytes = 0;
+    info.required_subgroup_size = required_subgroup;
     s = m_spine.init_compute(context.device(), info);
     if (!s.ok()) return s;
+
     const VkDescriptorSetLayout down_layouts[] = {m_downsweep_layout.handle()};
     info.spirv =
         scatter == RadixScatter::staged ? std::span<const std::uint32_t>(k_radix_downsweep_staged_comp_spv)
@@ -160,7 +173,31 @@ splatcore::Status RadixSort::init(Context& context, std::uint32_t max_elements, 
     const std::uint32_t downsweep_constants[] = {ranking == RadixRanking::mask ? count_rows - 8 : count_rows};
     info.constants = downsweep_constants;
     info.required_subgroup_size = required_subgroup;
-    return m_downsweep.init_compute(context.device(), info);
+    s = m_downsweep.init_compute(context.device(), info);
+    if (!s.ok()) return s;
+
+    // Native 16-bit key pipelines (2 B/key) when storageBuffer16BitAccess is enabled on the device.
+    m_has_16bit_keys = false;
+    if (context.has_16bit_storage() && ranking == RadixRanking::ballot && scatter == RadixScatter::direct) {
+        ComputePipelineCreateInfo up16;
+        up16.spirv = std::span(k_radix_upsweep16_comp_spv);
+        up16.push_constant_bytes = sizeof(SortPush);
+        up16.set_layouts = up_layouts;
+        up16.workgroup_size = kWorkgroupSize;
+        up16.pipeline_cache = context.pipeline_cache();
+
+        ComputePipelineCreateInfo down16 = info;
+        down16.spirv = std::span(k_radix_downsweep16_comp_spv);
+
+        if (m_upsweep16.init_compute(context.device(), up16).ok() &&
+            m_downsweep16.init_compute(context.device(), down16).ok()) {
+            m_has_16bit_keys = true;
+        } else {
+            m_upsweep16.destroy();
+            m_downsweep16.destroy();
+        }
+    }
+    return Status::success();
 }
 
 void RadixSort::bind_downsweep(VkDescriptorSet set, VkBuffer keys_in, VkBuffer values_in, VkBuffer keys_out,
@@ -176,7 +213,8 @@ void RadixSort::bind_downsweep(VkDescriptorSet set, VkBuffer keys_in, VkBuffer v
 }
 
 void RadixSort::record(VkCommandBuffer cmd, Buffer& keys, Buffer& values, std::uint32_t count, int key_bits,
-                       bool keep_sorted_keys) {
+                       bool keep_sorted_keys, bool identity_pass0, bool keys_are_16bit,
+                       std::uint32_t binding_slot) {
     if (count == 0 || count > m_max_elements) return;
     const std::uint32_t blocks = (count + kSortElementsPerBlock - 1) / kSortElementsPerBlock;
     const std::uint32_t args[2] = {count, blocks};
@@ -192,51 +230,60 @@ void RadixSort::record(VkCommandBuffer cmd, Buffer& keys, Buffer& values, std::u
     dependency.memoryBarrierCount = 1;
     dependency.pMemoryBarriers = &barrier;
     vkCmdPipelineBarrier2(cmd, &dependency);
-    record_passes(cmd, keys, values, key_bits, keep_sorted_keys, blocks, nullptr);
+    record_passes(cmd, keys, values, key_bits, keep_sorted_keys, identity_pass0, keys_are_16bit, binding_slot,
+                  blocks, nullptr);
 }
 
 void RadixSort::record_indirect(VkCommandBuffer cmd, Buffer& keys, Buffer& values, Buffer& dispatch,
-                                int key_bits, bool keep_sorted_keys) {
-    record_passes(cmd, keys, values, key_bits, keep_sorted_keys, 0, &dispatch);
+                                int key_bits, bool keep_sorted_keys, bool identity_pass0,
+                                bool keys_are_16bit, std::uint32_t binding_slot) {
+    record_passes(cmd, keys, values, key_bits, keep_sorted_keys, identity_pass0, keys_are_16bit, binding_slot,
+                  0, &dispatch);
 }
 
 void RadixSort::record_passes(VkCommandBuffer cmd, Buffer& keys, Buffer& values, int key_bits,
-                              bool keep_sorted_keys, std::uint32_t direct_blocks, Buffer* dispatch) {
-    // (Re)bind descriptor sets when the target buffers change. The caller must not have the sort
-    // in flight while switching buffers (descriptor updates require the sets to be unused).
-    if (m_bound_keys != keys.id() || m_bound_values != values.id()) {
+                              bool keep_sorted_keys, bool identity_pass0, bool keys_are_16bit,
+                              std::uint32_t binding_slot, std::uint32_t direct_blocks, Buffer* dispatch) {
+    const std::uint32_t slot = binding_slot % kMaxBindingSlots;
+    // (Re)bind this slot's descriptor sets when the target buffers change. Callers with double-
+    // buffered value buffers pass distinct binding_slot indices so in-flight sets are never mutated.
+    if (m_bound_keys[slot] != keys.id() || m_bound_values[slot] != values.id()) {
         VkDevice device = m_context->device();
-        write_buffer_descriptor(device, m_upsweep_sets[0], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        write_buffer_descriptor(device, m_upsweep_sets[slot][0], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                 keys.handle());
-        write_buffer_descriptor(device, m_upsweep_sets[0], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        write_buffer_descriptor(device, m_upsweep_sets[slot][0], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                 m_histograms.handle());
-        write_buffer_descriptor(device, m_upsweep_sets[0], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        write_buffer_descriptor(device, m_upsweep_sets[slot][0], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                 m_args.handle());
-        write_buffer_descriptor(device, m_upsweep_sets[1], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        write_buffer_descriptor(device, m_upsweep_sets[slot][1], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                 m_keys_tmp.handle());
-        write_buffer_descriptor(device, m_upsweep_sets[1], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        write_buffer_descriptor(device, m_upsweep_sets[slot][1], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                 m_histograms.handle());
-        write_buffer_descriptor(device, m_upsweep_sets[1], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        write_buffer_descriptor(device, m_upsweep_sets[slot][1], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                 m_args.handle());
-        bind_downsweep(m_downsweep_sets[0], keys.handle(), values.handle(), m_keys_tmp.handle(),
+        bind_downsweep(m_downsweep_sets[slot][0], keys.handle(), values.handle(), m_keys_tmp.handle(),
                        m_values_tmp.handle());
-        bind_downsweep(m_downsweep_sets[1], m_keys_tmp.handle(), m_values_tmp.handle(), keys.handle(),
+        bind_downsweep(m_downsweep_sets[slot][1], m_keys_tmp.handle(), m_values_tmp.handle(), keys.handle(),
                        values.handle());
-        m_bound_keys = keys.id();
-        m_bound_values = values.id();
+        m_bound_keys[slot] = keys.id();
+        m_bound_values[slot] = values.id();
     }
 
+    const bool use_16bit = keys_are_16bit && key_bits == 16 && m_has_16bit_keys;
+    const Pipeline& upsweep = use_16bit ? m_upsweep16 : m_upsweep;
+    const Pipeline& downsweep = use_16bit ? m_downsweep16 : m_downsweep;
     const int passes = key_bits == 16 ? 2 : 4;
     for (int pass = 0; pass < passes; ++pass) {
         const int dir = pass & 1;
         const bool last = pass + 1 == passes;
         const SortPush push{static_cast<std::uint32_t>(8 * pass), kSortElementsPerBlock,
-                            !last || keep_sorted_keys ? 1u : 0u};
+                            !last || keep_sorted_keys ? 1u : 0u,
+                            (pass == 0 && identity_pass0) ? 1u : 0u};
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_upsweep.handle());
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_upsweep.layout(), 0, 1,
-                                &m_upsweep_sets[dir], 0, nullptr);
-        vkCmdPushConstants(cmd, m_upsweep.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upsweep.handle());
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, upsweep.layout(), 0, 1,
+                                &m_upsweep_sets[slot][dir], 0, nullptr);
+        vkCmdPushConstants(cmd, upsweep.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         if (dispatch != nullptr) {
             vkCmdDispatchIndirect(cmd, dispatch->handle(), 0);
         } else {
@@ -252,16 +299,21 @@ void RadixSort::record_passes(VkCommandBuffer cmd, Buffer& keys, Buffer& values,
         compute_barrier(cmd);
         if (m_stage_hook != nullptr) m_stage_hook(m_stage_user, cmd, "spine");
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_downsweep.handle());
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_downsweep.layout(), 0, 1,
-                                &m_downsweep_sets[dir], 0, nullptr);
-        vkCmdPushConstants(cmd, m_downsweep.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, downsweep.handle());
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, downsweep.layout(), 0, 1,
+                                &m_downsweep_sets[slot][dir], 0, nullptr);
+        vkCmdPushConstants(cmd, downsweep.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         if (dispatch != nullptr) {
             vkCmdDispatchIndirect(cmd, dispatch->handle(), 0);
         } else {
             vkCmdDispatch(cmd, direct_blocks, 1, 1);
         }
-        compute_barrier(cmd);
+        // Only barrier between passes on the indirect renderer path (the caller owns the post-sort
+        // barrier). Direct record() and profiled runs keep the trailing barrier for back-to-back
+        // calls and stage timestamps.
+        if (!last || dispatch == nullptr || m_stage_hook != nullptr) {
+            compute_barrier(cmd);
+        }
         if (m_stage_hook != nullptr) m_stage_hook(m_stage_user, cmd, "downsweep");
     }
 }
@@ -272,6 +324,8 @@ void RadixSort::destroy() {
     m_upsweep.destroy();
     m_spine.destroy();
     m_downsweep.destroy();
+    m_upsweep16.destroy();
+    m_downsweep16.destroy();
     m_pool.destroy();
     m_upsweep_layout.destroy();
     m_spine_layout.destroy();
@@ -281,8 +335,11 @@ void RadixSort::destroy() {
     m_args.destroy();
     m_keys_tmp.destroy();
     m_values_tmp.destroy();
-    m_bound_keys = 0;
-    m_bound_values = 0;
+    for (std::uint32_t slot = 0; slot < kMaxBindingSlots; ++slot) {
+        m_bound_keys[slot] = 0;
+        m_bound_values[slot] = 0;
+    }
+    m_has_16bit_keys = false;
     m_context = nullptr;
 }
 

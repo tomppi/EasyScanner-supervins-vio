@@ -50,6 +50,7 @@ if(POCKETSPLAT_BUILD_TESTS)
         tests/ply_io_test.cpp
         tests/quality_controller_test.cpp
         tests/scene_import_test.cpp
+        tests/scene_load_test.cpp
         tests/spz_io_test.cpp
         tests/stats_test.cpp)
     target_link_libraries(splatcore_tests PRIVATE splatcore GTest::gtest_main pocketsplat_warnings)

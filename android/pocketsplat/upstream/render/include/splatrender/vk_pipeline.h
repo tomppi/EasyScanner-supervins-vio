@@ -20,6 +20,11 @@ struct GraphicsPipelineCreateInfo {
     std::span<const VkDescriptorSetLayout> set_layouts;
     std::span<const std::uint32_t> vertex_constants;    // specializes vertex constant_id 0, 1, ... in order
     std::span<const std::uint32_t> fragment_constants;  // specializes fragment constant_id 0, 1, ... in order
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    bool depth_test = false;
+    bool depth_write = false;
+    VkCompareOp depth_compare_op = VK_COMPARE_OP_LESS;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
 };
 
 struct ComputePipelineCreateInfo {
@@ -32,6 +37,7 @@ struct ComputePipelineCreateInfo {
     // subgroup and full subgroups (needs Context::compute_subgroup_size_control() and a workgroup
     // size that is a multiple of it).
     std::uint32_t required_subgroup_size = 0;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
 };
 
 // Pipeline + its layout. Dynamic viewport/scissor, no vertex input (buffers are read as SSBOs or

@@ -22,6 +22,8 @@ struct ContextCreateInfo {
     // Case-insensitive substring of the GPU name to use (e.g. "intel", "rtx"); null or empty =
     // vk-bootstrap's choice (a discrete GPU first). Init fails when no suitable GPU matches.
     const char* preferred_device = nullptr;
+    // Optional path to load/save a persistent VkPipelineCache; null or empty uses an in-memory cache.
+    const char* pipeline_cache_path = nullptr;
 };
 
 // Owns instance, device, graphics queue and the VMA allocator. Function pointers load via volk.
@@ -62,6 +64,23 @@ public:
     // enabled on every device, and VK_SHADER_STAGE_COMPUTE_BIT in requiredSubgroupSizeStages):
     // ComputePipelineCreateInfo::required_subgroup_size then applies.
     bool compute_subgroup_size_control() const { return m_compute_subgroup_size_control; }
+    // True when VkPhysicalDeviceVulkan11Features::storageBuffer16BitAccess was enabled on the device.
+    bool has_16bit_storage() const { return m_has_16bit_storage; }
+    // True on unified memory architectures (all device-local heaps are host-visible, or integrated GPU
+    // with a DEVICE_LOCAL | HOST_VISIBLE memory type) where buffers can be written directly by CPU.
+    bool is_uma() const { return m_is_uma; }
+    // Best supported optimal-tiling depth attachment format (D32_SFLOAT > D24_UNORM_S8_UINT > D16_UNORM).
+    VkFormat find_depth_format() const;
+    VkFormat depth_format() const { return m_depth_format; }
+
+    // Persistent (or in-memory) pipeline cache shared by pipelines created on this device.
+    VkPipelineCache pipeline_cache() const { return m_pipeline_cache; }
+    // Loads initial cache data from `cache_path` (if readable and matching this GPU/driver) and
+    // creates the device VkPipelineCache; an empty path creates an in-memory cache. Safe to call
+    // once after init() or automatically via ContextCreateInfo::pipeline_cache_path.
+    void init_pipeline_cache(const std::string& cache_path);
+    // Atomically persists the current VkPipelineCache to its configured path (no-op if empty).
+    void save_pipeline_cache() const;
 
     // Validation errors/warnings counted by the debug messenger; the desktop host reports this at
     // exit so "validation clean" is a checkable claim, not a feeling.
@@ -96,6 +115,14 @@ private:
     std::uint32_t m_min_subgroup_size = 0;
     std::uint32_t m_max_subgroup_size = 0;
     bool m_compute_subgroup_size_control = false;
+    bool m_has_16bit_storage = false;
+    bool m_is_uma = false;
+    VkFormat m_depth_format = VK_FORMAT_UNDEFINED;
+    std::uint32_t m_vendor_id = 0;
+    std::uint32_t m_device_id = 0;
+    std::uint8_t m_pipeline_cache_uuid[VK_UUID_SIZE] = {};
+    VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
+    std::string m_pipeline_cache_path;
     char m_device_name[256] = {};
     std::string m_devices_found;
     std::atomic<std::uint64_t> m_validation_messages{0};
