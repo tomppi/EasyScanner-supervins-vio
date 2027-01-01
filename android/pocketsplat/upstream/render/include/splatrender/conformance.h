@@ -123,6 +123,7 @@ struct RenderSpec {
     float fov_y = 1.0471976f;  // 60 deg
     int key_bits = 32;
     float min_contribution = 0.0f;
+    bool chunk_cull = true;
     float background[3] = {0.05f, 0.06f, 0.08f};  // the desktop host's default clear colour
 };
 // The desktop host's orbit camera: `distance` from `target` at `yaw` about +y and `pitch` above

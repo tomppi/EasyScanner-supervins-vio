@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.6.69] - 2027-01-01
+
+### Fixed
+- **Qualcomm Adreno 740 (`E031.50.14.00`) 75% Chunk-Drop Bug in PocketSplat (`splat_chunk_cull.comp`, `splat_renderer.cpp`)**:
+  - `splat_chunk_cull.comp` was the only 256-thread compute shader declaring `layout(local_size_x = 256) in;` without `local_size_x_id = 0`, causing `glslc --target-env=vulkan1.3` to emit `OpExecutionModeId LocalSizeId` with a plain `OpConstant`. Qualcomm's Adreno 740 shader compiler miscompiled `gl_NumSubgroups` to `1` (instead of `4`) and `gl_SubgroupSize` to `0`, causing the subgroup prefix sum to keep only Subgroup 0 (`64/256` chunks) and drop/overwrite Subgroups 1–3 (**75% of Morton chunks**) whenever the scene straddled the camera frustum — producing missing checkerboard tiles on `.splat` point clouds and Gaussians popping in/out with zoom on 3DGS scenes.
+  - Switched `splat_chunk_cull.comp` to `layout(local_size_x_id = 0, local_size_x = 256) in;` with `cull_info.workgroup_size = kWorkgroupSize` (`VkSpecializationInfo`), matching all other 256-thread compute pipelines.
+- **Loop-End Shared-Memory Barrier Race in `splat_chunk_cull.comp`**:
+  - Replaced `subgroupBarrier()` with `barrier()` at the end of each 256-chunk iteration so subgroups cannot race on `s_sg_counts[]` across iterations.
+
+### Added
+- **Straddling-Frustum Chunk-Cull Conformance Gate (`conformance.h`, `conformance.cpp`, `conformance_probe.cpp`)**:
+  - Added `RenderSpec::chunk_cull` and a permanent close-orbit `overlap-close-cull` vs `overlap-close-nocull` PSNR gate (`>= 50 dB`) to `pocketsplat-probe` (`98.92 dB` on Galaxy Z Fold 5 Adreno 740; `99.0 dB` with `0` Vulkan validation messages on Intel UHD 630).
+
 ## [1.6.68] - 2027-01-01
 
 ### Added

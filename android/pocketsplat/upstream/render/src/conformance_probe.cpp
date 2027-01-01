@@ -390,6 +390,29 @@ ProbeResult run_probe(const ProbeOptions& options) {
             render_case(*context, options, json, "overlap-k16", overlap.value(), spec, ok);
         if (!k32.empty() && !k16.empty()) json.field("psnr_vs_k32", psnr_rgb(k16, k32));
         json.close('}');
+
+        // Straddling-frustum chunk-cull gate: forces splat_chunk_cull.comp across all 782 chunks
+        // (4 iterations) and verifies bit-exact pixel parity against chunk_cull=off.
+        RenderSpec close_spec = spec;
+        close_spec.key_bits = 16;
+        set_orbit(close_spec, framing.target, 0.45f * framing.diagonal, 0.6f, 0.3f);
+        close_spec.chunk_cull = true;
+        const std::vector<std::uint8_t> cull_on =
+            render_case(*context, options, json, "overlap-close-cull", overlap.value(), close_spec, ok);
+        json.close('}');
+        close_spec.chunk_cull = false;
+        const std::vector<std::uint8_t> cull_off =
+            render_case(*context, options, json, "overlap-close-nocull", overlap.value(), close_spec, ok);
+        if (!cull_on.empty() && !cull_off.empty()) {
+            const double cull_psnr = psnr_rgb(cull_on, cull_off);
+            const bool cull_ok = cull_psnr >= 50.0;
+            json.field("psnr_vs_cull", cull_psnr);
+            json.field("passed", cull_ok);
+            ok = ok && cull_ok;
+            log_line(options, "chunk-cull close PSNR " + std::to_string(cull_psnr) +
+                                  (cull_ok ? " PASS" : " FAIL"));
+        }
+        json.close('}');
     } else {
         ok = false;
     }

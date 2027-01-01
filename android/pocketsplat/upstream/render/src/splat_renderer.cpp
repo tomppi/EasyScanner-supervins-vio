@@ -660,6 +660,7 @@ splatcore::Status SplatRenderer::init(Context& context, const splatcore::GpuPack
     cull_info.spirv = std::span(k_splat_chunk_cull_comp_spv);
     cull_info.push_constant_bytes = sizeof(ChunkCullPush);
     cull_info.set_layouts = compute_layouts;
+    cull_info.workgroup_size = kWorkgroupSize;
     cull_info.required_subgroup_size = m_required_subgroup;
     cull_info.pipeline_cache = context.pipeline_cache();
     s = m_chunk_cull_pipe.init_compute(context.device(), cull_info);

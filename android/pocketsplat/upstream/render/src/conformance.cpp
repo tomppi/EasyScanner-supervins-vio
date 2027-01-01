@@ -437,6 +437,7 @@ RenderResult render_offscreen(Context& context, const splatcore::GpuPack& pack, 
     }
     splats.set_key_bits(spec.key_bits);
     splats.set_min_contribution(spec.min_contribution);
+    splats.set_chunk_cull(spec.chunk_cull);
     ColorTarget target;
     if (!target.init(context, spec.width, spec.height, kFormat)) {
         result.error = "colour target creation failed";

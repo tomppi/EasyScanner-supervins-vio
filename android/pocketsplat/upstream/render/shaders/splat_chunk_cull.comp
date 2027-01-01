@@ -12,7 +12,10 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 256) in;
+// Must declare local_size_x_id = 0 and pass workgroup_size = 256 via VkSpecializationInfo:
+// Qualcomm Adreno 740 (E031.50.14.00) miscompiles gl_NumSubgroups to 1 when glslc --target-env=vulkan1.3
+// emits OpExecutionModeId LocalSizeId with a plain OpConstant instead of an OpSpecConstant.
+layout(local_size_x_id = 0, local_size_x = 256) in;
 
 layout(std430, set = 0, binding = 7) buffer Counter { uint visible_count; uint visible_chunks; };
 
@@ -123,7 +126,7 @@ void main() {
         if (visible) {
             chunk_list[s_block_base + s_sg_counts[gl_SubgroupID] + lane_off] = c;
         }
-        subgroupBarrier();
+        barrier();
     }
 
     if (is_leader) {
